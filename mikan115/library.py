@@ -5,6 +5,7 @@ workflow remains the authority for ownership, binding scope, and the Alist
 stream; this module only stages a verified stream into the local library.
 """
 import json
+import contextlib
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -15,7 +16,7 @@ import unicodedata
 
 from .errors import AppError
 from . import releases
-from .library_paths import migrate_library,STORAGE_ROOT_NAME
+from .library_paths import migrate_library,storage_root_name,plan_root
 
 
 _SCHEMA = '''
@@ -43,6 +44,11 @@ def _episodes(name, confirmed_season=None):
     text=Path(name).name
     lowered=text.lower()
     if re.search(r'(?i)\b(?:op|ed|opening|ending|sample|preview|pv)\b',lowered):return set()
+    parsed=releases.parse(text)
+    if parsed['episodes']:
+        season=parsed['season'] if parsed['season'] is not None else confirmed_season
+        if confirmed_season is not None and season is not None and season!=confirmed_season:return set()
+        return {(season,n) for n in parsed['episodes'] if type(n) is int and 0<n<=9999}
     season=None
     match=re.search(r'(?i)\bS(\d{1,2})\s*[-_. ]?E(\d{1,4})\b',text)
     if match:
@@ -105,8 +111,8 @@ class Library:
         if series and series['status']=='PUBLISHED':
             name=str(series['series_name'])
             if self._safe_name(name).parts!=(name,):raise AppError('UNSAFE_LIBRARY_PATH','系列目录无效',409)
-            target=(self.root/STORAGE_ROOT_NAME/name).resolve()
-        else:target=(self.root/STORAGE_ROOT_NAME/'未分类'/task_id).resolve()
+            target=(self.root/storage_root_name(self.store)/name).resolve()
+        else:target=(self.root/storage_root_name(self.store)/'未分类'/task_id).resolve()
         if not target.is_relative_to(self.root):raise AppError('UNSAFE_LIBRARY_PATH','入库目录不安全',503)
         return target
 
@@ -224,38 +230,44 @@ class Library:
         ids=[str(value) for value in requested]
         if len(set(ids))!=len(ids) or any(value not in source_files for value in ids):
             raise AppError('LIBRARY_FILE_ID_INVALID','入库文件未通过任务校验',409)
-        existing=self.store.one('SELECT * FROM library_tasks WHERE transfer_id=? ORDER BY created_at DESC LIMIT 1',(str(tid),))
-        if existing:return self._extend_existing(user,existing,source_files,ids,owner,following)
         season,expected,aired=self._catalog_episodes(mikan_id)
-        task_id=secrets.token_hex(16);now=time.time();root=self._destination(tid,task_id)
-        if not root.is_relative_to(self.root):raise AppError('UNSAFE_LIBRARY_PATH','入库目录不安全',503)
-        metadata={'mikan_id':mikan_id,'title':str(source.get('title') or ''),'season':season,
-                  'transfer_id':str(tid),'release_hash':str(naming.get('resource_hash') or source.get('infohash') or ''),
-                  'owner_is_admin':bool(user.get('is_admin'))}
-        pairs=set()
-        items=[]
-        for file_id in ids:
-            file=source_files[file_id];relative=self._safe_name(str(file.get('name') or ''))
-            try:size=int(file.get('size'))
-            except (TypeError,ValueError):raise AppError('LIBRARY_SIZE_INVALID','文件大小未确认',409)
-            if size<0:raise AppError('LIBRARY_SIZE_INVALID','文件大小未确认',409)
-            if _is_video(str(relative)):pairs.update(_episodes(str(relative),season))
-            item_id=secrets.token_hex(16);items.append((item_id,task_id,file_id,str(relative),size,str(root/relative),'QUEUED',''))
-        episodes=sorted({episode for item_season,episode in pairs if season is None or item_season in {None,season}})
-        missing=sorted(set(aired)-set(episodes))
-        with self.store.transaction() as db:
-            if not self._following_valid(db,owner,following):return None
-            # Manual requests and RSS dispatch have separate workers. Recheck
-            # under the write lock so both cannot create a job for one transfer.
-            concurrent=db.execute('SELECT * FROM library_tasks WHERE transfer_id=? ORDER BY created_at DESC LIMIT 1',(str(tid),)).fetchone()
-            concurrent=dict(concurrent) if concurrent else None
-            if not concurrent:
-                self._reserve_targets(db,items)
-                db.execute('INSERT INTO library_tasks (id,transfer_id,owner_user_id,status,root_path,metadata,expected_episodes,aired_episodes,episodes,missing_episodes,error,lease_until,lease_owner,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                           (task_id,str(tid),owner,'QUEUED',str(root),json.dumps(metadata,ensure_ascii=False),json.dumps(expected),json.dumps(aired),json.dumps(episodes),json.dumps(missing),'',0,None,now,now))
-                db.executemany('INSERT INTO library_items VALUES(?,?,?,?,?,?,?,?)',[(x[0],x[1],x[2],x[3],x[4],x[5],x[6],x[7]) for x in items])
-        if concurrent:return self._extend_existing(user,concurrent,source_files,ids,owner,following)
-        return self.task(user,task_id)
+        lock=getattr(self.workflow,'connection_lock',None)
+        with lock if lock is not None else contextlib.nullcontext():
+            self.migrate_root()
+            current=self.workflow.get(user,tid)
+            source_files={str(f['id']):f for f in current.get('files') or [] if f.get('id') is not None}
+            if any(value not in source_files for value in ids):raise AppError('LIBRARY_FILE_CHANGED','任务文件已变化，请刷新',409)
+            existing=self.store.one('SELECT * FROM library_tasks WHERE transfer_id=? ORDER BY created_at DESC LIMIT 1',(str(tid),))
+            if existing:return self._extend_existing(user,existing,source_files,ids,owner,following)
+            task_id=secrets.token_hex(16);now=time.time();root=self._destination(tid,task_id)
+            if not root.is_relative_to(self.root):raise AppError('UNSAFE_LIBRARY_PATH','入库目录不安全',503)
+            metadata={'mikan_id':mikan_id,'title':str(source.get('title') or ''),'season':season,
+                      'transfer_id':str(tid),'release_hash':str(naming.get('resource_hash') or source.get('infohash') or ''),
+                      'owner_is_admin':bool(user.get('is_admin'))}
+            pairs=set()
+            items=[]
+            for file_id in ids:
+                file=source_files[file_id];relative=self._safe_name(str(file.get('name') or ''))
+                try:size=int(file.get('size'))
+                except (TypeError,ValueError):raise AppError('LIBRARY_SIZE_INVALID','文件大小未确认',409)
+                if size<0:raise AppError('LIBRARY_SIZE_INVALID','文件大小未确认',409)
+                if _is_video(str(relative)):pairs.update(_episodes(str(relative),season))
+                item_id=secrets.token_hex(16);items.append((item_id,task_id,file_id,str(relative),size,str(root/relative),'QUEUED',''))
+            episodes=sorted({episode for item_season,episode in pairs if season is None or item_season in {None,season}})
+            missing=sorted(set(aired)-set(episodes))
+            with self.store.transaction() as db:
+                if not self._following_valid(db,owner,following):return None
+                # Manual requests and RSS dispatch have separate workers. Recheck
+                # under the write lock so both cannot create a job for one transfer.
+                concurrent=db.execute('SELECT * FROM library_tasks WHERE transfer_id=? ORDER BY created_at DESC LIMIT 1',(str(tid),)).fetchone()
+                concurrent=dict(concurrent) if concurrent else None
+                if not concurrent:
+                    self._reserve_targets(db,items)
+                    db.execute('INSERT INTO library_tasks (id,transfer_id,owner_user_id,status,root_path,metadata,expected_episodes,aired_episodes,episodes,missing_episodes,error,lease_until,lease_owner,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                               (task_id,str(tid),owner,'QUEUED',str(root),json.dumps(metadata,ensure_ascii=False),json.dumps(expected),json.dumps(aired),json.dumps(episodes),json.dumps(missing),'',0,None,now,now))
+                    db.executemany('INSERT INTO library_items VALUES(?,?,?,?,?,?,?,?)',[(x[0],x[1],x[2],x[3],x[4],x[5],x[6],x[7]) for x in items])
+            if concurrent:return self._extend_existing(user,concurrent,source_files,ids,owner,following)
+            return self.task(user,task_id)
 
     def request(self,user,tid,data=None):
         """Durable, explicit VPS intent; a cloud-only action never creates one."""
@@ -311,6 +323,10 @@ class Library:
         return season,expected,aired
 
     def _claim(self,library_id=None):
+        lock=getattr(self.workflow,'connection_lock',None)
+        with lock if lock is not None else contextlib.nullcontext():return self._claim_locked(library_id)
+
+    def _claim_locked(self,library_id=None):
         now=time.time();owner=secrets.token_hex(8)
         with self.store.transaction() as db:
             if library_id:
@@ -376,8 +392,12 @@ class Library:
                     with self.store.transaction() as db:db.execute("UPDATE library_items SET status='FAILED',error=? WHERE id=?",(error.message,item['id']))
                     raise
             self._finish(library_id,'COMPLETE')
-        except AppError as error:self._finish(library_id,'FAILED',error.message)
-        except Exception:self._finish(library_id,'FAILED','入库任务处理失败，请重试')
+        except AppError as error:
+            self.store.log('error','library','TASK_ERROR',row['transfer_id'],code=error.code)
+            self._finish(library_id,'FAILED',error.message)
+        except Exception:
+            self.store.log('error','library','TASK_ERROR',row['transfer_id'],code='UNEXPECTED_ERROR')
+            self._finish(library_id,'FAILED','入库任务处理失败，请重试')
         return self.task(None,library_id)
 
     def run(self,library_id):
@@ -465,3 +485,5 @@ class Library:
         return {'items':items}
 
     def migrate_root(self):return migrate_library(self)
+
+    def validate_root(self,name):return plan_root(self,name)

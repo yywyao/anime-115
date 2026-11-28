@@ -18,11 +18,21 @@ class LocalRootMigration(unittest.TestCase):
     setUp=library_tests.LibraryTests.setUp
     tearDown=library_tests.LibraryTests.tearDown
 
+    def test_custom_root_moves_existing_downloads_and_task_paths_in_both_directions(self):
+        task=self.library.enqueue(self.user,'transfer-1',{'file_ids':['f1','f2']});self.library.run(task['task_id'])
+        before=self.library.root/'anime';inode=before.stat().st_ino;downloads=len(self.workflow.downloads)
+        self.store.set_setting('cloud_root_name','我的番剧');self.library.migrate_root()
+        target=self.library.root/'我的番剧';self.assertEqual(target.stat().st_ino,inode);self.assertFalse(before.exists())
+        self.assertTrue(all(Path(row['target_path']).is_relative_to(target) and Path(row['target_path']).is_file() for row in self.store.all('SELECT target_path FROM library_items')))
+        self.store.set_setting('cloud_root_name','anime');self.library.migrate_root()
+        self.assertEqual(before.stat().st_ino,inode);self.assertEqual(len(self.workflow.downloads),downloads)
+
     def legacy(self):
         task=self.library.enqueue(self.user,'transfer-1',{'file_ids':['f1','f2']})
         self.library.run(task['task_id'])
         new=self.library.root/'anime';old=self.library.root/'mikan'
         rename_directory(new,old)
+        with self.store.transaction() as db:db.execute("DELETE FROM settings WHERE key='library_root_name'")
         with self.store.transaction() as db:
             for table,column in [('library_tasks','root_path'),('library_items','target_path')]:
                 for row in list(db.execute(f'SELECT id,{column} FROM {table}')):
@@ -137,6 +147,18 @@ class DirectorySettings(Harness):
         self.assertEqual(status,200,data);self.assertTrue(data['cookie_verified']);return data
 
     def save(self,name):return self.request('POST','/api/settings/connection/directory',{'name':name})
+
+    def test_local_name_conflict_does_not_change_the_cloud_directory(self):
+        self.bind();self.app.library.migrate_root();before=self.store.binding();foreign=self.app.library.root/'私人目录';foreign.mkdir();(foreign/'keep').write_bytes(b'private')
+        self.verify();status,error,_=self.save('私人目录');self.assertEqual(status,409,error)
+        self.assertEqual(error['code'],'LIBRARY_ROOT_CONFLICT');self.assertEqual(self.store.binding(False)['root_name'],'anime')
+        self.assertEqual(self.state.folders[before['root_cid']]['name'],'anime');self.assertEqual((foreign/'keep').read_bytes(),b'private')
+        self.assertTrue(self.app.workflow.connection_status()['cookie_verified'])
+
+    def test_custom_directory_name_is_shared_with_vps(self):
+        self.verify();status,data,_=self.save('番剧库');self.assertEqual(status,200,data)
+        self.assertEqual(self.store.binding()['root_name'],'番剧库');self.assertTrue((self.app.library.root/'番剧库').is_dir())
+        self.assertEqual(self.store.setting('library_root_name'),'番剧库')
 
     def test_ck_verification_is_read_only_and_directory_is_a_separate_step(self):
         self.config.alist_password=''

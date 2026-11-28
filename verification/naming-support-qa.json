@@ -1,0 +1,71 @@
+{
+  "success": true,
+  "scope": "Local-only HTTP cloud fixtures, real filesystem writes in isolated test directories and the bundled public TMDB snapshot. No real cloud submissions or new 115 logins.",
+  "windows": {
+    "tests": 285,
+    "success": true,
+    "skipped": 1,
+    "skip": "Windows symlink permission; covered on Linux"
+  },
+  "linux": {
+    "tests": 74,
+    "success": true,
+    "network": "none",
+    "public_catalog_snapshot_included": true
+  },
+  "frontend": {
+    "unit_tests": 12,
+    "desktop_flow_checks": 41,
+    "mobile_flow_checks": 41,
+    "pack_preview_desktop_mobile": true
+  },
+  "naming": {
+    "tmdb_api_configured": false,
+    "tmdb_chinese_series_title": "\u5f39\u73e0\u6c7d\u6c34\u74f6\u91cc\u7684\u5343\u5c81\u540c\u5b66",
+    "single_episode": 17,
+    "combined_ranges": [
+      [
+        15,
+        16
+      ],
+      [
+        15,
+        17
+      ],
+      [
+        1,
+        111
+      ]
+    ],
+    "independent_file_packs": [
+      12,
+      24
+    ],
+    "no_range_pack_uses_observed_episodes": [
+      15,
+      17,
+      20
+    ],
+    "mixed_subtitle_resolution_keeps_each_file_labels": true,
+    "offset_applied_once": true,
+    "missing_episode12_blocks_rename_and_publish": true,
+    "late_episode12_preserves_existing_ids_and_reuses_cloud_job": true
+  },
+  "storage": {
+    "cloud_and_vps_share_custom_root": true,
+    "path": "custom-root/TMDB-Chinese-series/series - SxxExx [group] [subtitles] [resolution].ext",
+    "existing_downloads_migrated_without_redownload": true,
+    "collision_and_outside_paths_rejected": true
+  },
+  "diagnostics": {
+    "retention_days": 14,
+    "max_records": 5000,
+    "duplicate_events_coalesced": true,
+    "admin_csrf_checked": true,
+    "private_credentials_urls_and_paths_not_exported": true,
+    "feedback_preview_before_github_draft": true,
+    "actual_github_issue_created": false
+  },
+  "real_115_login": false,
+  "new_real_cloud_tasks": 0
+}

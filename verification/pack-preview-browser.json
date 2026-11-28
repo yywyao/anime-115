@@ -1,0 +1,28 @@
+{
+  "success": true,
+  "scope": "Local-only cloud fixtures; no real cloud submissions",
+  "results": [
+    {
+      "device": "desktop",
+      "success": true,
+      "missing_episode12_shown": true,
+      "incomplete_pack_confirmation_blocked": true,
+      "late_file_refresh_detects_all12": true,
+      "tmdb_chinese_names": true,
+      "complete_pack_confirmation_enabled": true,
+      "mobile_overflow": false,
+      "page_errors": 0
+    },
+    {
+      "device": "mobile",
+      "success": true,
+      "missing_episode12_shown": true,
+      "incomplete_pack_confirmation_blocked": true,
+      "late_file_refresh_detects_all12": true,
+      "tmdb_chinese_names": true,
+      "complete_pack_confirmation_enabled": true,
+      "mobile_overflow": false,
+      "page_errors": 0
+    }
+  ]
+}

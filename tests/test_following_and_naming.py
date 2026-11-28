@@ -116,7 +116,7 @@ class Following(Harness):
         self.state.rss_items=[self.item('c')];self.app.rss.poll(b);self.assertEqual(self.state.submit_count,1)
     def test_rss_opt_in_runs_separate_vps_download_after_rename(self):
         self.bind()
-        self.catalog.save_works([{'id':'mikan:236','mikan_id':'236','title':'测试动漫','tmdb_id':77,
+        self.catalog.save_works([{'id':'mikan:236','mikan_id':'236','title':'测试动漫','series_title':'测试动漫','tmdb_id':77,
                                   'tmdb_season':2,'tmdb_mapping':{'status':'linked','id':77,'type':'tv','season':2},
                                   'provider_ids':{'tvdb':'123'},'episodes':[
                                       {'season_number':2,'episode_number':1,'air_date':'2020-01-01'}]}])
@@ -188,7 +188,7 @@ class Naming(Harness):
         self.assertFalse(Organizer.tmdb_episode_confirmed({**work,'tmdb_mapping':{'status':'season_ambiguous'}},2,3))
 
     def ready(self):
-        self.bind();self.catalog.save_works([{'id':'test-work','mikan_id':'236','title':'测试动漫','tmdb_season':2,'tmdb_mapping':{'status':'linked'},'provider_ids':{'tvdb':'123'}}])
+        self.bind();self.catalog.save_works([{'id':'test-work','mikan_id':'236','title':'测试动漫','series_title':'测试动漫','tmdb_id':77,'tmdb_season':2,'tmdb_mapping':{'status':'linked','type':'tv','id':77,'season':2},'provider_ids':{'tvdb':'123'}}])
         job=self.app.workflow.create(self.user,'magnet:?xt=urn:btih:'+HASH,'[测试字幕组] 测试动漫 - 01 [简日][1080p]','test-work')
         self.state.complete();self.app.workflow.poll(job['id']);return self.app.workflow.get(self.user,job['id'])
     def test_preview_then_rename_keeps_scope_sidecars_and_download_bytes(self):

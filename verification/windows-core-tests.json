@@ -1,7 +1,7 @@
 {
-  "verified_utc": "2026-11-28T10:51:41.910621+00:00",
+  "verified_utc": "2026-11-28T19:03:53.357317+00:00",
   "python": "3.12.14",
-  "tests_run": 258,
+  "tests_run": 285,
   "success": true,
   "cases": [
     {
@@ -250,6 +250,30 @@
     },
     {
       "name": "tests.test_detail_artwork.ArtworkSelection.test_only_neutral_landscape_backgrounds_and_japanese_logos_are_selected",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_diagnostics.DiagnosticTests.test_admin_authorization_csrf_and_invalid_filters",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_diagnostics.DiagnosticTests.test_error_log_does_not_record_request_body_or_query",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_diagnostics.DiagnosticTests.test_feedback_redacts_credentials_private_urls_and_paths_before_preview",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_diagnostics.DiagnosticTests.test_large_feedback_uses_bounded_draft_and_keeps_complete_local_report",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_diagnostics.DiagnosticTests.test_logs_persist_codes_but_never_provider_body_cookie_or_path",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_diagnostics.DiagnosticTests.test_retention_is_bounded_by_age_and_count",
       "result": "passed"
     },
     {
@@ -625,6 +649,78 @@
       "result": "passed"
     },
     {
+      "name": "tests.test_naming_without_api.NamingWithoutAPI.test_batch_with_separate_files_keeps_individual_numbers",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_naming_without_api.NamingWithoutAPI.test_combined_file_keeps_both_episode_numbers_in_cloud_and_vps",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_naming_without_api.NamingWithoutAPI.test_complete_twenty_four_episode_pack",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_naming_without_api.NamingWithoutAPI.test_explicit_file_season_conflict_is_not_guessed_as_first_season",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_naming_without_api.NamingWithoutAPI.test_late_pack_file_is_refreshed_and_completed_without_resubmitting",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_naming_without_api.NamingWithoutAPI.test_legacy_range_review_recovers_without_a_second_cloud_job",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_naming_without_api.NamingWithoutAPI.test_long_combined_pack_is_not_limited_to_two_or_one_hundred",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_naming_without_api.NamingWithoutAPI.test_missing_tmdb_chinese_name_is_not_replaced_with_mikan_or_english",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_naming_without_api.NamingWithoutAPI.test_pack_episode_offset_applies_once_to_each_real_file",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_naming_without_api.NamingWithoutAPI.test_pack_keeps_actual_subtitle_versions_and_resolutions_per_file",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_naming_without_api.NamingWithoutAPI.test_pack_missing_a_declared_episode_never_claims_complete",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_naming_without_api.NamingWithoutAPI.test_pack_without_a_declared_range_uses_real_files_without_filling_gaps",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_naming_without_api.NamingWithoutAPI.test_public_tmdb_snapshot_has_exact_chiramune_chinese_name",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_naming_without_api.NamingWithoutAPI.test_season_pack_with_twelve_independent_files",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_naming_without_api.NamingWithoutAPI.test_sonarr_episode_conflict_preserves_original_file",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_naming_without_api.NamingWithoutAPI.test_sonarr_outage_is_optional_but_identity_conflict_still_blocks",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_naming_without_api.NamingWithoutAPI.test_three_episode_combined_file_retains_entire_range",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_naming_without_api.NamingWithoutAPI.test_user_single_episode_uses_tmdb_chinese_and_custom_root_without_api",
+      "result": "passed"
+    },
+    {
       "name": "tests.test_presentation.ArtworkLanguage.test_only_japanese_portrait_poster_is_selected_for_the_exact_season",
       "result": "passed"
     },
@@ -729,6 +825,10 @@
       "result": "passed"
     },
     {
+      "name": "tests.test_root_migration.DirectorySettings.test_custom_directory_name_is_shared_with_vps",
+      "result": "passed"
+    },
+    {
       "name": "tests.test_root_migration.DirectorySettings.test_default_name_conflict_does_not_invalidate_ck_or_adopt_private_files",
       "result": "passed"
     },
@@ -745,11 +845,19 @@
       "result": "passed"
     },
     {
+      "name": "tests.test_root_migration.DirectorySettings.test_local_name_conflict_does_not_change_the_cloud_directory",
+      "result": "passed"
+    },
+    {
       "name": "tests.test_root_migration.DirectorySettings.test_missing_bound_directory_does_not_prevent_ck_verification",
       "result": "passed"
     },
     {
       "name": "tests.test_root_migration.LocalRootMigration.test_active_download_and_update_health_check_defer_migration",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_root_migration.LocalRootMigration.test_custom_root_moves_existing_downloads_and_task_paths_in_both_directions",
       "result": "passed"
     },
     {
@@ -1044,36 +1152,37 @@
     "mikan115/batch.py": "9e6ec286d57e59fe08fc1959b05baee358ef0b8b9825dda465b3225afbb3451c",
     "mikan115/catalog.py": "5276c72bfdae34ddebe59be2b7a958d6a849994d679d19d95df3a003f87625fa",
     "mikan115/catalog_sync.py": "65c5e36dacb06fbd223d2ebaae8759bde79240048fd03baa8a8d0c3c63738fd9",
-    "mikan115/cloud_layout.py": "95c1362db78dab46831e923232fb233b7ee39e33e2ff5cdb99573e999a7359d3",
+    "mikan115/cloud_layout.py": "5557c8f6e182778d9d2f84ef45fc7776179a4cbb019fea4113e6acdb567cfdc8",
     "mikan115/config.py": "e7fc7a2fbfc857321a03739a0cd42818442feb44fff32b1ebb4839b91dc1e36e",
+    "mikan115/diagnostics.py": "234b96febaef3d97141d7f2a8470ef489574dca2e175619a2a5dab6d03bb0d2d",
     "mikan115/errors.py": "0d16ff3d29664623429e5e4ea2f66962765e6a6410afe38879a8f7d530d025a6",
     "mikan115/feed_matching.py": "c747619b8315e17b8f70a5c7ad19c321fba3209b7c14ee35f4483bd2b0d3b90d",
     "mikan115/feed_sources.py": "535aa3ce37c7af4db1670ca8cf3b37492766343130c88d093d8f76181f517400",
-    "mikan115/following.py": "58b7155cd0b444f7aacd168c957b377e79e6a03041a97810c3fb8c3a2360e0df",
+    "mikan115/following.py": "844c03002c728808825446e4d310e6bc6e28e5981d0052cf75dc5dd36f5d3bc1",
     "mikan115/http_client.py": "7624434c4bf47476720c0a491adeccf295c1c70592bb414deda339dded95c7a9",
     "mikan115/inventory.py": "dcbb5e5c13bea7d1e5c8e84487d823397f38261dd6d0713eb407f620bf9d9403",
-    "mikan115/library.py": "598b1c9517ec517186fd31aa9e97b44fd9fdc025aab77356ead5bafda96be494",
-    "mikan115/library_paths.py": "9653e0511935f35c8d8e93f4eeec9e46cada3cecc37a66eab485305496f7f0bb",
+    "mikan115/library.py": "b883591136cd3bd73045825563596c59d358442e4a23e2e0013aa2851b30a719",
+    "mikan115/library_paths.py": "30985d4d2a9a812879da38d49f0c8f80f5ec5f2f4eafc56b84423b12d76a9ebc",
     "mikan115/magnet_import.py": "b484d5db9aaa48fd34934270d38784ebc87d5b63f81ba5b5445cee78cbb17615",
     "mikan115/metadata.py": "b215d78e9168c5dcf3cc969c8f74b70ed9d5cb64b3fe5dfc963ba1ea3e088c24",
     "mikan115/mikan_parser.py": "f65d3c9e95b8e63ec2befee55b7b68be212f4ee52d7dcc476f12b597cb985456",
-    "mikan115/organizer.py": "d7bae05ba21264d0618464bf898ff1351590c181912d80ca3e9a2768c8d00452",
+    "mikan115/organizer.py": "4d9cc0138126a562ee834af8ceffecff27785ada9c57b7a0d78518f290a9d0b9",
     "mikan115/pan115.py": "625384d7d4ca3bac14111c8bd59c92826ff3dc9e45581667d7a4947d9635fe0a",
     "mikan115/presentation.py": "db2587dcf9664b90514f6b435b24e38db3fbdc338a4de3dc1a795d82b35f6e16",
     "mikan115/public_presentation.py": "4350acb816760f0ff330ea8d39b06b22a85bfcaf5371e39150967bf7f08b7a88",
     "mikan115/releases.py": "38586e2c2fb662394c09dd40f5b82f2c07f800b26fb52f30a46355c3a111e6ff",
     "mikan115/rss.py": "11cbcb3dc0bdc2f35e38205f386d6c0a97908d7f2e5c61a2ecb9efdb99eda749",
     "mikan115/search.py": "8f017a8e5669a43bedad32dd6b3d99a0fcb5ce31d803db892044c2fb2868fc56",
-    "mikan115/server.py": "4b89dd5761b4c607dce45e6b00918dbfe0a42b26c0f1d571cc20a4818264d5e1",
+    "mikan115/server.py": "4f50ede2211e3e59fa6c56dc6ed87ad89bbddd4d94e8f6e4fc8a60a40c57ce68",
     "mikan115/sonarr.py": "4107512ae13b988245d01ee76d217bb5c353659410e44f2268a10ae1676c7b2b",
-    "mikan115/store.py": "5a4fe31ccc101718e18080770921bda21a14f8855235bb9f0c5bf2f8cca3e615",
+    "mikan115/store.py": "6a30f5cabc136e510aa7e39c47a2a0fa58366e372a508058d1f9c77b24ee8063",
     "mikan115/supervisor.py": "2743c856306461a805a6e75e1292694a5337330ccc7e99e5e85f5bc805d6e98a",
     "mikan115/torrent.py": "c823fa17b1ed208bee27b0382096b8b11d3fa8640aa494fe0d2e11ef955cc85d",
     "mikan115/tracking_catalog.py": "32a432c0801d4c4c91d315b34d1cf1a465f7275648957ebff99d55c0190706da",
-    "mikan115/updater.py": "d4b5b05e3e21a03d76921ab1a23575668c2e125cc3277e098056b989278d8136",
-    "mikan115/workflow.py": "a5a045003082a407749c3da0c446d57b0d1a22dd3b38a2ebb878ed14b21ebbac",
+    "mikan115/updater.py": "786846edc8ed038a36781db306149c9dee7980fdbecd001b855abaaaf6145c31",
+    "mikan115/workflow.py": "e11adfbaedd0141e1d52e1ade37854dc851778e14408fe83a18c873eea20e5b1",
     "mikan115/__init__.py": "76cc8c988f15dfe1edb00c35815cba83409b22cb00ba60e592a90e16b11ad8b4",
     "static/assets/mikan115-app.js": "914ae28a12936f2489e53c4ffc0dc4b154fae793999afe408e4f9767987913af",
-    "static/mikan115-ui.js": "bed4395849699eadf0e2ad7829472194b81640871eb8b0cb96af67afda2eb6ca"
+    "static/mikan115-ui.js": "dccd26b33561d35ea99d06943a1d20f9c9c72576f8895276dc3907128718b856"
   }
 }

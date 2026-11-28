@@ -12,6 +12,11 @@ from .errors import AppError
 
 
 SCHEMA = '''
+CREATE TABLE IF NOT EXISTS diagnostic_logs (
+ id INTEGER PRIMARY KEY, created_at REAL NOT NULL, last_seen REAL NOT NULL,
+ level TEXT NOT NULL, component TEXT NOT NULL, event TEXT NOT NULL,
+ task_id TEXT NOT NULL DEFAULT '', details TEXT NOT NULL, occurrences INTEGER NOT NULL DEFAULT 1);
+CREATE INDEX IF NOT EXISTS diagnostic_recent ON diagnostic_logs(last_seen DESC);
 CREATE TABLE IF NOT EXISTS users (
  id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
  password_hash TEXT NOT NULL, is_admin INTEGER NOT NULL DEFAULT 0,
@@ -195,6 +200,12 @@ class Store:
     def event(self, tid, kind, message):
         with self.transaction() as c:
             c.execute('INSERT INTO transfer_events(transfer_id,kind,message,created_at) VALUES(?,?,?,?)', (tid,kind,message,time.time()))
+        self.log('info','transfer','TASK_EVENT',tid,stage=kind)
+
+    def log(self,level,component,event,task_id='',**details):
+        from .diagnostics import record
+        try:record(self,level,component,event,task_id,details)
+        except sqlite3.Error:pass  # Diagnostics cannot interrupt a completed provider operation.
 
     def cache_get(self, key, stale=False):
         row = self.one('SELECT * FROM catalog_cache WHERE key=?', (key,))

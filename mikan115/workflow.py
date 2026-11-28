@@ -309,6 +309,8 @@ class Workflow:
         if not set(values)<=allowed:raise RuntimeError('Unknown transfer column')
         values['updated_at']=time.time()
         with self.store.transaction() as c:c.execute('UPDATE transfers SET '+','.join(k+'=?' for k in values)+' WHERE id=?',(*values.values(),tid))
+        if values.get('error_code'):self.store.log('warning','transfer','TASK_ERROR',tid,code=values['error_code'])
+        if values.get('state'):self.store.log('info','transfer','TASK_STATE',tid,stage=values['state'])
 
     def submit(self,tid):
         with self.connection_lock:

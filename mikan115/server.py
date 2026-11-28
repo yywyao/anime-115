@@ -33,6 +33,7 @@ from .tracking_catalog import TrackingCatalog
 from .updater import Updates,read_json
 from .magnet_import import MagnetImport
 from .releases import VERSIONS
+from .diagnostics import Diagnostics
 
 
 class Application:
@@ -52,6 +53,7 @@ class Application:
         self.workflow.inventory=self.inventory
         self.tracking_catalog=TrackingCatalog(self.catalog,self.metadata)
         self.updates=Updates(self.store,config)
+        self.diagnostics=Diagnostics(self.store,config)
         self.magnet_import=MagnetImport(self.workflow,self.inventory,self.library,self.catalog)
         if self.auth.setup_required() and not config.setup_token and not self.store.setting('setup_token'):
             self.store.set_setting('setup_token',secrets.token_urlsafe(32))
@@ -64,7 +66,8 @@ class Application:
         def run():
             while not self.stop_event.is_set():
                 try:self.workflow.tick();self.organizer.tick();self.layout.tick()
-                except Exception:
+                except Exception as error:
+                    self.store.log('error','server','WORKER_FAILED',code=getattr(error,'code','UNEXPECTED_ERROR'))
                     # Never print provider exception bodies; they can contain account cookies.
                     print('Worker iteration failed; durable task state retained.',flush=True)
                 self.stop_event.wait(max(1,self.config.worker_interval))
@@ -72,7 +75,9 @@ class Application:
         def run_library():
             while not self.stop_event.is_set():
                 try:self.rss.enqueue_downloads(self.library);self.library.tick()
-                except Exception:print('Library worker failed; durable task state retained.',flush=True)
+                except Exception as error:
+                    self.store.log('error','library','WORKER_FAILED',code=getattr(error,'code','UNEXPECTED_ERROR'))
+                    print('Library worker failed; durable task state retained.',flush=True)
                 self.stop_event.wait(max(1,self.config.worker_interval))
         self.library_worker=threading.Thread(target=run_library,name='mikan115-library',daemon=True);self.library_worker.start()
 
@@ -109,6 +114,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 
     def send_json(self,data,status=200,cookie=None):
+        if status>=400:
+            route='settings' if self.path.startswith('/api/settings/') else 'transfer' if self.path.startswith('/api/transfers') else 'other'
+            self.app.store.log('warning' if status<500 else 'error','server','REQUEST_FAILED',code=data.get('code','REQUEST_ERROR'),status=status,route=route)
         raw=json.dumps(data,ensure_ascii=False,separators=(',',':')).encode()
         raw,encoding=self.encode_body(raw)
         self.send_response(status);self.headers_common();self.send_header('Content-Type','application/json; charset=utf-8')
@@ -241,6 +249,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.session(admin=True);return self.send_json(self.app.metadata.status())
             if path=='/api/settings/updates':
                 self.session(admin=True);return self.send_json(self.app.updates.status())
+            if path=='/api/settings/logs':
+                self.session(admin=True);return self.send_json(self.app.diagnostics.logs(q.get('level',''),q.get('limit','50')))
+            if path=='/api/settings/diagnostics':
+                self.session(admin=True);return self.send_json(self.app.diagnostics.report())
             if path=='/api/admin/users':
                 self.session(admin=True);rows=self.app.store.all('SELECT * FROM users ORDER BY id')
                 return self.send_json({'users':[public_user(x) for x in rows]})
@@ -304,7 +316,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path=='/api/settings/connection/directory':
                 self.session(admin=True)
                 if set(data)!={'name'}:raise AppError('INVALID_CONNECTION_FIELDS','目录设置无效')
-                return self.send_json(self.app.workflow.configure_directory(data['name']))
+                with self.app.workflow.connection_lock:
+                    self.app.library.validate_root(data['name'])
+                    result=self.app.workflow.configure_directory(data['name'])
+                    self.app.library.migrate_root()
+                return self.send_json(result)
+            if path=='/api/settings/feedback':
+                self.session(admin=True);return self.send_json(self.app.diagnostics.feedback(data))
             if path=='/api/settings/metadata':
                 self.session(admin=True)
                 if set(data)-{'tmdb_credential','clear_tmdb'}:raise AppError('INVALID_METADATA_FIELDS','设置无效')

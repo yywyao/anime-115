@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory(prefix='mikan115-ui-',dir=root.parent) as temp:
         catalog.seed=pathlib.Path(temp)/'fixture-catalog.sqlite'
         db=sqlite3.connect(catalog.seed)
         db.execute('CREATE TABLE works(id TEXT PRIMARY KEY,mikan_id,title,year,season,weekday,payload)')
-        fixture={'id':'catalog~fixture','canonical_id':'catalog~fixture','mikan_id':'236','bangumiId':'236','title':'验收作品 第二季','year':2026,'defaultSeason':2,'display_season':2,'air_weekday':4,
+        fixture={'id':'catalog~fixture','canonical_id':'catalog~fixture','mikan_id':'236','bangumiId':'236','title':'验收作品 第二季','series_title':'验收作品','year':2026,'defaultSeason':2,'display_season':2,'air_weekday':4,
                  'poster_url':'https://mikanani.me/images/Bangumi/202610/c2a75f6a.jpg?width=400&format=webp',
                  'image':'https://mikanani.me/images/Bangumi/202610/c2a75f6a.jpg?width=400&format=webp',
                  'backdrop_url':'https://image.tmdb.org/t/p/original/ht6WUmez8cFbwlrFmGdjbYyn3RG.jpg',

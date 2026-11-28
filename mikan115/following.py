@@ -422,6 +422,7 @@ class RSS:
                     except AppError as e:self.decision(sub['id'],item['key'],'ERROR',e.message)
                 with self.store.transaction() as c:c.execute('UPDATE subscriptions SET last_polled=?,last_error=NULL WHERE id=?',(time.time(),sub['id']))
             except AppError as e:
+                self.store.log('warning','rss','WORKER_FAILED',code=e.code)
                 with self.store.transaction() as c:c.execute('UPDATE subscriptions SET last_polled=?,last_error=? WHERE id=?',(time.time(),e.message,sub['id']))
 
     def enqueue_downloads(self,library):

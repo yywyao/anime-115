@@ -86,7 +86,9 @@ class Updates:
 
     def state(self):return read_json(self.home/'status.json')
     def write(self,**fields):
-        state={**self.state(),**fields};atomic_json(self.home/'status.json',state);return state
+        state={**self.state(),**fields};atomic_json(self.home/'status.json',state)
+        if fields.get('phase')=='error':self.store.log('warning','update','WORKER_FAILED',code='UPDATE_FAILED')
+        return state
 
     def status(self):
         state=self.state();heartbeat=read_json(self.home/'supervisor.json')
@@ -106,8 +108,10 @@ class Updates:
         if root is None:return False
         try:tree=ast.parse((Path(root)/'mikan115/library_paths.py').read_bytes())
         except (OSError,SyntaxError):return False
-        return any(isinstance(node,ast.Assign) and isinstance(node.value,ast.Constant) and node.value.value=='anime' and
-            any(isinstance(target,ast.Name) and target.id=='STORAGE_ROOT_NAME' for target in node.targets) for node in tree.body)
+        constants={target.id:node.value.value for node in tree.body if isinstance(node,ast.Assign) and isinstance(node.value,ast.Constant)
+                   for target in node.targets if isinstance(target,ast.Name)}
+        custom=self.store.setting('library_root_name') not in (None,'anime')
+        return constants.get('STORAGE_ROOT_NAME')=='anime' and (not custom or constants.get('CUSTOM_ROOTS_VERSION')==1)
 
     def previous_root(self,version):
         if version and re.fullmatch('[a-f0-9]{40}',version):return self.home/'versions'/version

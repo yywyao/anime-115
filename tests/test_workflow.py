@@ -33,7 +33,7 @@ class Harness(unittest.TestCase):
         self.pan=lambda ck:Pan115(ck,LocalOnlyHTTP(3),my_base=self.mock.base+'/115-user',web_base=self.mock.base+'/115-web',offline_base=self.mock.base+'/115-offline')
         self.catalog=Catalog(self.store,self.config,LocalOnlyHTTP(3))
         self.app=Application(self.config,store=self.store,alist=self.alist,pan_factory=self.pan,catalog=self.catalog)
-        self.server=Server(('127.0.0.1',0),self.app);self.thread=threading.Thread(target=self.server.serve_forever,daemon=True);self.thread.start()
+        self.server=Server(('127.0.0.1',0),self.app);self.thread=threading.Thread(target=self.server.serve_forever,kwargs={'poll_interval':.02},daemon=True);self.thread.start()
         self.base='http://127.0.0.1:'+str(self.server.server_port)
         self.jar=http.cookiejar.CookieJar();self.client=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar));self.csrf=''
         self.request('POST','/api/auth/setup',{'username':'testadmin','password':'artificial-password-123','setup_token':self.config.setup_token})

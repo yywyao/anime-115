@@ -10,7 +10,7 @@ import time
 import unicodedata
 
 from .errors import AppError
-from .organizer import clean
+from .organizer import clean,series_title
 
 
 SCHEMA='''
@@ -87,7 +87,7 @@ class CloudLayout:
         if scope and (work.get('tmdb_mapping') or {}).get('status') in {'linked','episode_scope'}:
             key='tmdb:'+scope[0]+':'+str(scope[1])
             # TMDB's parent title is distinct from a season/episode display title.
-            title=work.get('series_title') or work.get('title') or work.get('title_original')
+            title=series_title(self.catalog,work) or work.get('title_original')
         else:
             bid=str(meta.get('bangumi_id') or work.get('mikan_id') or '')
             key='mikan:'+bid if bid.isdigit() else 'work:'+str(ident)
@@ -220,6 +220,7 @@ class CloudLayout:
             self.workflow.alist.list_files(binding['mount_path'])
             self.workflow.alist.list_files(prefix)
             self.store.event(task['id'],'FILES_ORGANIZED','已整理至系列目录')
+            self.store.log('info','storage','FILES_PUBLISHED',task['id'],files=len(ops))
             self.cleanup(pan,binding,self.row(task['id']))
 
     def move(self,pan,binding,row,op):

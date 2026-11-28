@@ -204,5 +204,5 @@ class MockServer(http.server.ThreadingHTTPServer):
     def __init__(self,state):super().__init__(('127.0.0.1',0),Handler);self.state=state
     @property
     def base(self):return 'http://127.0.0.1:'+str(self.server_port)
-    def start(self):self.thread=threading.Thread(target=self.serve_forever,daemon=True);self.thread.start();return self
+    def start(self):self.thread=threading.Thread(target=self.serve_forever,kwargs={'poll_interval':.02},daemon=True);self.thread.start();return self
     def close(self):self.shutdown();self.server_close();self.thread.join(timeout=5)
