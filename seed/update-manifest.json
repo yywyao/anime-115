@@ -25,12 +25,16 @@
       "size": 15487
     },
     "mikan115/cloud_layout.py": {
-      "sha": "ecfac571e5dd50bcf16848968cf18609d2bae1e2",
-      "size": 18765
+      "sha": "8596458797bdce67ce4a460a5a12cbad8e981c60",
+      "size": 18853
     },
     "mikan115/config.py": {
       "sha": "5849f7877b6478c5c0c88e8510ce9cb79f639a0b",
       "size": 2522
+    },
+    "mikan115/diagnostics.py": {
+      "sha": "aead7b782abc0a4339625698b3097512a1512550",
+      "size": 8432
     },
     "mikan115/errors.py": {
       "sha": "d26159bf584fe65890e7d508bed6ce3653f23a01",
@@ -45,8 +49,8 @@
       "size": 11824
     },
     "mikan115/following.py": {
-      "sha": "ca6beb5e6a9f909ce5a9424fba26c050a481c5d6",
-      "size": 38139
+      "sha": "124dae77b9b3897caf57f1ae0c313aa0a4b0bb15",
+      "size": 38215
     },
     "mikan115/http_client.py": {
       "sha": "e20c71a79376f8483a892040b4697e9ceb3b63ea",
@@ -57,12 +61,12 @@
       "size": 9606
     },
     "mikan115/library.py": {
-      "sha": "3c2c3bfa3460fab1e49b76935925a055d1350f7b",
-      "size": 30491
+      "sha": "159e7dcffdac2fb7dd5b82a5368510753a751a96",
+      "size": 31955
     },
     "mikan115/library_paths.py": {
-      "sha": "992150338ed884cc4426254f3867c7322df50322",
-      "size": 5328
+      "sha": "3fd0683ca542e52fceb07ca631b80516625c9615",
+      "size": 6303
     },
     "mikan115/magnet_import.py": {
       "sha": "8e5ccb9d9854d3bc3a93d35da697d1555029cecf",
@@ -77,8 +81,8 @@
       "size": 12167
     },
     "mikan115/organizer.py": {
-      "sha": "4b3a47ee052a443a035c667b875286ce4dfa6d2a",
-      "size": 13880
+      "sha": "1e10f52e1459e68f910287841421ff239b257afc",
+      "size": 19833
     },
     "mikan115/pan115.py": {
       "sha": "c54844e39cd7a39d8435302f1641ae76080b5913",
@@ -105,16 +109,16 @@
       "size": 1975
     },
     "mikan115/server.py": {
-      "sha": "b78ba6e5b540d6b92fedeb1ad41af27ed6029d07",
-      "size": 31856
+      "sha": "2aca8e39290e63b82204b03b307e42e9c7ea7e09",
+      "size": 33214
     },
     "mikan115/sonarr.py": {
       "sha": "af4a42f88e2d68b07fc58f4138efeb585a0eda18",
       "size": 6068
     },
     "mikan115/store.py": {
-      "sha": "7d1a83b5bad4ec006c9684006d92441e32e2a1d6",
-      "size": 10935
+      "sha": "9d190d2d894d5d61fb6f1a5a2cd3564bcc110869",
+      "size": 11632
     },
     "mikan115/supervisor.py": {
       "sha": "2d0adaa729585da7ff7efcdf7a9abad926cf59e4",
@@ -129,12 +133,12 @@
       "size": 3904
     },
     "mikan115/updater.py": {
-      "sha": "c1611aba163a07c43f86dd32cecccc07c69617bc",
-      "size": 17204
+      "sha": "175e6b69c8c29754d510b33be653814366604461",
+      "size": 17487
     },
     "mikan115/workflow.py": {
-      "sha": "355108d1d3330ca14ab7c86c1a79410f6105ed55",
-      "size": 33284
+      "sha": "c4560f2a61d966256ef77863a9049fc7f892b8d8",
+      "size": 33504
     },
     "requirements.txt": {
       "sha": "3d77201177d448b3aadf36527b64b33cac6763ad",
@@ -189,12 +193,12 @@
       "size": 221313
     },
     "static/mikan115-ui.js": {
-      "sha": "c4bf169dc57469cce6d09c9be8f4ed923d5f1989",
-      "size": 97402
+      "sha": "cea0f2cfa9eebe73c44d16e55047f2441be7aa2c",
+      "size": 104135
     },
     "static/mikan115.css": {
-      "sha": "9b12495ef9a5ebc3d340b6bd4c3394cf1facceb0",
-      "size": 33597
+      "sha": "2d2c2bdd4b8d1655f331510fe1f20d3778b5e892",
+      "size": 34962
     },
     "static/provider-logos/anilist.svg": {
       "sha": "96360866f1eac59ab16baa8b5d36ea698677c4d8",
@@ -235,5 +239,5 @@
   },
   "protocol": 1,
   "repository": "yywyao/anime-115",
-  "version": "8f4113da1ea1b6a594117d3ceb5ef0d77cfafebd"
+  "version": "0632eb82caaf7676595305727ff8c0d30a3d5f42"
 }
