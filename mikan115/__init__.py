@@ -1,3 +1,3 @@
-"""Portable Mikan browsing and isolated 115 cloud transfers."""
+"""Self-hosted anime automation and 115 media library management."""
 
 __version__ = '0.1.0'

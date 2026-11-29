@@ -12,4 +12,4 @@ if not shutil.which('docker'):
 subprocess.run(['docker','compose','version'],cwd=root,check=True,stdout=subprocess.DEVNULL)
 configure(root)
 subprocess.run(['docker','compose','up','-d','--build'],cwd=root,check=True)
-print('Website, AList and Sonarr started.')
+print('Anime115, AList and Sonarr started.')

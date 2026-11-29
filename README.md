@@ -1,4 +1,4 @@
-# Mikan115
+# Anime115
 
 面向 115 网盘的自托管动漫自动化媒体管理工具，支持多源 RSS 追番、云端转存、资源整理、VPS 实体入库与 STRM 云端媒体库，并可联动 Emby、Jellyfin 和 Plex。
 
@@ -28,7 +28,7 @@ cd anime-115
 python3 tools/start.py
 ```
 
-启动脚本自动初始化私有配置并启动 Mikan115、AList 和 Sonarr，保留已有配置。
+启动脚本自动初始化私有配置并启动 Anime115、AList 和 Sonarr，保留已有配置。
 
 默认访问地址：**http://127.0.0.1:8788**
 

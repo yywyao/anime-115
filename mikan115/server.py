@@ -176,7 +176,7 @@ class Server(http.server.ThreadingHTTPServer):
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    server_version='Mikan115/0.1'
+    server_version='Anime115/0.1'
     protocol_version='HTTP/1.1'
     def log_message(self,*args):
         pass # No request paths, query strings, account identifiers or bodies in access logs.
@@ -720,7 +720,7 @@ def main():
                 if state.get('active') and not started:app.start_worker();started=True
         threading.Thread(target=control,name='update-control',daemon=True).start()
     else:app.start_worker()
-    print(f'Mikan115 listening on {config.host}:{config.port}',flush=True)
+    print(f'Anime115 listening on {config.host}:{config.port}',flush=True)
     try:server.serve_forever()
     except KeyboardInterrupt:pass
     finally:app.close();server.server_close()
