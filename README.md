@@ -1,26 +1,26 @@
 # Mikan115
 
-面向 115 网盘的自托管动漫媒体管理工具。集成多源 RSS、云端转存、自动追番与文件整理，支持 VPS 实体媒体库及 STRM 云端播放链接，并可联动 Emby、Jellyfin 和 Plex。
+面向 115 网盘的自托管动漫自动化媒体管理工具，支持多源 RSS 追番、云端转存、资源整理、VPS 实体入库与 STRM 云端媒体库，并可联动 Emby、Jellyfin 和 Plex。
 
-[快速开始](#快速开始) · [使用指南](docs/usage.md) · [问题反馈](https://github.com/yywyao/anime-115/issues)
+[快速开始](#快速开始) · [使用指南](docs/usage.md) · [自动化配置](docs/automation.md) · [问题反馈](https://github.com/yywyao/anime-115/issues)
 
 ## 功能特性
 
 | 功能 | 说明 |
 | --- | --- |
-| 动漫目录 | 季度浏览、作品搜索及 Bangumi、TMDB 元数据同步 |
-| 自动追番 | 多源 RSS、蜜柑个人聚合订阅、全局偏好、自动补集与番剧日历 |
-| 资源管理 | 字幕组、字幕版本、分辨率、集数与关键词筛选，支持批量磁力导入和跨来源去重 |
-| 云端与服务器入库 | 支持追新和批量入库，115、VPS 和 STRM 独立统计库存，支持补缺及版本升级 |
-| 文件整理 | 季集号校对、合集完整性检查、自定义命名及季目录模板 |
-| 媒体服务 | Emby、Jellyfin、Plex 媒体库刷新，可选 NFO、STRM 健康检查及修复 |
-| 存储管理 | 只读媒体对账，VPS 流量、磁盘及下载时段限制，支持可选 FFprobe 检测 |
-| 系统维护 | 本地账号、凭据加密、增量更新、兼容版本回滚及脱敏诊断 |
-| 通知 | 站内消息、Telegram Bot、HTTPS Webhook，支持异常及恢复通知 |
+| 动漫目录 | 季度浏览、作品检索及 Bangumi、TMDB 元数据同步 |
+| 自动追番 | 蜜柑计划、动漫花园、Nyaa、ACG.RIP 多源 RSS，支持聚合订阅、全局偏好、日历、补集及归档 |
+| 资源管理 | 批量磁力导入、跨来源去重、质量评分、资源优选及版本升级 |
+| 自动整理 | 季集校对、合集完整性检查、自定义命名与目录模板、外挂字幕匹配 |
+| 媒体库入库 | 115、VPS、STRM 三种存储目标，独立库存、自动入库及链接修复 |
+| 媒体服务 | Emby、Jellyfin、Plex 自动刷新及可选 NFO 元数据 |
+| 存储与调度 | 受管目录扫描、媒体对账与关联登记、VPS 流量配额、磁盘阈值、限速及下载时段 |
+| 媒体检测 | 可选 FFprobe 检测本地视频、音频及字幕轨道 |
+| 系统维护 | 凭据加密、增量更新、兼容版本回滚、脱敏诊断及站内、Telegram、Webhook 通知 |
 
 ## 快速开始
 
-**环境要求：** Git、Python 3.12+、Docker、Docker Compose v2。云下载需可用的 115 账号及受支持的第三方客户端 Cookie。
+**环境要求：** Git、Python 3.12+、Docker、Docker Compose v2，以及可用的 115 账号和受支持的第三方客户端 Cookie（云下载功能）。
 
 ```bash
 git clone https://github.com/yywyao/anime-115.git
@@ -28,7 +28,7 @@ cd anime-115
 python3 tools/start.py
 ```
 
-启动脚本自动初始化配置并启动 Mikan115、AList 和 Sonarr，已有配置将保留。
+启动脚本自动初始化私有配置并启动 Mikan115、AList 和 Sonarr，保留已有配置。
 
 默认访问地址：**http://127.0.0.1:8788**
 
@@ -44,27 +44,34 @@ ssh -L 8788:127.0.0.1:8788 user@server
 
 1. 使用私有 `.env` 中的 `MIKAN_SETUP_TOKEN` 创建管理员账号。
 2. 在设置中验证 115 Cookie 并保存转存目录。
-3. 按需配置 TMDB API 或自定义 AList、Sonarr 服务。
+3. 按需配置 TMDB API、媒体服务器及下载限制。
 
 ## 工作流程
 
 ```mermaid
 flowchart LR
-    A["动漫目录 / RSS / 磁力"] --> B["筛选与去重"]
+    A["动漫目录 / RSS / 磁力"] --> B["筛选、质量评分与去重"]
     B --> C["115 云下载"]
-    C --> D["校验与整理"]
-    D --> E["115 网盘"]
-    E --> F["AList"]
-    F --> G["本地设备"]
-    F --> H["VPS 实体媒体库"]
-    E --> I["STRM 云端媒体库"]
-    H --> J["媒体服务器"]
-    I --> J
+    C --> D["校验与自动整理"]
+    D --> E["115 媒体库"]
+    E --> F["VPS 实体入库"]
+    E --> G["STRM 入库"]
+    F --> H["NFO / 媒体库刷新"]
+    G --> H
+    H --> I["Emby / Jellyfin / Plex"]
 ```
 
-115、VPS 实体文件及 STRM 分别记录状态。已有云端资源可复用于 VPS 下载，或在整理完成后生成 STRM 链接。
+已有云端文件可复用于 VPS 下载或 STRM 入库，无需重复转存。媒体库刷新和通知独立处理。
 
 ## 媒体库
+
+| 存储目标 | 说明 |
+| --- | --- |
+| 115 | 云端视频文件及字幕，按系列归档 |
+| VPS | 实体媒体文件，位于 `runtime/app/library/根目录名/` |
+| STRM | 云端播放链接，位于 `runtime/app/library/.strm/`，视频保留在 115 |
+
+默认系列目录示例：
 
 ```text
 anime/
@@ -73,17 +80,17 @@ anime/
     └── 系列名 - S01E02-E03 [字幕组] [简日] [1080p].mkv
 ```
 
-115 与 VPS 共用自定义根目录名称，默认 `anime`；VPS 文件位于 `runtime/app/library/根目录名/`。支持旧目录迁移、连续多集命名与合集完整性检查。未配置 TMDB API 时，可使用已确认的本地元数据完成符合条件的文件整理。
+支持自定义根目录、季目录及文件名模板。媒体对账在受管目录内扫描，可确认关联后登记已有资源，保留原始媒体文件。
 
-详见 [存储目录与迁移](docs/usage.md#存储目录与迁移) 和 [云端文件命名](docs/usage.md#云端文件命名)。
+STRM 播放通过应用及 AList 代理，仍会消耗服务器流量。播放链接可撤销，应妥善保护。真实播放器兼容性需在部署环境验证。
 
-## 媒体服务器
+## 下载与存储管理
 
-可在设置中连接 Emby、Jellyfin 或 Plex，选择媒体库及路径映射。实体文件和 STRM 入库后可自动刷新媒体库，并按需生成 NFO 元数据。
+在「设置 → VPS 限制」配置流量配额、磁盘阈值、限速、并发及下载时段。周期与时段使用 UTC。达到限制时 VPS 下载保留在队列，条件恢复后继续；115 云端转存独立运行。
 
-STRM 文件保存在 `runtime/app/library/.strm/`，视频仍存放在 115 网盘。生成的播放链接仅授权对应文件，可撤销。真实客户端播放兼容性需在部署环境验证。
+VPS 下载及 STRM 代理播放分别计量。媒体轨道检测需在应用运行环境额外提供 FFprobe，默认镜像未预装。
 
-详见 [追番、媒体库与通知](docs/automation.md)。
+详细配置见 [自动化指南](docs/automation.md)。
 
 ## 更新与维护
 
@@ -94,7 +101,7 @@ git pull --ff-only
 docker compose up -d --build
 ```
 
-更新前备份 `runtime/app` 与私有 `.env`，数据库及配套加密密钥须一并保留。目录迁移后仅支持恢复兼容当前存储布局的版本。
+更新前备份 `runtime/app` 与私有 `.env`，保留数据库及配套加密密钥。目录迁移后仅支持恢复兼容当前存储布局的版本。
 
 ## 文档与支持
 
@@ -104,11 +111,11 @@ docker compose up -d --build
 - [目录数据来源与署名](NOTICE-Catalog-Data.md)
 - [GitHub Issues](https://github.com/yywyao/anime-115/issues)
 
-管理员可在「日志与反馈」查看、导出诊断信息，并预览脱敏报告后前往 GitHub 提交问题。
+管理员可在「日志与反馈」导出诊断信息，预览脱敏报告后提交问题。
 
 ## 致谢
 
-[蜜柑计划](https://mikanani.me/) · [AList](https://github.com/AlistGo/alist) · [Bangumi](https://bangumi.tv/) · [TMDB](https://www.themoviedb.org/) · [Sonarr](https://sonarr.tv/) · [AutoBangumi](https://www.autobangumi.org/)
+[蜜柑计划](https://mikanani.me/) · [AList](https://github.com/AlistGo/alist) · [Bangumi](https://bangumi.tv/) · [TMDB](https://www.themoviedb.org/) · [Sonarr](https://sonarr.tv/) · [AutoBangumi](https://www.autobangumi.org/) · [Shoko](https://shokoanime.com/)
 
 本项目使用 TMDB 数据，但未经 TMDB 认可或认证。第三方许可及署名见 [数据声明](NOTICE-Catalog-Data.md) 与 [React 许可声明](NOTICE-React-MIT.txt)。
 
