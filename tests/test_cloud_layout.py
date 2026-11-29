@@ -136,6 +136,14 @@ class SeriesLayout(Harness):
         code,content,headers=self.request('GET',item['url'],headers={'Range':'bytes=2-5'},client=client,binary=True)
         self.assertEqual((code,content),(206,PAYLOAD[2:6]))
         self.assertEqual(headers['Content-Range'],f'bytes 2-5/{len(PAYLOAD)}')
+        code,content,headers=self.request('GET',item['url'],headers={'Range':'bytes=-3'},client=client,binary=True)
+        self.assertEqual((code,content),(206,PAYLOAD[-3:]))
+        self.assertEqual(headers['Content-Range'],f'bytes {len(PAYLOAD)-3}-{len(PAYLOAD)-1}/{len(PAYLOAD)}')
+        code,content,headers=self.request('HEAD',item['url'],client=client,binary=True)
+        self.assertEqual((code,content),(200,b''))
+        self.assertEqual(int(headers['Content-Length']),len(PAYLOAD))
+        code,error,_=self.request('GET',item['url'],headers={'Range':f'bytes={len(PAYLOAD)}-'},client=client)
+        self.assertEqual((code,error['code']),(416,'INVALID_RANGE'))
         self.app.workflow.configure_directory('动画仓库')
         self.app.library.migrate_root()
         repeated=self.request('POST',f'/api/transfers/{tid}/strm',selection)[1]['items'][0]
@@ -144,6 +152,20 @@ class SeriesLayout(Harness):
         self.assertEqual(self.request('POST','/api/strm/'+item['id']+'/revoke',{})[0],200)
         self.assertEqual(self.request('GET',item['url'],client=client)[0],404)
         self.assertEqual(self.state.submit_count,1)
+
+    def test_cloud_strm_parallel_ranges_are_independent(self):
+        tid=self.queue();self.finish(tid);self.app.layout.tick()
+        self.assertEqual(self.request('POST','/api/settings/media',{'strm_origin':self.base})[0],200)
+        file=self.store.one("SELECT id FROM transfer_files WHERE transfer_id=? AND name LIKE '%S02E01%'",(tid,))
+        item=self.request('POST',f'/api/transfers/{tid}/strm',{'file_ids':[file['id']]})[1]['items'][0]
+        client=urllib.request.build_opener()
+        ranges=['bytes=0-1','bytes=2-4','bytes=-3']
+        def fetch(value):
+            return self.request('GET',item['url'],headers={'Range':value},client=client,binary=True)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            results=list(pool.map(fetch,ranges))
+        self.assertEqual([result[0] for result in results],[206,206,206])
+        self.assertEqual([result[1] for result in results],[PAYLOAD[:2],PAYLOAD[2:5],PAYLOAD[-3:]])
 
     def test_strm_subscription_resume_inventory_and_repair_reuse_the_cloud_task(self):
         self.state.rss_items=[]
@@ -161,9 +183,16 @@ class SeriesLayout(Harness):
         worker.tick()
         self.assertEqual(self.app.strm.inventory(self.user['id']),[])
         self.assertEqual(self.request('POST','/api/subscriptions/'+sub['id'],{'enabled':True})[0],200)
-        worker.tick();worker.postprocess();worker.tick()
+        worker.tick()
         item=self.app.strm.inventory(self.user['id'])[0]
         path=Path(item['target_path']);original=path.read_bytes()
+        path.unlink()
+        worker.postprocess()
+        self.assertEqual(self.store.one("SELECT done FROM strm_postprocess")['done'],0)
+        path.write_bytes(original)
+        with self.store.transaction() as db:db.execute("UPDATE strm_postprocess SET due=0")
+        worker.postprocess();worker.tick()
+        self.assertEqual(self.store.one("SELECT done FROM strm_postprocess")['done'],1)
         self.assertTrue(path.with_suffix('.nfo').is_file())
         _,inventory=self.app.inventory.snapshot(self.user,'236',refresh=True)
         self.assertEqual(self.app.inventory.owned(inventory,'cloud'),{2})

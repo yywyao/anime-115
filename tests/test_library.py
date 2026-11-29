@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+import time
 
 from mikan115.errors import AppError
 from mikan115.library import Library
@@ -45,6 +46,27 @@ class LibraryTests(unittest.TestCase):
         self.user={'id':7,'is_admin':False}
 
     def tearDown(self):self.temp.cleanup()
+
+    def test_equal_size_file_created_after_queue_is_not_adopted(self):
+        result=self.library.enqueue(self.user,'transfer-1',{'file_ids':['f1']})
+        item=self.store.one('SELECT * FROM library_items WHERE library_task_id=?',(result['task_id'],))
+        path=Path(item['target_path']);path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_bytes(b'own')
+        self.assertEqual(path.stat().st_size,item['size'])
+        self.assertEqual(self.library.run(result['task_id'])['status'],'failed')
+        self.assertEqual(path.read_bytes(),b'own')
+        self.assertEqual(self.workflow.downloads,[])
+
+    def test_restart_recovers_a_file_published_by_the_same_task(self):
+        result=self.library.enqueue(self.user,'transfer-1',{'file_ids':['f1']})
+        ident=result['task_id'];claimed=self.library._claim(ident)
+        item=self.store.one('SELECT * FROM library_items WHERE library_task_id=?',(ident,))
+        self.library._download_item(claimed,item)
+        self.assertIsNotNone(self.store.one('SELECT identity FROM library_publish WHERE item_id=?',(item['id'],)))
+        with self.store.transaction() as db:db.execute('UPDATE library_tasks SET lease_until=0 WHERE id=?',(ident,))
+        self.assertEqual(self.library.run(ident)['status'],'complete')
+        self.assertEqual([request[-1] for request in self.workflow.downloads],['f1'])
+        self.assertIsNone(self.store.one('SELECT identity FROM library_publish WHERE item_id=?',(item['id'],)))
 
     def test_queue_is_persistent_and_summary_uses_explicit_file_ids(self):
         task=self.library.enqueue(self.user,'transfer-1',{'mikan_id':'236','file_ids':['f1','f2']})
@@ -121,6 +143,23 @@ class LibraryTests(unittest.TestCase):
         result=self.library.tick(1)
         self.assertEqual(result[0]['task_id'],task['task_id']);self.assertEqual(result[0]['status'],'complete')
         self.assertEqual(len(self.workflow.downloads),1)
+
+    def test_stale_worker_is_fenced_after_lease_takeover(self):
+        task=self.library.enqueue(self.user,'transfer-1',{'mikan_id':'236','file_ids':['f1']})
+        claimed=self.library._claim(task['task_id'])
+        self.assertTrue(self.library._lease_owned(claimed))
+        with self.store.transaction() as db:
+            db.execute("UPDATE library_tasks SET lease_owner='replacement-worker',lease_until=? WHERE id=?",(time.time()+180,task['task_id']))
+        self.assertFalse(self.library._lease_owned(claimed))
+
+    def test_stale_terminal_finish_cannot_release_replacement_reservation(self):
+        task=self.library.enqueue(self.user,'transfer-1',{'mikan_id':'236','file_ids':['f1']})
+        claimed=self.library._claim(task['task_id'])
+        with self.store.transaction() as db:
+            db.execute("UPDATE library_tasks SET lease_owner='replacement-worker',lease_until=? WHERE id=?",(time.time()+180,task['task_id']))
+        self.library._finish(task['task_id'],'FAILED','stale',claimed['lease_owner'])
+        self.assertEqual(self.store.one('SELECT status FROM library_tasks WHERE id=?',(task['task_id'],))['status'],'DOWNLOADING')
+        self.assertIsNotNone(self.store.one('SELECT 1 FROM traffic_reservations WHERE task_id=?',(task['task_id'],)))
 
     def test_size_mismatch_does_not_commit_partial_file(self):
         self.workflow.contents['f1']=b'wrong-size'

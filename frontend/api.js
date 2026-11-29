@@ -8,3 +8,22 @@ export async function api(path,options={}){
  if(!response.ok){const e=new Error(errorText(body.code,body.error||body.message));e.code=body.code;e.status=response.status;throw e;}return body;
 }
 export const post=(path,data={})=>api(path,{method:'POST',body:JSON.stringify(data)});
+
+export function usePolling(callback,interval,key){
+ const {useRef,useEffect}=window.Mikan115Runtime.React,latest=useRef(callback),active=useRef(null);
+ latest.current=callback;
+ async function run(replace){
+  const state=active.current;
+  if(!state||(state.request&&!replace))return;
+  state.request?.abort();const request=new AbortController();state.request=request;
+  try{await latest.current(request.signal);}finally{if(state.request===request)state.request=null;}
+ }
+ useEffect(()=>{
+  const state={request:null};active.current=state;run(false);
+  const refresh=()=>{if(!document.hidden)run(false);};
+  const timer=interval?setInterval(refresh,interval):null;
+  if(interval)document.addEventListener('visibilitychange',refresh);
+  return()=>{clearInterval(timer);document.removeEventListener('visibilitychange',refresh);state.request?.abort();if(active.current===state)active.current=null;};
+ },[interval,key]);
+ return ()=>run(true);
+}

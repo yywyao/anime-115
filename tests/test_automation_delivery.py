@@ -145,6 +145,27 @@ class FollowingAutomationTests(Harness):
         self.assertEqual(stored['resolutions'],['720p'])
         self.assertEqual(stored['codec_priority'],['h265'])
 
+    def test_global_apply_advances_waiting_vps_queue_revision(self):
+        self.bind()
+        with patch.object(self.app.rss,'read',return_value=[]):
+            sub=self.app.rss.create(self.user,{'bangumi_id':'236','rules':{'download_to_vps':True}})
+        task=self.app.workflow.create(self.user,'magnet:?xt=urn:btih:'+'a'*40,'[组] 测试动画 - 01 [1080p]','236')
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO following_downloads(subscription_id,transfer_id,revision,episodes_json) VALUES(?,?,?,?)',
+                       (sub['id'],task['id'],1,'[1]'))
+        self.assertEqual(self.request('POST','/api/settings/following',
+                                      {'global_rules':{'codec_priority':['h265']}})[0],200)
+        _,plan,_=self.request('POST','/api/settings/following/apply',{})
+        self.assertEqual(self.request('POST','/api/settings/following/apply',{'digest':plan['digest']})[1],{'updated':1})
+        row=self.store.one('SELECT revision,submitted,next_retry FROM following_downloads WHERE transfer_id=?',(task['id'],))
+        self.assertEqual(dict(row),{'revision':2,'submitted':0,'next_retry':0})
+
+        self.assertEqual(self.request('POST','/api/subscriptions/'+sub['id'],{'rules':{'storage_target':'cloud'}})[0],200)
+        self.app.rss.enqueue_downloads(self.app.library)
+        self.assertEqual(self.store.one('SELECT submitted FROM following_downloads WHERE transfer_id=?',(task['id'],))['submitted'],2)
+        self.assertEqual(self.store.all('SELECT * FROM library_requests'),[])
+        self.assertEqual(self.store.all('SELECT * FROM library_tasks'),[])
+
     def test_preferences_rank_allowed_resources_without_rejecting_unpreferred_variants(self):
         first={'key':'a','title':'作品 [01] [1080p] [HEVC] [简日] [内封] [WEB-DL]'}
         second={'key':'b','title':'作品 [01] [2160p] [AV1] [简日] [外挂] [BDRip]'}

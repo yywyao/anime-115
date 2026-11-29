@@ -1,6 +1,9 @@
 services:
   app:
-    build: .
+    build:
+      context: .
+      args:
+        INSTALL_FFPROBE: "${MIKAN_INSTALL_FFPROBE:-0}"
     restart: unless-stopped
     stop_grace_period: 90s
     user: "${APP_UID:-10001}:${APP_GID:-10001}"

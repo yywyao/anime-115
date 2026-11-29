@@ -9,15 +9,23 @@ from __future__ import annotations
 import datetime as _dt
 import contextlib
 import json
+import re
 import shutil
 import time
 from pathlib import Path
+try:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+except ImportError:  # pragma: no cover - Python 3.8 fallback
+    ZoneInfo = None
+    ZoneInfoNotFoundError = KeyError
 
 
 DEFAULTS = {
     "enabled": True,
     "monthly_limit_bytes": 0,
     "reset_day": 1,
+    "reset_minute": 0,
+    "timezone": "UTC",
     "disk_floor_bytes": 0,
     "bandwidth_limit_bps": 0,
     "max_concurrency": 1,
@@ -29,6 +37,7 @@ DEFAULTS = {
 _INT_FIELDS = {
     "monthly_limit_bytes": (0, 1 << 50),
     "reset_day": (1, 28),
+    "reset_minute": (0, 1439),
     "disk_floor_bytes": (0, 1 << 50),
     "bandwidth_limit_bps": (0, 1 << 40),
     "max_concurrency": (1, 8),
@@ -65,6 +74,27 @@ class ResourceLimits:
             store.set_setting("resource_limits", json.dumps(DEFAULTS, separators=(",", ":")))
 
     @staticmethod
+    def _timezone(value):
+        """Resolve an IANA zone or a fixed UTC offset without network access."""
+        if not isinstance(value, str) or not value or len(value) > 64:
+            raise ValueError("timezone")
+        if value == "UTC":
+            return _dt.timezone.utc
+        match = re.fullmatch(r"UTC([+-])(\d{2}):(\d{2})", value)
+        if match:
+            hours, minutes = int(match[2]), int(match[3])
+            if hours > 14 or minutes > 59 or (hours == 14 and minutes != 0):
+                raise ValueError("timezone")
+            delta = _dt.timedelta(hours=hours, minutes=minutes)
+            return _dt.timezone(delta if match[1] == "+" else -delta, name=value)
+        if ZoneInfo is None:
+            raise ValueError("timezone")
+        try:
+            return ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError("timezone") from None
+
+    @staticmethod
     def _clean(value):
         config = dict(DEFAULTS)
         if isinstance(value, dict):
@@ -73,10 +103,9 @@ class ResourceLimits:
                     continue
                 if key in _INT_FIELDS:
                     raw = value[key]
-                    if isinstance(raw, bool):
+                    if type(raw) is not int:
                         raise ValueError(key)
                     low, high = _INT_FIELDS[key]
-                    raw = int(raw)
                     if not low <= raw <= high:
                         raise ValueError(key)
                     config[key] = raw
@@ -91,6 +120,9 @@ class ResourceLimits:
                     ):
                         raise ValueError(key)
                     config[key] = sorted(set(value[key]))
+                elif key == "timezone":
+                    ResourceLimits._timezone(value[key])
+                    config[key] = value[key]
         return config
 
     def config(self):
@@ -98,7 +130,12 @@ class ResourceLimits:
             raw = json.loads(self.store.setting("resource_limits", "{}"))
         except (TypeError, ValueError):
             raw = {}
-        return self._clean(raw)
+        try:
+            return self._clean(raw)
+        except ValueError:
+            # A hand-edited or old malformed setting must not prevent workers
+            # from starting.  Explicit configure() calls still reject it.
+            return dict(DEFAULTS)
 
     def configure(self, values):
         if not isinstance(values, dict):
@@ -112,9 +149,12 @@ class ResourceLimits:
         return self.status()
 
     @staticmethod
-    def _period(now, reset_day):
-        now = now.astimezone(_dt.timezone.utc)
-        if now.day < reset_day:
+    def _period(now, reset_day, timezone=_dt.timezone.utc, reset_minute=0):
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=_dt.timezone.utc)
+        now = now.astimezone(timezone)
+        reset=now.replace(day=reset_day,hour=reset_minute//60,minute=reset_minute%60,second=0,microsecond=0,fold=0)
+        if now.astimezone(_dt.timezone.utc)<reset.astimezone(_dt.timezone.utc):
             month = now.month - 1
             year = now.year
             if month == 0:
@@ -125,7 +165,8 @@ class ResourceLimits:
 
     def period(self, now=None):
         now = now or _dt.datetime.now(_dt.timezone.utc)
-        return self._period(now, self.config()["reset_day"])
+        config = self.config()
+        return self._period(now, config["reset_day"], self._timezone(config["timezone"]),config['reset_minute'])
 
     def usage(self, now=None):
         period = self.period(now)
@@ -137,7 +178,7 @@ class ResourceLimits:
         values["period"] = period
         return values
 
-    def record(self, kind, amount, now=None, task_id=None):
+    def record(self, kind, amount, now=None, task_id=None, lease_owner=None, *, report=True):
         if kind not in _KINDS:
             raise ValueError("traffic kind")
         try:
@@ -157,8 +198,15 @@ class ResourceLimits:
                 (period, kind, amount, stamp),
             )
             if task_id and kind == "vps_download":
-                db.execute("UPDATE traffic_reservations SET bytes=MAX(0,bytes-?),updated_at=? WHERE task_id=? AND period=?", (amount, stamp, str(task_id), period))
-        return self.usage(now)
+                if lease_owner:
+                    db.execute("""UPDATE traffic_reservations SET bytes=MAX(0,bytes-?),updated_at=? WHERE task_id=?
+                        AND EXISTS(SELECT 1 FROM library_tasks WHERE id=? AND lease_owner=? AND status='DOWNLOADING')""",
+                               (amount,stamp,str(task_id),str(task_id),lease_owner))
+                else:db.execute('UPDATE traffic_reservations SET bytes=MAX(0,bytes-?),updated_at=? WHERE task_id=?',(amount,stamp,str(task_id)))
+        if report:return self.usage(now)
+
+    def meter(self,kind,*,task_id=None,lease_owner=None):
+        return TrafficMeter(self,kind,task_id,lease_owner)
 
     def gate(self):
         row = self.store.one("SELECT paused,reason,updated_at FROM resource_gate WHERE id=1")
@@ -197,7 +245,7 @@ class ResourceLimits:
         task_id = str(task_id)
         amount = max(0, int(amount or 0))
         now = now or _dt.datetime.now(_dt.timezone.utc)
-        config = self.config();period = self._period(now, config["reset_day"]);stamp = time.time()
+        config = self.config();period = self.period(now);stamp = time.time()
         with (contextlib.nullcontext(connection) if connection is not None else self.store.transaction()) as db:
             active=set()
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='library_tasks'").fetchone():
@@ -223,6 +271,8 @@ class ResourceLimits:
 
     def check(self, root, expected_bytes=0, *, now=None, include_concurrency=True):
         now = now or _dt.datetime.now(_dt.timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=_dt.timezone.utc)
         config = self.config()
         gate = self.gate()
         reasons = []
@@ -230,7 +280,7 @@ class ResourceLimits:
             reasons.append(gate["reason"] or "VPS 已暂停")
         if not config["enabled"]:
             reasons.append("VPS 下载已暂停")
-        local = now.astimezone(_dt.timezone.utc)
+        local = now.astimezone(self._timezone(config["timezone"]))
         if not self._in_window(local, config):
             reasons.append("当前不在下载时段")
         root = Path(root)
@@ -272,3 +322,28 @@ class ResourceLimits:
         if root is not None:
             result["check"] = self.check(root)
         return result
+
+
+class TrafficMeter:
+    """Checkpoint bytes in their observed billing period without per-chunk writes."""
+    def __init__(self,limits,kind,task_id,lease_owner):
+        self.limits,self.kind,self.task_id,self.owner=limits,kind,task_id,lease_owner
+        policy=limits.config()
+        self.policy=(policy['reset_day'],limits._timezone(policy['timezone']),policy['reset_minute'])
+        self.pending={};self.checked=time.monotonic();self.bytes=0
+
+    def add(self,amount,now=None):
+        now=now or _dt.datetime.now(_dt.timezone.utc)
+        period=self.limits._period(now,*self.policy)
+        if self.pending and period not in self.pending:self.flush()
+        self.pending.setdefault(period,[0,now])[0]+=amount;self.bytes+=amount
+        if self.bytes>=8*1024*1024 or time.monotonic()-self.checked>=5:self.flush()
+
+    def flush(self):
+        self.checked=time.monotonic()
+        for period,(amount,now) in tuple(self.pending.items()):
+            try:self.limits.record(self.kind,amount,now,self.task_id,self.owner,report=False)
+            except Exception:
+                with contextlib.suppress(Exception):self.limits.store.log('warning','library','TRAFFIC_ACCOUNTING_FAILED',code='TRAFFIC_ACCOUNTING_FAILED')
+                break
+            del self.pending[period];self.bytes-=amount

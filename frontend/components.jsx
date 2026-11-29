@@ -7,7 +7,7 @@ import {ServiceSettings} from './service-settings.jsx';
 import {MediaSettings} from './media-settings.jsx';
 import {ResourceLimitsSettings} from './resource-limits-settings.jsx';
 import {FollowManager,RenameButton} from './tracking.jsx';
-import {api,post,errorText} from './api.js';
+import {api,post,errorText,usePolling} from './api.js';
 const R=()=>window.Mikan115Runtime.React;
 const fonts=document.getElementById('mikan115-fonts');
 if(fonts){const show=()=>{fonts.media='all';};if(fonts.sheet)show();else fonts.addEventListener('load',show,{once:true});}
@@ -89,47 +89,69 @@ function Settings({user,go=goTo}){
 const labels={NEW:'等待中',SUBMITTING:'提交中',SUBMIT_UNKNOWN:'结果待核实',CLOUD_DOWNLOADING:'转存中',WAITING_FILES:'同步中',FILES_READY:'已完成',AUTH_REQUIRED:'需更新 CK',FAILED:'失败',CANCELED:'已停止',PAUSED:'已暂停'};
 const eventLabels={CREATED:'已创建',CLOUD_SUBMITTED:'已提交',RECOVERED:'已恢复',FILES_READY:'转存完成'};
 function formatSize(n){if(!n)return '0 B';const units=['B','KiB','MiB','GiB','TiB'],i=Math.min(4,Math.floor(Math.log(n)/Math.log(1024)));return (n/1024**i).toFixed(i?1:0)+' '+units[i];}
-const taskSelection={ids:new Set(),listeners:new Set()},taskFiles=new Map();
-function useTaskSelection(){const {useState,useEffect}=R(),[ids,setIds]=useState([...taskSelection.ids]);useEffect(()=>{taskSelection.listeners.add(setIds);return()=>taskSelection.listeners.delete(setIds);},[]);return [new Set(ids),next=>{taskSelection.ids=next instanceof Set?next:new Set(next);for(const listener of taskSelection.listeners)listener([...taskSelection.ids]);}];}
-function TaskSelection({task}){const [ids,setIds]=useTaskSelection();if(task.state!=='FILES_READY')return null;return <label className="m115-task-select-control"><input type="checkbox" aria-label={`选择 ${task.title}`} checked={ids.has(task.id)} onChange={e=>{const next=new Set(ids);e.target.checked?next.add(task.id):next.delete(task.id);setIds(next);}}/><span>选择</span></label>}
-function BatchDownloadBar(){
- const [ids,setIds]=useTaskSelection(),{useState,useEffect}=R(),[busy,setBusy]=useState(false),[error,setError]=useState(''),[message,setMessage]=useState(''),[strm,setStrm]=useState(false);
+function TaskSelection({task,checked,onSelect}){if(task.state!=='FILES_READY')return null;return <label className="m115-task-select-control"><input type="checkbox" aria-label={`选择 ${task.title}`} checked={checked} onChange={e=>onSelect(task.id,e.target.checked)}/><span>选择</span></label>}
+function BatchDownloadBar({ids,setIds}){
+ const {useState,useEffect}=R(),[busy,setBusy]=useState(false),[error,setError]=useState(''),[message,setMessage]=useState(''),[strm,setStrm]=useState(false);
  const visible=!!ids.size;
  useEffect(()=>{if(!visible)return;const request=new AbortController();api('/strm?availability=1',{signal:request.signal}).then(value=>setStrm(value.enabled)).catch(()=>{});return()=>request.abort();},[visible]);
  async function queue(destination){
   setBusy(true);setError('');setMessage('');
   try{const result=await post(destination==='strm'?'/strm/queue':'/library/downloads',{task_ids:[...ids]});
-   setIds(new Set());if(result.failed?.length)setError(`有 ${result.failed.length} 项未开始下载`);
+   setIds(new Set((result.failed||[]).map(item=>item.transfer_id)));if(result.failed?.length)setError(`有 ${result.failed.length} 项未开始下载`);
    else if(destination==='strm')setMessage(`已加入 STRM 队列 ${result.queued.length} 项`);
+   else setMessage(`已加入 VPS 队列 ${result.tasks.length} 项`);
   }catch(e){setError(e.message);}finally{setBusy(false);}
  }
  if(!visible&&!error&&!message)return null;
  return <div className="m115-batch-download m115-card">
-  {visible&&<><button className="secondary-button" disabled={busy} onClick={()=>queue('vps')}>批量下载到 VPS（{ids.size}）</button>
+  {visible&&<><button className="secondary-button" disabled={busy||ids.size>100} onClick={()=>queue('vps')}>批量下载到 VPS（{ids.size}）</button>
    {strm&&<button className="secondary-button" disabled={busy||ids.size>25} onClick={()=>queue('strm')}>批量生成 STRM（{ids.size}）</button>}</>}
   {error&&<Notice error={error}/>} {message&&<Notice>{message}</Notice>}
  </div>;
 }
-function VpsDownloadAction({taskId}){
- const {useState,useRef,useEffect}=R(),[status,setStatus]=useState(null),[selectedFiles,setSelectedFiles]=useState(new Set()),[error,setError]=useState(''),[busy,setBusy]=useState(false),inFlight=useRef(false),timer=useRef(null);
-  const stateName=value=>String(value?.download_status||value?.status||value?.state||value?.download?.status||'').toUpperCase();
-  const active=value=>['QUEUED','PAUSED','PENDING','RUNNING','DOWNLOADING','ACTIVE','STARTED','PROCESSING','WAITING_CLOUD','WAITING_ORGANIZE'].includes(stateName(value));
-  const available=value=>value?.available===true||value?.can_download===true||value?.download_available===true||value?.files_available===true||value?.download?.available===true;
- async function read(){if(inFlight.current)return;inFlight.current=true;setBusy(true);setError('');try{const value=await api(`/tasks/${taskId}/vps-download`);setStatus(value);const completed=new Set((Array.isArray(value.files)?value.files:[]).map(file=>String(file.id||file.file_id||'')).filter(Boolean)),rows=taskFiles.get(taskId)||value.files||[];if(rows.length)setSelectedFiles(new Set(rows.map(file=>String(file.id||file.file_id||'')).filter(id=>id&&!completed.has(id))));if(active(value))timer.current=setTimeout(()=>{timer.current=null;read();},5000);}catch(e){setError(e.message);}finally{inFlight.current=false;setBusy(false);}}
- async function start(){if(!available(status)||inFlight.current)return;inFlight.current=true;setBusy(true);setError('');try{const ids=[...selectedFiles];const value=await post(`/tasks/${taskId}/vps-download`,ids.length?{file_ids:ids}:{});setStatus(value);if(active(value))timer.current=setTimeout(()=>{timer.current=null;read();},5000);}catch(e){setError(e.message);}finally{inFlight.current=false;setBusy(false);}}
- useEffect(()=>{read();return()=>{if(timer.current)clearTimeout(timer.current);};},[]);
-  const current=stateName(status),finished=['COMPLETE','COMPLETED','DONE','SUCCESS','FINISHED'].includes(current),completedFileIds=new Set((Array.isArray(status?.files)?status.files:[]).map(file=>String(file.id||file.file_id||'')).filter(Boolean)),files=taskFiles.get(taskId)||status?.files||[],availableFileIds=files.map(file=>String(file.id||file.file_id||'')).filter(id=>id&&!completedFileIds.has(id));return <div className="m115-vps-download">{files.length>0&&<fieldset className="m115-vps-files"><legend>下载文件</legend><label><input type="checkbox" checked={availableFileIds.length>0&&availableFileIds.every(id=>selectedFiles.has(id))} onChange={e=>setSelectedFiles(e.target.checked?new Set(availableFileIds):new Set())}/>全选</label>{files.map(file=>{const id=String(file.id||file.file_id||''),completed=completedFileIds.has(id);return <label key={id}><input type="checkbox" disabled={!id||completed} checked={selectedFiles.has(id)} onChange={e=>setSelectedFiles(previous=>{const next=new Set(previous);e.target.checked?next.add(id):next.delete(id);return next;})}/>{file.name||id}{completed?' · 已下载':''}</label>})}</fieldset>}{!status&&!busy&&<button type="button" className="secondary-button" onClick={read}>检查 VPS 下载</button>}{busy&&!status&&<span className="muted">检查中…</span>}{status&&finished&&<span className="m115-library-status ready">已下载到 VPS</span>}{status&&finished&&status.task_id&&<MediaProbeAction taskId={status.task_id}/>} {status&&active(status)&&<span className="muted">{current==='WAITING_CLOUD'?'等待转存':current==='WAITING_ORGANIZE'?'等待文件整理':current==='PAUSED'?'已暂停：'+(status.error||'等待资源恢复'):'下载到 VPS…'}</span>}{status&&!active(status)&&!finished&&available(status)&&<button type="button" className="secondary-button" disabled={busy||files.length>0&&!selectedFiles.size} onClick={start}>{busy?'提交中…':'下载到 VPS'}</button>}{status&&!active(status)&&!finished&&!available(status)&&<span className="muted">暂不可下载</span>}{status&&!active(status)&&!finished&&<button type="button" className="secondary-button" disabled={busy} onClick={read}>刷新状态</button>}{status?.error&&<Notice error={status.error}/>} {error&&<Notice error={error}/>}</div>;
+function VpsDownloadAction({taskId,files}){
+ const {useState,useRef}=R(),[status,setStatus]=useState(null),[selection,setSelection]=useState(null),[error,setError]=useState(''),[busy,setBusy]=useState(false);
+ const submission=useRef(false),revision=useRef(0);
+ const current=status?.status,finished=current==='complete',failed=current==='failed';
+ const states={queued:'等待下载',paused:'已暂停',downloading:'下载中…',waiting_cloud:'等待转存',waiting_organize:'等待文件整理'};
+ const read=usePolling(async signal=>{
+  const version=revision.current;
+  try{const value=await api(`/tasks/${taskId}/vps-download`,{signal});if(!signal.aborted&&version===revision.current&&!submission.current){setStatus(value);setError('');}}
+  catch(e){if(!signal.aborted&&version===revision.current)setError(e.message);}
+ },states[current]?5000:0,taskId);
+ const completed=new Set((status?.files||[]).filter(file=>file.status==='COMPLETE').map(file=>file.file_id));
+ const available=files.map(file=>file.id).filter(id=>!completed.has(id));
+ const selected=available.filter(id=>!selection||selection.has(id));
+ async function start(){
+  if(submission.current)return;submission.current=true;revision.current++;setBusy(true);setError('');
+  try{const value=failed?await post(`/tasks/${status.task_id}/vps-download/retry`):await post(`/tasks/${taskId}/vps-download`,{file_ids:selected});setStatus(value);}
+  catch(e){setError(e.message);}finally{submission.current=false;setBusy(false);}
+ }
+ return <div className="m115-vps-download">
+  {!!files.length&&!failed&&!states[current]&&!!available.length&&<fieldset className="m115-vps-files"><legend>下载文件</legend>
+   <label><input type="checkbox" checked={available.length===selected.length} onChange={e=>setSelection(e.target.checked?new Set(available):new Set())}/>全选</label>
+   {files.map(file=><label key={file.id}><input type="checkbox" disabled={completed.has(file.id)} checked={selected.includes(file.id)} onChange={e=>{
+    const next=new Set(selected);e.target.checked?next.add(file.id):next.delete(file.id);setSelection(next);
+   }}/>{file.name}{completed.has(file.id)?' · 已下载':''}</label>)}
+  </fieldset>}
+  {!status&&!error&&<span className="muted">检查中…</span>}
+  {finished&&<><span className="m115-library-status ready">已下载到 VPS</span>{status.task_id&&<MediaProbeAction taskId={status.task_id} files={files}/>}</>}
+  {states[current]&&<span className="muted">{states[current]}</span>}
+  {(failed||(!states[current]&&status?.available&&available.length>0))&&<button type="button" className="secondary-button" disabled={busy||(!failed&&!selected.length)} onClick={start}>{busy?'提交中…':failed?'重试 VPS 下载':'下载到 VPS'}</button>}
+  {status?.error&&<Notice error={status.error}/>} {error&&<><Notice error={error}/><button className="secondary-button" disabled={busy} onClick={read}>刷新状态</button></>}
+ </div>;
 }
 function CloudStrmAction({taskId}){
- const {useState,useEffect}=R(),[items,setItems]=useState([]),[enabled,setEnabled]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState(''),[pending,setPending]=useState(false);
+ const {useState}=R(),[items,setItems]=useState([]),[enabled,setEnabled]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState(''),[pending,setPending]=useState(false);
  const health={OK:'正常',MISSING_LINK:'链接文件缺失',ALTERED:'链接文件已变化',SOURCE_CHANGED:'云端文件已变化',UNAVAILABLE:'暂不可用',DISABLED:'已停用'};
- async function load(signal){const data=await api('/strm?transfer_id='+taskId,{signal});setEnabled(data.enabled);setPending(data.queue?.some(row=>row.state==='WAITING')||false);setItems(items=>data.items.map(item=>({...items.find(old=>old.id===item.id),...item})));}
- useEffect(()=>{const request=new AbortController();const refresh=()=>load(request.signal).catch(e=>{if(e.name!=='AbortError')setError(e.message);});
-  refresh();const timer=pending?setInterval(refresh,5000):null;
-  return()=>{request.abort();if(timer)clearInterval(timer);};},[taskId,pending]);
+ const load=usePolling(async signal=>{
+  try{const data=await api('/strm?transfer_id='+taskId,{signal});if(!signal.aborted){setEnabled(data.enabled);setPending(data.queue?.some(row=>row.state==='WAITING')||false);setItems(data.items);}}
+  catch(e){if(!signal.aborted)setError(e.message);}
+ },pending?5000:0,taskId);
  async function action(id,kind){setBusy(true);setError('');try{
-  if(id){await post('/strm/'+id+'/'+kind);await load();}
-  else{const result=await post('/transfers/'+taskId+'/strm');setItems(items=>[...items.filter(item=>!result.items.some(next=>next.id===item.id)),...result.items.map(item=>({...item,status:'ACTIVE',health:'OK'}))]);}
+  if(id)await post('/strm/'+id+'/'+kind);
+  else await post('/transfers/'+taskId+'/strm');
+  await load();
  }catch(e){setError(e.message);}finally{setBusy(false);}}
  if(!enabled&&!items.length&&!error)return null;
  return <details><summary>STRM{items.some(item=>item.status==='ACTIVE'&&item.health==='OK')?' · 已入库':pending?' · 待生成':''}</summary>
@@ -142,26 +164,51 @@ function CloudStrmAction({taskId}){
     <button className="secondary-button" disabled={busy} onClick={()=>action(item.id,'revoke')}>撤销播放</button></>:<span className="muted">已撤销</span>}
   </div>)}{error&&<Notice error={error}/>}</details>;
 }
-function MediaProbeAction({taskId}){
- const {useState}=R(),[busy,setBusy]=useState(false),[error,setError]=useState('');
- async function run(){setBusy(true);setError('');try{await post(`/tasks/${taskId}/probe`,{});}catch(e){setError(e.message);}finally{setBusy(false);}}
- return <>{<button type="button" className="secondary-button" disabled={busy} onClick={run}>{busy?'检测中…':'检测媒体'}</button>}{error&&<Notice error={error}/>}</>;
+function MediaProbeAction({taskId,files}){
+ const {useState,useRef}=R(),[busy,setBusy]=useState(false),[error,setError]=useState(''),[rows,setRows]=useState([]),[provider,setProvider]=useState(null),pending=useRef(false);
+ usePolling(async signal=>{
+  try{const result=await api(`/tasks/${taskId}/probe`,{signal});if(!signal.aborted){setRows(result.items||[]);setProvider(result.ffprobe);}}
+  catch(e){if(!signal.aborted)setError(e.message);}
+ },0,taskId);
+ async function run(){if(pending.current)return;pending.current=true;setBusy(true);setError('');try{const result=await post(`/tasks/${taskId}/probe`,{});setRows(result.items||[]);}catch(e){setError(e.message);}finally{pending.current=false;setBusy(false);}}
+ const labels={video:'视频',audio:'音频',subtitle:'字幕'};
+ if(!rows.length&&!provider?.enabled&&!error)return null;
+ return <details><summary>媒体检测</summary>
+  {provider?.enabled&&provider.available&&<button type="button" className="secondary-button" disabled={busy} onClick={run}>{busy?'检测中…':'检测媒体'}</button>}
+  {provider?.enabled&&!provider.available&&<span>FFprobe 不可用</span>}{error&&<Notice error={error}/>}
+  {rows.map(row=><div key={row.file_id}><strong>{row.name||files.find(file=>file.id===row.file_id)?.name}</strong>
+   {row.status==='READY'?<><div>{[Number(row.payload.format?.duration)>0?Math.round(Number(row.payload.format.duration))+' 秒':'',Number(row.payload.format?.bit_rate)>0?Math.round(Number(row.payload.format.bit_rate)/1000)+' kb/s':''].filter(Boolean).join(' · ')}</div>
+    {row.payload.streams?.map((stream,i)=><div key={i}>{[labels[stream.type],stream.codec,stream.width&&stream.height?`${stream.width} × ${stream.height}`:'',Number(stream.bit_depth||stream.bits_per_raw_sample)>0?`${stream.bit_depth||stream.bits_per_raw_sample} bit`:'',stream.pix_fmt,stream.language,stream.channels?`${stream.channels} 声道`:''].filter(Boolean).join(' · ')}</div>)}
+   </>:<Notice error={row.error||'检测失败'}/>}</div>)}
+ </details>;
 }
 function TaskCard({task,onUpdate,filesOnly=false}){
  const {useState}=R();const [details,setDetails]=useState(null),[error,setError]=useState(''),[busy,setBusy]=useState(false);
-  async function load(refresh=false){setBusy(true);setError('');try{const data=refresh?await post(`/transfers/${task.id}/refresh`):{task:await api(`/transfers/${task.id}`)};taskFiles.set(task.id,data.task.files||[]);setDetails(data.task);onUpdate?.();}catch(e){setError(e.message);}finally{setBusy(false);}}
+  async function load(refresh=false){setBusy(true);setError('');try{const data=refresh?await post(`/transfers/${task.id}/refresh`):{task:await api(`/transfers/${task.id}`)};setDetails(data.task);if(refresh)onUpdate?.();}catch(e){setError(e.message);}finally{setBusy(false);}}
  async function retry(){setBusy(true);setError('');try{const data=await post(`/transfers/${task.id}/retry`);setDetails(data.task);onUpdate?.();}catch(e){setError(e.message);}finally{setBusy(false);}}
-  return <article className="m115-task"><div className="m115-task-top"><div><h3>{task.title}</h3><p className="muted">{new Date(task.created_at*1000).toLocaleString()}</p></div><span className={'m115-pill '+(task.state==='FILES_READY'?'ready':'')}>{labels[task.state]||task.state}</span></div>{!filesOnly&&<progress aria-label="转存进度" max="100" value={task.progress||0}/>}<div className="m115-actions">{!filesOnly&&<button className="secondary-button" disabled={busy} onClick={()=>load(true)}>刷新</button>}<button className="secondary-button" disabled={busy} onClick={()=>load(false)}>文件</button>{task.state==='FILES_READY'&&task.work_id&&<RenameButton task={task} onUpdate={()=>{setDetails(null);onUpdate?.();}}/>}{!filesOnly&&['FAILED','AUTH_REQUIRED'].includes(task.state)&&<button className="secondary-button" disabled={busy} onClick={retry}>重试</button>}</div>{task.error_message&&<Notice>{errorText(task.error_code,task.error_message)}</Notice>}{error&&<Notice error={error}/>} {details&&<div className="m115-task-details"><VpsDownloadAction taskId={task.id}/>{details.organization?.status==='PUBLISHED'&&<CloudStrmAction taskId={task.id}/>} {details.naming?.error&&<Notice>{details.naming.error}</Notice>}{details.organization?.error&&<Notice error={details.organization.error}/>}{details.files?.length?<ul className="m115-files">{details.files.map(f=><li key={f.id}><span>{f.name}<small>{formatSize(f.size)}</small></span><a className="primary-button" href={f.download_url}>下载到本机</a></li>)}</ul>:<p className="muted">暂无文件</p>}<details className="m115-history"><summary>记录</summary><ol className="m115-events">{details.events?.map((e,i)=><li key={i}>{eventLabels[e.kind]||errorText(e.kind,e.message)}</li>)}</ol></details></div>}</article>;
+  return <article className="m115-task"><div className="m115-task-top"><div><h3>{task.title}</h3><p className="muted">{new Date(task.created_at*1000).toLocaleString()}</p></div><span className={'m115-pill '+(task.state==='FILES_READY'?'ready':'')}>{labels[task.state]||task.state}</span></div>{!filesOnly&&<progress aria-label="转存进度" max="100" value={task.progress||0}/>}<div className="m115-actions">{!filesOnly&&<button className="secondary-button" disabled={busy} onClick={()=>load(true)}>刷新</button>}<button className="secondary-button" disabled={busy} onClick={()=>load(false)}>文件</button>{task.state==='FILES_READY'&&task.work_id&&<RenameButton task={task} onUpdate={()=>{setDetails(null);onUpdate?.();}}/>}{!filesOnly&&['FAILED','AUTH_REQUIRED'].includes(task.state)&&<button className="secondary-button" disabled={busy} onClick={retry}>重试</button>}</div>{task.error_message&&<Notice>{errorText(task.error_code,task.error_message)}</Notice>}{error&&<Notice error={error}/>} {details&&<div className="m115-task-details"><VpsDownloadAction taskId={task.id} files={details.files||[]}/>{details.organization?.status==='PUBLISHED'&&<CloudStrmAction taskId={task.id}/>} {details.naming?.error&&<Notice>{details.naming.error}</Notice>}{details.organization?.error&&<Notice error={details.organization.error}/>}{details.files?.length?<ul className="m115-files">{details.files.map(f=><li key={f.id}><span>{f.name}<small>{formatSize(f.size)}</small></span><a className="primary-button" href={f.download_url}>下载到本机</a></li>)}</ul>:<p className="muted">暂无文件</p>}<details className="m115-history"><summary>记录</summary><ol className="m115-events">{details.events?.map((e,i)=><li key={i}>{eventLabels[e.kind]||errorText(e.kind,e.message)}</li>)}</ol></details></div>}</article>;
 }
-function Task(props){return <div className="m115-task-select"><TaskSelection task={props.task}/><TaskCard {...props}/></div>}
+function Task({checked,onSelect,...props}){return <div className="m115-task-select"><TaskSelection task={props.task} checked={checked} onSelect={onSelect}/><TaskCard {...props}/></div>}
 function Transfers({user,go=goTo,embedded=false,filesOnly=false}){
- const {useState,useEffect}=R();const [tasks,setTasks]=useState([]),[subs,setSubs]=useState([]),[error,setError]=useState(''),[loaded,setLoaded]=useState(false);
-  async function load(){try{const [t,s]=await Promise.all([api('/transfers'),filesOnly?Promise.resolve({subscriptions:[]}):api('/subscriptions')]);setTasks(t.tasks||[]);setSubs(s.subscriptions||[]);setLoaded(true);setError('');}catch(e){setError(e.message);}}
- useEffect(()=>{let live=true;load();const timer=setInterval(()=>{if(live)load();},6000);return()=>{live=false;clearInterval(timer);};},[filesOnly]);
- async function toggle(s){try{await post(`/subscriptions/${s.id}`,{enabled:!s.enabled});load();}catch(e){setError(e.message);}}
-  const shown=filesOnly?tasks.filter(t=>t.state==='FILES_READY'):tasks;
- const content=<><div className="m115-heading"><h1>{filesOnly?'文件':'转存任务'}</h1>{!embedded&&<button className="secondary-button" onClick={()=>go('/settings')}>设置</button>}</div>{!filesOnly&&<section className="m115-card"><MagnetImportForm onCreated={load}/></section>}{error&&<Notice error={error}/>}<section className="m115-task-list">{shown.map(t=><Task key={t.id} task={t} filesOnly={filesOnly} onUpdate={load}/>)}{loaded&&!shown.length&&<div className="m115-card m115-empty"><h2>{filesOnly?'暂无文件':'暂无任务'}</h2>{!filesOnly&&<button className="secondary-button" onClick={()=>go('/home')}>浏览动漫</button>}</div>}</section>{!filesOnly&&<button className="secondary-button" onClick={()=>go('/following')}>管理追新</button>}</>;
- return embedded?<section>{content}<BatchDownloadBar/></section>:<main className="page-shell m115-page">{content}<BatchDownloadBar/></main>;
+ const {useState,useEffect}=R(),[tasks,setTasks]=useState([]),[error,setError]=useState(''),[loaded,setLoaded]=useState(false);
+ const [page,setPage]=useState(1),[more,setMore]=useState(false),[ids,setIds]=useState(new Set());
+ useEffect(()=>{setPage(1);setIds(new Set());},[filesOnly,user?.id]);
+ const load=usePolling(async signal=>{try{
+  const result=await api(`/transfers?page=${page}&ready=${filesOnly?1:0}`,{signal});if(signal.aborted)return;
+  setTasks(result.tasks||[]);setMore(!!result.has_more);setLoaded(true);setError('');
+ }catch(e){if(!signal.aborted)setError(e.message);}},6000,`${user?.id}:${filesOnly}:${page}`);
+ const changePage=next=>{setLoaded(false);setPage(next);};
+ const select=(id,checked)=>setIds(previous=>{const next=new Set(previous);checked?next.add(id):next.delete(id);return next;});
+ const content=<><div className="m115-heading"><h1>{filesOnly?'文件':'转存任务'}</h1>{!embedded&&<button className="secondary-button" onClick={()=>go('/settings')}>设置</button>}</div>
+  {!filesOnly&&<section className="m115-card"><MagnetImportForm onCreated={()=>{if(page===1)load();else changePage(1);}}/></section>}
+  {error&&<><Notice error={error}/><button className="secondary-button" onClick={load}>重试</button></>}
+  <section className="m115-task-list" aria-busy={!loaded&&!error}>{loaded?tasks.map(task=><Task key={task.id} task={task} checked={ids.has(task.id)} onSelect={select} filesOnly={filesOnly} onUpdate={load}/>):!error&&<p role="status">加载中…</p>}
+   {loaded&&!tasks.length&&<div className="m115-card m115-empty"><h2>{filesOnly?'暂无文件':'暂无任务'}</h2>{!filesOnly&&page===1&&<button className="secondary-button" onClick={()=>go('/home')}>浏览动漫</button>}</div>}
+  </section>
+  {loaded&&(page>1||more)&&<nav className="m115-actions" aria-label="任务分页"><button className="secondary-button" disabled={page===1} onClick={()=>changePage(page-1)}>上一页</button><span>第 {page} 页</span><button className="secondary-button" disabled={!more} onClick={()=>changePage(page+1)}>下一页</button></nav>}
+  {!filesOnly&&<button className="secondary-button" onClick={()=>go('/following')}>管理追新</button>}
+  <BatchDownloadBar ids={ids} setIds={setIds}/></>;
+ return embedded?<section>{content}</section>:<main className="page-shell m115-page">{content}</main>;
 }
 function Admin({user,go=goTo}){
  const {useState}=R();const [tab,setTab]=useState('tasks'),[name,setName]=useState(''),[pass,setPass]=useState(''),[message,setMessage]=useState(''),[error,setError]=useState('');

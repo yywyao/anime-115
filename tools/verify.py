@@ -7,11 +7,12 @@ class Record(unittest.TextTestResult):
     def addSuccess(self,test):super().addSuccess(test);self.records.append({'name':test.id(),'result':'passed'})
     def addFailure(self,test,err):super().addFailure(test,err);self.records.append({'name':test.id(),'result':'failed'})
     def addError(self,test,err):super().addError(test,err);self.records.append({'name':test.id(),'result':'error'})
+    def addSkip(self,test,reason):super().addSkip(test,reason);self.records.append({'name':test.id(),'result':'skipped','reason':reason})
 suite=unittest.defaultTestLoader.discover(str(root/'tests'),pattern='test_*.py',top_level_dir=str(root))
 result=unittest.TextTestRunner(verbosity=2,resultclass=Record).run(suite)
 files=[f for f in (root/'mikan115').glob('*.py')]+[root/'static/assets/mikan115-app.js',root/'static/mikan115-ui.js']
 report={'verified_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'python':platform.python_version(),
-        'tests_run':result.testsRun,'success':result.wasSuccessful(),'cases':result.records,
+        'tests_run':result.testsRun,'success':result.wasSuccessful(),'skipped':len(result.skipped),'cases':result.records,
         'environment':'local-only HTTP mock services, artificial cookies and local test accounts',
         'real_115_login':False,'real_115_cloud_transfer':False,'real_alist_115_storage_login':False,
         'closed_loop':'Mikan mock page -> selected resource -> local account authorization -> 115 cloud task via AList protocol -> task polling -> AList scoped file listing -> authenticated proxy byte stream and hash/range checks',

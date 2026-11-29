@@ -78,6 +78,36 @@ class ResourceLimitTests(unittest.TestCase):
         self.assertTrue(self.limits.check(self.root, now=tuesday_early)['allowed'])
         self.assertFalse(self.limits.check(self.root, now=tuesday_late)['allowed'])
 
+    def test_monthly_reset_uses_configured_fixed_offset(self):
+        self.limits.configure({'reset_day': 1, 'timezone': 'UTC+08:00'})
+        before = datetime.datetime(2026, 1, 31, 15, 59, tzinfo=datetime.timezone.utc)
+        after = datetime.datetime(2026, 1, 31, 16, 0, tzinfo=datetime.timezone.utc)
+        self.assertEqual(self.limits.period(before), '2026-01-01')
+        self.assertEqual(self.limits.period(after), '2026-02-01')
+
+    def test_stream_crossing_a_custom_reset_clock_accounts_in_each_period(self):
+        self.limits.configure({'timezone':'UTC+08:00','reset_day':7,'reset_minute':90})
+        before=datetime.datetime(2026,6,6,17,29,tzinfo=datetime.timezone.utc)
+        after=before+datetime.timedelta(minutes=1)
+        meter=self.limits.meter('strm_proxy');meter.add(32,before);meter.add(64,after);meter.flush()
+        self.assertEqual(self.limits.period(before),'2026-05-07')
+        self.assertEqual(self.limits.period(after),'2026-06-07')
+        self.assertEqual(self.limits.usage(before)['strm_proxy'],32)
+        self.assertEqual(self.limits.usage(after)['strm_proxy'],64)
+
+    def test_monthly_reset_accepts_iana_timezone_and_rejects_typed_numeric_coercion(self):
+        self.limits.configure({'reset_day': 1, 'timezone': 'America/New_York'})
+        before = datetime.datetime(2026, 3, 1, 4, 59, tzinfo=datetime.timezone.utc)
+        after = datetime.datetime(2026, 3, 1, 5, 0, tzinfo=datetime.timezone.utc)
+        self.assertEqual(self.limits.period(before), '2026-02-01')
+        self.assertEqual(self.limits.period(after), '2026-03-01')
+        with self.assertRaises(ValueError):
+            self.limits.configure({'max_concurrency': '2'})
+        with self.assertRaises(ValueError):
+            self.limits.configure({'timezone': 'UTC+15:00'})
+        self.store.set_setting('resource_limits', '{"max_concurrency":"2"}')
+        self.assertEqual(self.limits.config()['max_concurrency'], 1)
+
     def test_vps_pause_then_resume_preserves_cloud_and_exact_bytes(self):
         workflow = _StreamWorkflow()
         library = Library(self.store, workflow)

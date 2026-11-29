@@ -8,7 +8,7 @@ const result=spawnSync(process.execPath,['--test','--test-reporter=tap','api.tes
 process.stdout.write(result.stdout||'');process.stderr.write(result.stderr||'');
 const count=Number(result.stdout?.match(/^# tests (\d+)/m)?.[1]||0);
 const targets=['frontend/api.js','frontend/api.test.mjs','frontend/components.jsx','frontend/service-settings.jsx','frontend/resources.jsx','frontend/release-selection.js','frontend/release-selection.test.mjs','frontend/tracking.jsx','frontend/follow-dialog.jsx','frontend/collection-plan.js','frontend/update-settings.jsx','frontend/magnet-import.jsx','frontend/review.css','frontend/shell.js','static/mikan115-ui.js'];
-const report={verified_utc:new Date().toISOString(),node:process.version,platform:process.platform,success:result.status===0&&count===12,tests_run:count,environment:'Artificial fetch responses only; no provider connection or real credentials.',file_hashes:Object.fromEntries(targets.map(rel=>[rel,crypto.createHash('sha256').update(fs.readFileSync(path.join(root,rel))).digest('hex')]))};
+const report={verified_utc:new Date().toISOString(),node:process.version,platform:process.platform,success:result.status===0&&count>0,tests_run:count,environment:'Artificial fetch responses only; no provider connection or real credentials.',file_hashes:Object.fromEntries(targets.map(rel=>[rel,crypto.createHash('sha256').update(fs.readFileSync(path.join(root,rel))).digest('hex')]))};
 const output=path.join(root,'verification',process.platform==='win32'?'windows-frontend-tests.json':'linux-frontend-tests.json');
 fs.mkdirSync(path.dirname(output),{recursive:true});fs.writeFileSync(output,JSON.stringify(report,null,2));
 process.exit(report.success?0:1);

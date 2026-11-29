@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 import urllib.parse
 
 from mikan115.catalog import Catalog
@@ -248,6 +249,26 @@ class MetadataHTTPRoutes(Harness):
         self.assertEqual(status,304);self.assertEqual(body,b'')
         status,body,headers=self.request('GET','/assets/example.js',headers={'Accept-Encoding':'gzip;q=0'},binary=True)
         self.assertEqual(body,raw);self.assertNotIn('Content-Encoding',headers)
+
+        with patch('mikan115.server.gzip.compress',side_effect=AssertionError('unchanged asset was compressed again')):
+            self.assertEqual(self.request('GET','/assets/example.js',headers={'Accept-Encoding':'gzip'},binary=True)[0],200)
+        new=raw+b'// edit\n';path.write_bytes(new)
+        status,body,new_headers=self.request('GET','/assets/example.js',headers={'Accept-Encoding':'gzip','If-None-Match':headers['ETag']},binary=True)
+        self.assertEqual(status,200);self.assertNotEqual(new_headers['ETag'],headers['ETag']);self.assertEqual(gzip.decompress(body),new)
+
+    def test_boot_candidate_allows_health_but_does_not_write_settings(self):
+        self.server.set_ready(False)
+        self.assertEqual(self.request('GET','/api/health')[0],200)
+        self.assertEqual(self.request('POST','/api/settings/metadata',{'tmdb_credential':KEY})[0],503)
+        self.assertFalse(self.app.metadata.status()['tmdb_configured'])
+        self.server.set_ready(True)
+        self.assertEqual(self.request('GET','/api/auth/me')[0],200)
+
+    def test_read_route_rejects_a_payload_without_reusing_connection(self):
+        status,report,headers=self.request('GET','/api/health',{'ignored':True})
+        self.assertEqual(status,400)
+        self.assertEqual(report['code'],'UNSUPPORTED_BODY')
+        self.assertEqual(headers['Connection'],'close')
 
     def test_rejected_origin_does_not_poison_the_next_keepalive_request(self):
         connection=http.client.HTTPConnection('127.0.0.1',self.server.server_port,timeout=5)

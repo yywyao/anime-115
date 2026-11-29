@@ -35,6 +35,8 @@ CREATE TABLE IF NOT EXISTS library_items (
  target_path TEXT NOT NULL, status TEXT NOT NULL, error TEXT NOT NULL DEFAULT '',
  UNIQUE(library_task_id,file_id));
 CREATE INDEX IF NOT EXISTS library_tasks_transfer ON library_tasks(transfer_id);
+CREATE TABLE IF NOT EXISTS library_publish (
+ item_id TEXT PRIMARY KEY REFERENCES library_items(id) ON DELETE CASCADE, identity TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS library_requests (
  transfer_id TEXT NOT NULL REFERENCES transfers(id), user_id INTEGER NOT NULL REFERENCES users(id),
  status TEXT NOT NULL DEFAULT 'WAITING', error TEXT, next_retry REAL NOT NULL DEFAULT 0,
@@ -44,7 +46,7 @@ CREATE TABLE IF NOT EXISTS library_postprocess (
  due_at REAL NOT NULL, state TEXT NOT NULL DEFAULT 'PENDING');
 CREATE INDEX IF NOT EXISTS library_postprocess_due ON library_postprocess(state,due_at);
 '''
-_TRANSIENT={'UPSTREAM_UNAVAILABLE','UPSTREAM_HTTP_ERROR','LIBRARY_UPSTREAM_FAILED','LIBRARY_STREAM_INTERRUPTED'}
+_TRANSIENT={'UPSTREAM_UNAVAILABLE','UPSTREAM_HTTP_ERROR','LIBRARY_UPSTREAM_FAILED','LIBRARY_STREAM_INTERRUPTED','LIBRARY_LEASE_LOST'}
 
 
 def _episodes(name, confirmed_season=None):
@@ -379,10 +381,32 @@ class Library:
             row['status']='DOWNLOADING';row['lease_owner']=owner;return row
         return None
 
-    def _finish(self,task_id,status,error=''):
+    def _lease_owned(self, row, connection=None):
+        """Fence a worker after a lease takeover or an expired restart.
+
+        A stale worker may still be blocked in an upstream read after its
+        lease expires.  Checking the owner before each item and while renewing
+        prevents that worker from completing a task that a restarted worker
+        has already claimed.
+        """
+        query='SELECT status,lease_owner,lease_until FROM library_tasks WHERE id=?'
+        current=self.store.one(query,(row['id'],)) if connection is None else connection.execute(query,(row['id'],)).fetchone()
+        return bool(
+            current
+            and current['status'] == 'DOWNLOADING'
+            and str(current['lease_owner'] or '') == str(row.get('lease_owner') or '')
+            and float(current['lease_until'] or 0) > time.time()
+        )
+
+    def _finish(self,task_id,status,error='',owner=None):
         with self.store.transaction() as db:
-            db.execute('UPDATE library_tasks SET status=?,error=?,lease_until=0,lease_owner=NULL,updated_at=? WHERE id=?',(status,error,time.time(),task_id))
-            if status=='COMPLETE':
+            params=[status,error,time.time(),task_id]
+            guard=''
+            if owner is not None:
+                guard=" AND status='DOWNLOADING' AND lease_owner=?"
+                params.append(owner)
+            updated=db.execute('UPDATE library_tasks SET status=?,error=?,lease_until=0,lease_owner=NULL,updated_at=? WHERE id=?'+guard,params)
+            if updated.rowcount and status=='COMPLETE':
                 from .notifications import enqueue
                 enqueue(self.store,db,'vps_ready',task_id)
                 if getattr(self,'media',None):
@@ -390,16 +414,21 @@ class Library:
                     if nfo or db.execute('SELECT 1 FROM media_servers WHERE enabled=1 LIMIT 1').fetchone():
                         db.execute("""INSERT INTO library_postprocess(task_id,due_at) VALUES(?,?) ON CONFLICT(task_id) DO UPDATE SET
                             attempts=0,due_at=excluded.due_at,state='PENDING'""",(task_id,time.time()))
-        self.limits.release(task_id)
+        if updated.rowcount:
+            self.limits.release(task_id)
 
     def _download_item(self,row,item):
-        target=Path(item['target_path']).resolve()
-        if not target.is_relative_to(self.root):raise AppError('UNSAFE_LIBRARY_PATH','入库目录不安全',503)
+        if not self._lease_owned(row):
+            raise ProviderError('LIBRARY_LEASE_LOST','入库任务已由其他工作进程接管，请稍后重试')
+        target=Path(item['target_path'])
+        if target.resolve()!=target or not target.is_relative_to(self.root):raise AppError('UNSAFE_LIBRARY_PATH','入库目录不安全',503)
         target.parent.mkdir(parents=True,exist_ok=True)
         if target.exists():
-            if target.is_file() and target.stat().st_size==int(item['size']):return
-            raise AppError('LIBRARY_FILE_CONFLICT','本地文件已存在且大小不一致',409)
+            journal=self.store.one('SELECT identity FROM library_publish WHERE item_id=?',(item['id'],))
+            if journal and self._file_identity(target)==journal['identity']:return
+            raise AppError('LIBRARY_FILE_CONFLICT','本地文件已存在，未覆盖',409)
         stream=None;temp=None;written=0;last_renew=time.time();started=time.monotonic()
+        meter=self.limits.meter('vps_download',task_id=row['id'],lease_owner=row['lease_owner'])
         try:
             owner=json.loads(row['metadata'])
             file_info,stream=self.workflow.download({'id':row['owner_user_id'],'is_admin':bool(owner.get('owner_is_admin'))},row['transfer_id'],item['file_id'])
@@ -408,36 +437,50 @@ class Library:
             if getattr(stream,'status',200) not in (200,206):raise AppError('LIBRARY_UPSTREAM_FAILED','Alist 未返回文件流',502)
             target.parent.mkdir(parents=True,exist_ok=True)
             temp=target.parent/('.part-'+secrets.token_hex(12))
+            rate=self.limits.config()['bandwidth_limit_bps']
+            chunk_size=min(1024*1024,max(1,rate//2)) if rate else 1024*1024
             with open(temp,'xb') as output:
                 while True:
-                    rate=self.limits.config()['bandwidth_limit_bps']
-                    chunk_size=min(1024*1024,max(1,int(rate)//2)) if rate else 1024*1024
                     try:chunk=stream.read(chunk_size)
                     except (OSError,http.client.HTTPException):
                         raise ProviderError('LIBRARY_STREAM_INTERRUPTED','下载连接中断，稍后重试') from None
                     if not chunk:break
-                    written+=len(chunk);output.write(chunk)
-                    rate=self.limits.config()['bandwidth_limit_bps']
+                    written+=len(chunk);meter.add(len(chunk))
+                    if written>int(item['size']):raise AppError('LIBRARY_SIZE_MISMATCH','文件大小校验失败，未提交入库文件',409)
+                    output.write(chunk)
                     if rate:
                         expected_elapsed=written/float(rate)
                         delay=expected_elapsed-(time.monotonic()-started)
                         if delay>0:time.sleep(min(delay,5))
                     if time.time()-last_renew>=30:
-                        with self.store.transaction() as db:db.execute('UPDATE library_tasks SET lease_until=?,updated_at=? WHERE id=? AND lease_owner=?',(time.time()+180,time.time(),row['id'],row['lease_owner']))
+                        with self.store.transaction() as db:
+                            updated = db.execute('UPDATE library_tasks SET lease_until=?,updated_at=? WHERE id=? AND status=\'DOWNLOADING\' AND lease_owner=?',(time.time()+180,time.time(),row['id'],row['lease_owner']))
+                        if updated.rowcount != 1:
+                            raise ProviderError('LIBRARY_LEASE_LOST','入库任务已由其他工作进程接管，请稍后重试')
                         last_renew=time.time()
                 output.flush();os.fsync(output.fileno())
             if written!=int(item['size']):raise AppError('LIBRARY_SIZE_MISMATCH','文件大小校验失败，未提交入库文件',409)
-            try:os.link(temp,target)
-            except FileExistsError:raise AppError('LIBRARY_FILE_CONFLICT','本地文件已存在且未覆盖',409)
+            identity=self._file_identity(temp)
+            with self.store.transaction() as db:
+                if not self._lease_owned(row,db):raise ProviderError('LIBRARY_LEASE_LOST','入库任务已由其他工作进程接管，请稍后重试')
+                db.execute('INSERT OR REPLACE INTO library_publish VALUES(?,?)',(item['id'],identity or ''))
+            with self.store.transaction() as db:
+                if not self._lease_owned(row,db):raise ProviderError('LIBRARY_LEASE_LOST','入库任务已由其他工作进程接管，请稍后重试')
+                try:os.link(temp,target)
+                except FileExistsError:raise AppError('LIBRARY_FILE_CONFLICT','本地文件已存在且未覆盖',409) from None
             os.unlink(temp)
         except OSError:
             raise AppError('LIBRARY_WRITE_FAILED','本地文件写入失败，未提交入库文件',507)
         finally:
+            meter.flush()
             if stream is not None:stream.close()
             if temp is not None and temp.exists():temp.unlink()
-            if written:
-                try:self.limits.record('vps_download',written,task_id=row.get('id'))
-                except Exception:self.store.log('warning','library','TRAFFIC_ACCOUNTING_FAILED',row.get('transfer_id',''),code='TRAFFIC_ACCOUNTING_FAILED')
+
+    @staticmethod
+    def _file_identity(path):
+        if path.is_symlink() or not path.is_file():return None
+        stat=path.stat()
+        if stat.st_ino:return f'{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}'
 
     def _process(self,row):
         library_id=row['id']
@@ -445,26 +488,33 @@ class Library:
             items=self.store.all('SELECT * FROM library_items WHERE library_task_id=? ORDER BY id',(library_id,))
             for item in items:
                 if item['status']=='COMPLETE':continue
+                if not self._lease_owned(row):
+                    raise ProviderError('LIBRARY_LEASE_LOST','入库任务已由其他工作进程接管，请稍后重试')
                 try:
                     self._download_item(row,item)
-                    with self.store.transaction() as db:db.execute("UPDATE library_items SET status='COMPLETE',error='' WHERE id=?",(item['id'],))
+                    with self.store.transaction() as db:
+                        if not self._lease_owned(row,db):raise ProviderError('LIBRARY_LEASE_LOST','入库任务已由其他工作进程接管，请稍后重试')
+                        db.execute("UPDATE library_items SET status='COMPLETE',error='' WHERE id=?",(item['id'],))
+                        db.execute('DELETE FROM library_publish WHERE item_id=?',(item['id'],))
                 except AppError as error:
-                    with self.store.transaction() as db:db.execute("UPDATE library_items SET status='FAILED',error=? WHERE id=?",(error.message,item['id']))
+                    with self.store.transaction() as db:
+                        if self._lease_owned(row,db):db.execute("UPDATE library_items SET status='FAILED',error=? WHERE id=?",(error.message,item['id']))
                     raise
-            self._finish(library_id,'COMPLETE')
+            self._finish(library_id,'COMPLETE',owner=row.get('lease_owner'))
         except AppError as error:
             self.store.log('error','library','TASK_ERROR',row['transfer_id'],code=error.code)
             if error.code in _TRANSIENT and row['retry_count']<6:
                 now=time.time();due=now+min(1800,30*2**row['retry_count'])
-                self.limits.release(library_id)
                 with self.store.transaction() as db:
-                    db.execute("""UPDATE library_tasks SET status='QUEUED',retry_count=retry_count+1,
+                    updated=db.execute("""UPDATE library_tasks SET status='QUEUED',retry_count=retry_count+1,
                         lease_until=?,lease_owner=NULL,error=?,updated_at=? WHERE id=? AND lease_owner=?""",
                                (due,error.message,now,library_id,row['lease_owner']))
-            else:self._finish(library_id,'FAILED',error.message)
+                if updated.rowcount:
+                    self.limits.release(library_id)
+            else:self._finish(library_id,'FAILED',error.message,row.get('lease_owner'))
         except Exception:
             self.store.log('error','library','TASK_ERROR',row['transfer_id'],code='UNEXPECTED_ERROR')
-            self._finish(library_id,'FAILED','入库任务处理失败，请重试')
+            self._finish(library_id,'FAILED','入库任务处理失败，请重试',row.get('lease_owner'))
         return self.task(None,library_id)
 
     def tick_media(self):

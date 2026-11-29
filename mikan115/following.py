@@ -340,6 +340,7 @@ class RSS:
             changes={key:value for key,value in defaults.items() if key not in keep and key in baseline
                      and before[key]==baseline[key] and value!=before[key]}
             if changes:plans.append({'id':row['id'],'title':row['title'],'revision':row['revision'],'changes':changes,
+                                     'old_target':releases.storage_target(before),
                                      'rules':{**before,**changes},'baseline':{**baseline,**changes}})
         digest=hashlib.sha256(json.dumps(plans,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
         return plans,digest
@@ -348,7 +349,7 @@ class RSS:
         ids=body.get('ids')
         if ids is not None and (not isinstance(ids,list) or len(ids)>500 or any(not isinstance(s,str) or not re.fullmatch('[a-f0-9]{32}',s) for s in ids)):
             raise AppError('INVALID_RULES','请选择有效追新规则')
-        with self.lock,self.store.transaction() as db:
+        with self.lock,self.workflow.connection_lock,self.store.transaction() as db:
             plans,digest=self.global_preview(db,user['id'],ids)
             if 'digest' not in body:
                 return {'items':[{k:p[k] for k in ('id','title','changes')} for p in plans],'digest':digest}
@@ -358,7 +359,20 @@ class RSS:
                 db.execute('UPDATE subscriptions SET rules_json=?,global_baseline=?,revision=revision+1 WHERE id=?',
                            (json.dumps(plan['rules'],ensure_ascii=False),json.dumps(plan['baseline'],ensure_ascii=False),plan['id']))
                 db.execute("UPDATE subscription_releases SET status='WAITING',reason='' WHERE subscription_id=? AND status='FILTERED'",(plan['id'],))
+                self.revise_delivery(db,plan['id'],plan['revision'],plan['old_target']==releases.storage_target(plan['rules']))
         return {'updated':len(plans)}
+
+    def revise_delivery(self,db,sid,revision,keep):
+        # A transfer already approved under the same destination can finish.
+        # Changing the destination withdraws the still undispatched local work.
+        if keep:
+            db.execute('UPDATE following_downloads SET revision=?,next_retry=0 WHERE subscription_id=? AND revision=? AND submitted=0',(revision+1,sid,revision))
+            if getattr(self,'strm',None):
+                db.execute("UPDATE strm_queue SET revision=?,next_retry=0,error='' WHERE subscription_id=? AND revision=? AND state='WAITING'",(revision+1,sid,revision))
+        else:
+            db.execute('UPDATE following_downloads SET submitted=2 WHERE subscription_id=? AND revision=? AND submitted=0',(sid,revision))
+            if getattr(self,'strm',None):
+                db.execute("UPDATE strm_queue SET state='CANCELED',error='RULE_CHANGED' WHERE subscription_id=? AND revision=? AND state='WAITING'",(sid,revision))
 
     def _block_aggregate(self,sub):
         scope=str(sub.get('scope_key') or '')
@@ -522,13 +536,13 @@ class RSS:
         if body.get('remove') is True:values.update(enabled=0,removed=1)
         if values:
             with self.workflow.connection_lock,self.store.transaction() as c:
-                revision=c.execute('SELECT revision FROM subscriptions WHERE id=?',(sid,)).fetchone()['revision']
+                stored=c.execute('SELECT revision,rules_json FROM subscriptions WHERE id=?',(sid,)).fetchone()
+                revision=stored['revision']
                 c.execute('UPDATE subscriptions SET '+','.join(k+'=?' for k in values)+',revision=revision+1 WHERE id=?',(*values.values(),sid))
                 if 'rules' in body:c.execute("UPDATE subscription_releases SET status='WAITING',reason='' WHERE subscription_id=? AND status IN ('FILTERED','DUPLICATE')",(sid,))
-                elif not values.get('removed'):
-                    c.execute('UPDATE following_downloads SET revision=?,next_retry=0 WHERE subscription_id=? AND revision=? AND submitted=0',(revision+1,sid,revision))
-                    if getattr(self,'strm',None):
-                        c.execute("UPDATE strm_queue SET revision=?,next_retry=0,error='' WHERE subscription_id=? AND revision=? AND state='WAITING'",(revision+1,sid,revision))
+                before=releases.storage_target(json.loads(stored['rules_json']))
+                after=releases.storage_target(rule) if 'rules' in body else before
+                self.revise_delivery(c,sid,revision,not values.get('removed') and before==after)
         if values.get('enabled')==0 or values.get('lifecycle') in {'paused','review','completed','archived'}:self._block_aggregate(current)
         elif values.get('enabled')==1 or values.get('lifecycle')=='following':self._unblock_aggregate(current)
         return {'id':sid,'enabled':bool(values.get('enabled',self.store.one('SELECT enabled FROM subscriptions WHERE id=?',(sid,))['enabled'])),'lifecycle':values.get('lifecycle',current.get('lifecycle','following'))}
@@ -628,7 +642,11 @@ class RSS:
                     for item in items:
                         baseline=c.execute('SELECT transfer_id FROM subscription_items WHERE subscription_id=? AND item_key IN (?,?)',(sub['id'],item['key'],item['legacy_key'])).fetchone()
                         if baseline and baseline['transfer_id'] not in ('PENDING',None):continue
-                        before=item.get('published_at') and item['published_at']<sub.get('accept_after',0)
+                        published=item.get('published_at')
+                        # ``0`` is a valid (very old) timestamp.  Testing
+                        # truthiness here promoted an old item with an epoch
+                        # timestamp to a new download when a feed recovered.
+                        before=published is not None and published<sub.get('accept_after',0)
                         inserted=c.execute('INSERT OR IGNORE INTO subscription_releases VALUES(?,?,?,?,?,?,?,?)',(sub['id'],item['key'],json.dumps(item,ensure_ascii=False),'BASELINE' if before else 'WAITING','创建前资源' if before else '',None,now,now))
                         if inserted.rowcount and not before:new_items.append(item)
                 memo={}
@@ -664,6 +682,7 @@ class RSS:
                             for key in keys:c.execute('INSERT OR IGNORE INTO subscription_claims VALUES(?,?,?,?,NULL)',(user['id'],key,sub['id'],item['key']))
                     if duplicate:self.decision(sub['id'],item['key'],'DUPLICATE','重复剧集');continue
                     self.decision(sub['id'],item['key'],'PENDING')
+                    job=None
                     try:
                         episodes=releases.normalized_episodes(item['release'],rule)
                         destination=releases.storage_target(rule)
@@ -695,7 +714,21 @@ class RSS:
                                 c.execute('INSERT INTO following_downloads(subscription_id,transfer_id,revision,episodes_json) VALUES(?,?,?,?) ON CONFLICT(subscription_id,transfer_id) DO UPDATE SET episodes_json=excluded.episodes_json,submitted=0,revision=excluded.revision',
                                           (sub['id'],job['id'],sub['revision'],json.dumps(combined)))
                         self.decision(sub['id'],item['key'],'TRANSFERRED','已创建转存',job['id'])
-                    except AppError as e:self.decision(sub['id'],item['key'],'ERROR',e.message)
+                    except AppError as e:
+                        # Claims are the cross-subscription dedupe lock.  Do
+                        # not leave an unsubmitted claim behind when a local
+                        # provider/storage check fails: that would block an
+                        # equivalent resource from another source forever.
+                        # If a task exists in or beyond submission, however,
+                        # the remote result may be uncertain; retain the lock
+                        # and let task reconciliation decide instead.
+                        remote_pending=bool(job and job.get('state') in
+                                            {'SUBMITTING','SUBMIT_UNKNOWN','CLOUD_DOWNLOADING','WAITING_FILES'})
+                        if not e.uncertain and not remote_pending:
+                            with self.store.transaction() as c:
+                                c.execute('DELETE FROM subscription_claims WHERE user_id=? AND subscription_id=? AND item_key=? AND transfer_id IS NULL',
+                                          (user['id'],sub['id'],item['key']))
+                        self.decision(sub['id'],item['key'],'ERROR',e.message)
                 with self.store.transaction() as c:c.execute('UPDATE subscriptions SET last_polled=?,last_error=NULL WHERE id=?',(time.time(),sub['id']))
                 try:report_health(self.store,'rss_failed',sub['id'],True)
                 except Exception:pass

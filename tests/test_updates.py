@@ -146,6 +146,10 @@ class UpdateSnapshots(unittest.TestCase):
         self.assertFalse(self.updates.layout_compatible(self.root))
         module.write_text('AUTOMATION_STORAGE_VERSION=2\n',encoding='utf-8')
         self.assertTrue(self.updates.layout_compatible(self.root))
+        self.store.set_setting('resource_limits','{"monthly_limit_bytes":1024,"timezone":"UTC+08:00"}')
+        self.assertFalse(self.updates.layout_compatible(self.root))
+        module.write_text('AUTOMATION_STORAGE_VERSION=3\n',encoding='utf-8')
+        self.assertTrue(self.updates.layout_compatible(self.root))
 
     def test_anime_layout_blocks_incompatible_code_rollback_and_updates(self):
         self.store.set_setting('library_directory_version','anime:private-library')
@@ -183,6 +187,27 @@ class UpdateSnapshots(unittest.TestCase):
         self.assertFalse(supervisor.activate({'kind':'apply','version':self.git.version}))
         self.assertEqual(read_json(supervisor.home/'status.json')['phase'],'waiting')
         self.assertEqual(supervisor.current['version'],'bundled')
+
+    def test_replaying_committed_rollback_keeps_previous_version_and_data(self):
+        supervisor=Supervisor(self.config)
+        supervisor.current={'version':'bundled','previous':{'version':self.git.version}}
+        request={'kind':'rollback','version':'bundled'}
+        atomic_json(supervisor.home/'request.json',request)
+        self.store.set_setting('protected_value','written after switch')
+        with patch.object(supervisor,'spawn') as spawn:
+            self.assertTrue(supervisor.activate(request))
+        spawn.assert_not_called()
+        self.assertEqual(supervisor.current['previous']['version'],self.git.version)
+        self.assertEqual(self.store.setting('protected_value'),'written after switch')
+        self.assertFalse((supervisor.home/'request.json').exists())
+
+    def test_runtime_lock_excludes_second_launcher_and_releases_on_close(self):
+        from mikan115.supervisor import runtime_lock
+        path=self.updates.home/'fixture.lock'
+        with runtime_lock(path):
+            with self.assertRaises(AppError) as error, runtime_lock(path):pass
+            self.assertEqual(error.exception.code,'UPDATE_LOCKED')
+        with runtime_lock(path):self.assertTrue(path.is_file())
 
     def test_missing_backup_never_creates_an_empty_database_or_replaces_current_data(self):
         supervisor=Supervisor(self.config);self.store.set_setting('protected_value','original')

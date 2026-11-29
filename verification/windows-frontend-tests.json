@@ -1,25 +1,25 @@
 {
-  "verified_utc": "2026-11-29T03:37:54.150Z",
+  "verified_utc": "2026-11-29T11:27:06.535Z",
   "node": "v24.22.3",
   "platform": "win32",
   "success": true,
   "tests_run": 12,
   "environment": "Artificial fetch responses only; no provider connection or real credentials.",
   "file_hashes": {
-    "frontend/api.js": "9b7c77f654cc2ef093ef3fc12ef46c2bcda6a2ce461eaeaa81b6f7b113896498",
+    "frontend/api.js": "104b93589e6bef6d44a922daf7c6da372665f846a3c7b2b1428f757b9a3ece7f",
     "frontend/api.test.mjs": "3b4a353178366888ae9d5df6d3d9f3bf17b0777cfbcea643fbc083533e7b9da8",
-    "frontend/components.jsx": "65a706b218862c90394d4e9d0c571291add712a0fea52a3a4f0544bbaac5d32f",
+    "frontend/components.jsx": "8c66cd40515fb2e17ffd3380dcdde3bb8bcfb536cff7c17f48962f6da80c5299",
     "frontend/service-settings.jsx": "79309fa4ae00b8f36f04a56472538e309c7a8e59290cec8005c18f8cdbd7d6ca",
-    "frontend/resources.jsx": "91e07d02a2b2149b244662cddb2d0e439f2578f59e6a60b1f127b5fc7cf79557",
+    "frontend/resources.jsx": "5fe00ff5abff45fc84d3a6cfc9a5e5d4ec8eb854b0e05aebe41a8100466239a0",
     "frontend/release-selection.js": "4206e73259ad94692dc9901381f855c0e885ad5d55c75fd63d04dcabc2440176",
     "frontend/release-selection.test.mjs": "c7cd0b2aa7bbcc4f778c4b51e9f8cfffbef3a2bd4fccfc2dc722c5cf72a94481",
-    "frontend/tracking.jsx": "3affd57e966550f1e6f45e00df85dddfb515916ab647315ba10936216d2d6de1",
+    "frontend/tracking.jsx": "519acf17e762e13293c2a547ce599504a6038312ce8f4a47381dd79bdb9aa6e5",
     "frontend/follow-dialog.jsx": "b548fd42e5f5b1751526a57fd4c4c34f7e4374d77260c75a4f61dd2152e8f7bf",
     "frontend/collection-plan.js": "565fa6526f93177b06a0eda99078064682c9a99d74fc07beb692246e96182a98",
     "frontend/update-settings.jsx": "8fe7ea7d1824cac6ad38cff1ee87ce08688def1cbd7791473a6a87d1fcfb6df0",
     "frontend/magnet-import.jsx": "2d793a88a648248a8c92d6ef124150e1852860e60acb19f585f7fd2b6fc47a68",
     "frontend/review.css": "21dd28fe221580ebdf4e6a280afc2980e6622df6973e8f6994ec31d1a8bf0659",
     "frontend/shell.js": "d69a1d7c97f29395b49386e34f431def1930f29896b96fcdb1451b4d450e03ee",
-    "static/mikan115-ui.js": "b333ad5301e66efa90f5b0fb9efee67d2cde382c4e3c8d7b0139f2c33b071df0"
+    "static/mikan115-ui.js": "fcac19a02eaca148b9e6c3210557607752c49269681e961b8e3cf1937628d2de"
   }
 }

@@ -41,9 +41,12 @@ CREATE TABLE IF NOT EXISTS transfers (
  lease_until REAL NOT NULL DEFAULT 0, lease_owner TEXT,
  created_at REAL NOT NULL, updated_at REAL NOT NULL,
  UNIQUE(account_uid, infohash));
+CREATE INDEX IF NOT EXISTS transfers_recent ON transfers(created_at DESC,id DESC);
+CREATE INDEX IF NOT EXISTS transfers_ready_recent ON transfers(created_at DESC,id DESC) WHERE state='FILES_READY';
 CREATE TABLE IF NOT EXISTS transfer_owners (
  transfer_id TEXT NOT NULL REFERENCES transfers(id), user_id INTEGER NOT NULL REFERENCES users(id),
  PRIMARY KEY(transfer_id,user_id));
+CREATE INDEX IF NOT EXISTS transfer_owners_user ON transfer_owners(user_id,transfer_id);
 CREATE TABLE IF NOT EXISTS transfer_events (
  id INTEGER PRIMARY KEY, transfer_id TEXT NOT NULL REFERENCES transfers(id),
  kind TEXT NOT NULL, message TEXT NOT NULL, created_at REAL NOT NULL);
@@ -74,6 +77,7 @@ CREATE TABLE IF NOT EXISTS favorites (
  PRIMARY KEY(user_id,work_id));
 CREATE TABLE IF NOT EXISTS login_attempts (
  key TEXT PRIMARY KEY, failures INTEGER NOT NULL DEFAULT 0, reset_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS login_attempts_expiry ON login_attempts(reset_at);
 CREATE TABLE IF NOT EXISTS catalog_works (
  id TEXT PRIMARY KEY,mikan_id TEXT,title TEXT,year INTEGER,season TEXT,weekday INTEGER,
  payload TEXT NOT NULL,updated_at REAL NOT NULL);

@@ -19,6 +19,23 @@ from .notifications import emit
 from .updater import Updates,atomic_json,read_json
 
 
+@contextlib.contextmanager
+def runtime_lock(path):
+    """Hold a process-owned lock that the OS releases even after a crash."""
+    fd=os.open(path,os.O_CREAT|os.O_RDWR,0o600)
+    try:
+        try:
+            if os.name=='nt':
+                import msvcrt
+                msvcrt.locking(fd,msvcrt.LK_NBLCK,1)
+            else:
+                import fcntl
+                fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except OSError:raise AppError('UPDATE_LOCKED','此数据目录的应用仍在运行',409) from None
+        yield
+    finally:os.close(fd)
+
+
 class Supervisor:
     health_timeout=60
     stop_timeout=90
@@ -92,16 +109,27 @@ class Supervisor:
     def recover_interrupted(self):
         interrupted=read_json(self.home/'activation.json')
         if not interrupted:return
+        previous=interrupted['previous'];self.root(previous['version'])
         self.restore(self.home/'backups'/str(interrupted.get('backup','')))
-        self.current=interrupted['previous'];self.root(self.current['version'])
+        self.current=previous
         atomic_json(self.home/'current.json',self.current)
         (self.home/'activation.json').unlink(missing_ok=True);(self.home/'request.json').unlink(missing_ok=True)
         self.status(phase='rolled_back',error='更新中断，已恢复原版本')
-        emit(self.store,'update_rolled_back',interrupted['backup'])
+        self.notify('update_rolled_back',interrupted['backup'])
+
+    def notify(self,event,subject):
+        try:emit(self.store,event,subject)
+        except Exception:self.store.log('warning','update','WORKER_FAILED',code='UPDATE_NOTIFY_FAILED')
 
     def activate(self,request):
         previous=dict(self.current);rollback=request.get('kind')=='rollback'
-        desired=(previous.get('previous') or {}).get('version') if rollback else request.get('version')
+        desired=request.get('version') or ((previous.get('previous') or {}).get('version') if rollback else None)
+        if desired==previous['version'] and not read_json(self.home/'activation.json'):
+            # The previous supervisor committed the switch before removing the request.
+            (self.home/'request.json').unlink(missing_ok=True)
+            self.store.set_setting('update_maintenance','0');self.control(active=True)
+            self.status(phase='current',available=False,error=None,staged=None)
+            return True
         self.root(desired)
         if self.child and self.child.poll() is None:
             busy=self.store.one('SELECT 1 FROM transfers WHERE lease_until>? LIMIT 1',(time.time(),))
@@ -110,17 +138,20 @@ class Supervisor:
             if busy:self.status(phase='waiting',error=None);return False
         if not self.stop_child():
             self.status(phase='waiting',error='等待当前任务结束');return False
-        backup=self.backup();self.status(phase='installing',error=None)
+        journal=read_json(self.home/'activation.json')
+        if journal:
+            self.recover_interrupted()
+            self.store.set_setting('update_maintenance','0');self.spawn(self.current['version'])
+            if self.await_health():self.control(active=True)
+            return True
+        backup=self.backup()
         atomic_json(self.home/'activation.json',{'previous':previous,'target':desired,'backup':backup.name})
+        self.status(phase='installing',error=None)
         try:
             self.spawn(desired)
             if not self.await_health():raise AppError('UPDATE_START_FAILED','新版本启动失败，已恢复原版本',503)
             self.current={'version':desired,'previous':{'version':previous['version']},'backup':backup.name}
             atomic_json(self.home/'current.json',self.current)
-            (self.home/'activation.json').unlink(missing_ok=True)
-            self.store.set_setting('update_maintenance','0');self.control(active=True)
-            self.status(phase='current',available=False,error=None,staged=None)
-            emit(self.store,'update_rolled_back' if rollback else 'update_applied',backup.name)
         except Exception:
             if not self.stop_child():
                 self.status(phase='waiting',error='等待更新进程退出');return False
@@ -129,14 +160,43 @@ class Supervisor:
             self.store.set_setting('update_maintenance','0');self.spawn(previous['version'])
             if self.await_health():self.control(active=True)
             self.status(phase='rolled_back',error='新版本启动失败，已恢复原版本')
-            emit(self.store,'update_rolled_back',backup.name)
+            self.notify('update_rolled_back',backup.name)
+        else:
+            (self.home/'activation.json').unlink(missing_ok=True)
+            self.store.set_setting('update_maintenance','0');self.control(active=True)
+            self.status(phase='current',available=False,error=None,staged=None)
+            self.notify('update_rolled_back' if rollback else 'update_applied',backup.name)
         (self.home/'request.json').unlink(missing_ok=True);return True
 
     def run(self):
+        try:
+            with runtime_lock(self.home/'supervisor.lock'):self._run()
+        except AppError as error:
+            if error.code!='UPDATE_LOCKED':raise
+            raise SystemExit('An application process is already running for this data directory.') from None
+
+    def wait_previous_child(self):
+        previous=read_json(self.home/'control.json')
+        self.boot_id=previous.get('boot_id','')
+        if self.boot_id:self.control(stop=True)
+        deadline=time.monotonic()+self.stop_timeout
+        while not self.stopping:
+            try:
+                with runtime_lock(self.home/'worker.lock'):
+                    if not self.boot_id or not self.healthy():return
+                if time.monotonic()>=deadline:raise AppError('UPDATE_LOCKED','上一进程仍在退出',409)
+            except AppError as error:
+                if error.code!='UPDATE_LOCKED' or time.monotonic()>=deadline:raise
+            self.heartbeat();time.sleep(.25)
+
+    def _run(self):
         old=read_json(self.home/'supervisor.json')
         if old.get('heartbeat',0)>time.time()-15 and old.get('pid')!=os.getpid():raise SystemExit('An update supervisor is already running for this data directory.')
         self.heartbeat()
         try:
+            self.wait_previous_child()
+            if self.stopping:return
+            self.current=read_json(self.home/'current.json') or {'version':'bundled'}
             self.recover_interrupted()
             self.spawn(self.current['version'])
             if not self.await_health():raise SystemExit('Application did not become ready; runtime data retained.')
@@ -149,7 +209,7 @@ class Supervisor:
                     try:self.activate(request)
                     except AppError as error:
                         self.status(phase='error',error=error.message);(self.home/'request.json').unlink(missing_ok=True)
-                        emit(self.store,'update_failed',str(request.get('version'))+':'+error.code)
+                        self.notify('update_failed',str(request.get('version'))+':'+error.code)
                         self.store.set_setting('update_maintenance','0');self.control(active=True)
                 elif self.child.poll() is not None:
                     self.spawn(self.current['version'])

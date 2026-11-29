@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import re
 import secrets
+import sqlite3
 import time
 
 from .errors import AppError
@@ -10,8 +11,10 @@ from .errors import AppError
 def password_hash(password, *, salt=None):
     if not isinstance(password,str) or not 12 <= len(password) <= 256:
         raise AppError('WEAK_PASSWORD', '密码长度须为 12–256 个字符')
+    try:encoded=password.encode()
+    except UnicodeError:raise AppError('WEAK_PASSWORD','密码包含无效字符') from None
     salt = salt or secrets.token_hex(16)
-    digest = hashlib.pbkdf2_hmac('sha256', password.encode(), bytes.fromhex(salt), 600000).hex()
+    digest = hashlib.pbkdf2_hmac('sha256', encoded, bytes.fromhex(salt), 600000).hex()
     return f'pbkdf2_sha256$600000${salt}${digest}'
 
 
@@ -28,7 +31,8 @@ def password_matches(password, stored):
 
 def public_user(row):
     return {'id':row['id'],'user_id':str(row['id']),'username':row['username'],
-            'is_admin':bool(row['is_admin']),'user_type':'admin' if row['is_admin'] else 'user','status':'ACTIVE'}
+            'is_admin':bool(row['is_admin']),'user_type':'admin' if row['is_admin'] else 'user',
+            'status':'DISABLED' if row['disabled'] else 'ACTIVE'}
 
 
 class Auth:
@@ -41,42 +45,52 @@ class Auth:
     def create_user(self, username, password, *, admin=False, first=False, setup_token=''):
         if not isinstance(username,str) or not re.fullmatch(r'[A-Za-z0-9_\-\u4e00-\u9fff]{3,40}',username):
             raise AppError('INVALID_USERNAME','用户名须为 3–40 个汉字、字母、数字、下划线或短横线')
+        if first:
+            if not self.setup_required():raise AppError('SETUP_COMPLETE','网站已完成初始化',409)
+            expected=self.config.setup_token or self.store.setting('setup_token','')
+            if not expected or not isinstance(setup_token,str) or not hmac.compare_digest(setup_token.encode(errors='surrogatepass'),expected.encode()):
+                raise AppError('SETUP_TOKEN_REQUIRED','初始化口令不正确',403)
         hashed=password_hash(password)
         with self.store.transaction() as c:
             if first:
                 if c.execute('SELECT id FROM users LIMIT 1').fetchone():
                     raise AppError('SETUP_COMPLETE','网站已完成初始化',409)
-                expected=self.config.setup_token or self.store.setting('setup_token','')
-                if not expected or not hmac.compare_digest(str(setup_token),expected):
-                    raise AppError('SETUP_TOKEN_REQUIRED','初始化口令不正确',403)
             try:
                 cur=c.execute('INSERT INTO users(username,password_hash,is_admin,created_at) VALUES(?,?,?,?)',(username,hashed,int(admin),time.time()))
-            except Exception as e:
-                if 'UNIQUE' in str(e):raise AppError('USERNAME_EXISTS','用户名已存在',409)
+            except sqlite3.IntegrityError as error:
+                if error.sqlite_errorcode==sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+                    raise AppError('USERNAME_EXISTS','用户名已存在',409) from None
                 raise
         return public_user(self.store.one('SELECT * FROM users WHERE id=?',(cur.lastrowid,)))
 
     def login(self,username,password,ip=''):
-        key=hashlib.sha256((ip+'\0'+str(username).casefold()).encode()).hexdigest()
+        if not isinstance(username,str) or not isinstance(password,str) or len(username)>40 or len(password)>256:
+            raise AppError('INVALID_CREDENTIALS','用户名或密码不正确',401)
+        try:encoded=password.encode();username.encode()
+        except UnicodeError:raise AppError('INVALID_CREDENTIALS','用户名或密码不正确',401) from None
+        key=hashlib.sha256((ip+'\0'+username.casefold()).encode()).hexdigest()
         now=time.time();attempt=self.store.one('SELECT * FROM login_attempts WHERE key=?',(key,))
         if attempt and attempt['reset_at']>now and attempt['failures']>=8:
             raise AppError('LOGIN_RATE_LIMIT','尝试次数过多，请 15 分钟后再试',429)
-        row=self.store.one('SELECT * FROM users WHERE username=? COLLATE NOCASE',(str(username),))
-        valid=row and password_matches(str(password),row['password_hash']) and not row['disabled']
+        row=self.store.one('SELECT * FROM users WHERE username=? COLLATE NOCASE',(username,))
+        valid=row and password_matches(password,row['password_hash']) and not row['disabled']
         if not row:
-            hashlib.pbkdf2_hmac('sha256',str(password)[:256].encode(),b'unknown-local-user',600000)
+            hashlib.pbkdf2_hmac('sha256',encoded,b'unknown-local-user',600000)
         if not valid:
             with self.store.transaction() as c:
-                if not attempt or attempt['reset_at']<=now:
-                    c.execute('INSERT INTO login_attempts VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET failures=1,reset_at=excluded.reset_at',(key,1,now+900))
-                else:c.execute('UPDATE login_attempts SET failures=failures+1 WHERE key=?',(key,))
+                c.execute('DELETE FROM login_attempts WHERE reset_at<=?',(now,))
+                c.execute("""INSERT INTO login_attempts VALUES(?,1,?) ON CONFLICT(key)
+                    DO UPDATE SET failures=failures+1""",(key,now+900))
             raise AppError('INVALID_CREDENTIALS','用户名或密码不正确',401)
         token=secrets.token_urlsafe(32);csrf=secrets.token_urlsafe(32)
         with self.store.transaction() as c:
+            current=c.execute('SELECT * FROM users WHERE id=? AND password_hash=? AND disabled=0',
+                              (row['id'],row['password_hash'])).fetchone()
+            if not current:raise AppError('INVALID_CREDENTIALS','用户名或密码不正确',401)
             c.execute('DELETE FROM login_attempts WHERE key=?',(key,))
             c.execute('DELETE FROM sessions WHERE expires_at<=?',(now,))
             c.execute('INSERT INTO sessions VALUES(?,?,?,?)',(hashlib.sha256(token.encode()).hexdigest(),row['id'],csrf,now+self.config.session_hours*3600))
-        return token,csrf,public_user(row)
+        return token,csrf,public_user(current)
 
     def session(self,token):
         if not token:return None
@@ -91,5 +105,7 @@ class Auth:
         if not row or not password_matches(old,row['password_hash']):raise AppError('INVALID_PASSWORD','原密码不正确',403)
         hashed=password_hash(new)
         with self.store.transaction() as c:
-            c.execute('UPDATE users SET password_hash=? WHERE id=?',(hashed,uid))
+            updated=c.execute('UPDATE users SET password_hash=? WHERE id=? AND password_hash=? AND disabled=0',
+                              (hashed,uid,row['password_hash']))
+            if updated.rowcount!=1:raise AppError('INVALID_PASSWORD','原密码不正确',403)
             c.execute('DELETE FROM sessions WHERE user_id=?',(uid,))

@@ -1,5 +1,7 @@
 import contextlib,hashlib,json,pathlib,sqlite3,tempfile,threading,time,unittest
+from unittest.mock import patch
 from mikan115 import releases
+from mikan115 import subtitles
 from mikan115.errors import AppError,ProviderError
 from mikan115.sonarr import Sonarr
 from mikan115.store import Store
@@ -40,6 +42,15 @@ class Labels(unittest.TestCase):
         self.assertEqual(releases.episode_keys(a,releases.rules({'season':1})),releases.episode_keys(a,releases.rules({'season':2})))
         c={**a,'release':releases.parse('Show - 01 [简中]')}
         self.assertNotEqual(releases.episode_keys(a,releases.rules({'dedupe':'episode_version'})),releases.episode_keys(c,releases.rules({'dedupe':'episode_version'})))
+
+    def test_external_subtitle_matches_when_provider_uses_different_metadata_tags(self):
+        video='/task/[FLsnow][Star-Detective_Precure][42][1080p][中日双语].mkv'
+        subtitle='/task/[FLsnow][Star-Detective_Precure][42][TVVer_1080p].chs&jpn.ass'
+        self.assertEqual(subtitles.match_subtitles({'video':[video]},{'subtitle':subtitle}),
+                         {'subtitle':('video','.chs&jpn')})
+        target='Anime - S01E42 [FLsnow] [中日] [1080p].mkv'
+        self.assertEqual(subtitles.rename_targets({'video':([video],target)},{'subtitle':subtitle}),
+                         {'subtitle':'Anime - S01E42 [FLsnow] [中日] [1080p].ass'})
     def test_old_subscription_schema_is_migrated_without_deleting_rows(self):
         with tempfile.TemporaryDirectory() as folder:
             path=pathlib.Path(folder)/'mikan115.sqlite'
@@ -145,6 +156,21 @@ class Following(Harness):
     def test_same_guid_changed_hash_is_new_but_same_hash_changed_guid_is_not(self):
         self.bind();sub=self.sub();item=self.item('b');item['guid']='first';self.state.rss_items=[item];self.app.rss.poll(sub)
         self.state.rss_items=[{**item,'guid':'changed'}];self.app.rss.poll(sub);self.assertEqual(self.state.submit_count,1)
+
+    def test_recovered_feed_does_not_accept_epoch_timestamp_as_new(self):
+        self.bind()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(self.app.rss,'read',return_value=[]))
+            sub=self.sub()
+            item=self.item('b');item.update(key='b'*64,legacy_key='b'*64,bangumi_id='236',provider='mikan',
+                                            source_key='feed:test',resource_hash='b'*40,infohash='b'*40,
+                                            magnet='magnet:?xt=urn:btih:'+'b'*40,torrent='',episode_path='',
+                                            release=releases.parse(item['title'],'7'))
+            item['published_at']=0
+            stack.enter_context(patch.object(self.app.rss,'read',return_value=[item]))
+            self.app.rss.poll(sub)
+        self.assertEqual(self.state.submit_count,0)
+        self.assertEqual(self.store.one('SELECT status FROM subscription_releases WHERE subscription_id=?',(sub['id'],))['status'],'BASELINE')
     def test_all_groups_accepts_new_group_and_version_dedup_keeps_both(self):
         self.bind();sub=self.sub({'dedupe':'episode_version'});self.state.rss_items=[self.item('b',group='新字幕组'),self.item('c',version='繁日',group='新字幕组')]
         self.app.rss.poll(sub);self.assertEqual(self.state.submit_count,2)

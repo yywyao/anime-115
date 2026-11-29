@@ -149,9 +149,22 @@ class StrmLibrary:
             try:
                 with self.workflow.connection_lock:
                     outputs=[]
+                    pending=False
                     for ident in json.loads(row['item_ids']):
-                        item=self.store.one("SELECT * FROM strm_items WHERE id=? AND status='ACTIVE'",(ident,))
-                        if item and self.local_state(item,origin)=='OK':outputs.append(item)
+                        item=self.store.one("SELECT * FROM strm_items WHERE id=?",(ident,))
+                        if not item or item['status']!='ACTIVE':
+                            # A revoked item is already settled; an absent row
+                            # can only be a stale postprocess record.
+                            continue
+                        state=self.local_state(item,origin)
+                        if state=='OK':outputs.append(item)
+                        elif state in {'MISSING_LINK','UNAVAILABLE'}:pending=True
+                    # Do not mark the postprocess complete while a temporary
+                    # missing/invalid link prevents NFO generation or media
+                    # refresh.  The durable retry is what makes a restart or
+                    # a transient Alist outage recover without manual repair.
+                    if pending:
+                        raise AppError('STRM_POSTPROCESS_PENDING','等待 STRM 文件可用',503)
                     if outputs:
                         self.finish_media({'id':row['transfer_id'],'work_id':row['work_id']},
                                           self.workflow.layout.row(row['transfer_id']),outputs,row['id'])

@@ -1,7 +1,7 @@
 import {episodeRanges} from './collection-plan.js';
 import {FollowModal} from './follow-dialog.jsx';
 export {FollowModal};
-import {api,post} from './api.js';
+import {api,post,usePolling} from './api.js';
 import {Modal,Notice,displayTitle} from './components.jsx';
 import {subtitleVersions as versions,resolutions} from './release-selection.js';
 import {FollowCalendar} from './follow-calendar.jsx';
@@ -56,8 +56,7 @@ export function RulesEditor({value,onChange,groups,allGroups,fixedGroupId}){
 }
 export function FollowManager({user,embedded=false}){
  const {useState,useEffect,useRef}=R(),[data,setData]=useState(null),[scope,setScope]=useState('mine'),[query,setQuery]=useState(''),[state,setState]=useState('all'),[edit,setEdit]=useState(null),[adding,setAdding]=useState(false),[remove,setRemove]=useState(null),[error,setError]=useState(''),[busy,setBusy]=useState(''),[interval,setIntervalValue]=useState(10),[globalRules,setGlobalRules]=useState(initialRules),[globalGroups,setGlobalGroups]=useState([]),[globalOpen,setGlobalOpen]=useState(false),initialized=useRef(false);
- async function load(){try{const result=await api('/subscriptions?scope='+scope);setData(result);if(scope==='mine')refreshFollows(result.subscriptions);if(!initialized.current){setIntervalValue(result.settings.interval_seconds/60);setGlobalRules({...initialRules,...result.settings.global_rules});initialized.current=true;}setError('');}catch(e){setError(e.message);}}
- useEffect(()=>{load();const timer=setInterval(load,15000);return()=>clearInterval(timer);},[scope]);
+ const load=usePolling(async signal=>{try{const result=await api('/subscriptions?scope='+scope,{signal});if(signal.aborted)return;setData(result);if(scope==='mine')refreshFollows(result.subscriptions);if(!initialized.current){setIntervalValue(result.settings.interval_seconds/60);setGlobalRules({...initialRules,...result.settings.global_rules});initialized.current=true;}setError('');}catch(e){if(!signal.aborted)setError(e.message);}},15000,scope);
  async function action(id,body,check=false){setBusy(id);try{await post('/subscriptions/'+id+(check?'/check':''),body);await load();}catch(e){setError(e.message);}finally{setBusy('');}}
  async function settings(body){setBusy('settings');try{await post('/settings/following',body);await load();}catch(e){setError(e.message);}finally{setBusy('');}}
  const items=(data?.subscriptions||[]).filter(s=>s.title.toLowerCase().includes(query.toLowerCase())&&(state==='all'||(state==='enabled'?!!s.enabled:!s.enabled)));

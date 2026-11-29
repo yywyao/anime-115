@@ -26,6 +26,20 @@ class Inventory:
         self.store,self.catalog,self.workflow,self.library=store,catalog,workflow,library
         self.reconcile=None
 
+    @staticmethod
+    def _metadata(row):
+        """Treat damaged optional naming metadata as an unlinked task.
+
+        Inventory is a read path and must remain usable when an interrupted
+        migration or an old task contains malformed JSON.  It must not turn a
+        single corrupt row into a 500 for the whole work page.
+        """
+        try:
+            value=json.loads(row.get('metadata') or '{}')
+        except (TypeError, ValueError):
+            return {}
+        return value if isinstance(value,dict) else {}
+
     def context(self,ident,*,cached_only=False):
         getter=getattr(self.catalog,'local_work',self.catalog.work) if cached_only else self.catalog.work
         work=getter(str(ident))
@@ -50,7 +64,7 @@ class Inventory:
             () if user.get('is_admin') else (user['id'],))
         result=[];scopes={context['work_id']:context['scope_key'],context['mikan_id']:context['scope_key']}
         for row in rows:
-            meta=json.loads(row.get('metadata') or '{}');ident=str(meta.get('work_id') or row.get('work_id') or '')
+            meta=self._metadata(row);ident=str(meta.get('work_id') or row.get('work_id') or '')
             if not ident:continue
             key=meta.get('scope_key')
             if not key:

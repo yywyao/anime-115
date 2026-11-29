@@ -5,10 +5,60 @@ import os
 from pathlib import Path
 import subprocess
 import time
+import shutil
+import threading
 from .errors import AppError
 
 VIDEO_EXTENSIONS={'.mkv','.mp4','.avi','.mov','.webm','.ts','.m2ts','.flv','.wmv'}
 MAX_OUTPUT=1024*1024
+FORMAT_WHITELIST='matroska,webm,mov,mp4,mpegts,avi,flv,asf,ogg'
+
+def _run_bounded(args, timeout):
+    """Run FFprobe while bounding both pipes and terminating noisy processes."""
+    process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, shell=False)
+    buffers = {'stdout': [], 'stderr': []}
+    sizes = {'stdout': 0, 'stderr': 0}
+    oversized = threading.Event()
+
+    def drain(name):
+        pipe = getattr(process, name)
+        try:
+            while True:
+                chunk = pipe.read(65536)
+                if not chunk:
+                    break
+                sizes[name] += len(chunk)
+                if sizes[name] <= MAX_OUTPUT:
+                    buffers[name].append(chunk[:MAX_OUTPUT - sizes[name] + len(chunk)])
+                else:
+                    oversized.set()
+        finally:
+            pipe.close()
+
+    readers = [threading.Thread(target=drain, args=(name,), daemon=True)
+               for name in ('stdout', 'stderr')]
+    for reader in readers:
+        reader.start()
+    deadline = time.monotonic() + timeout
+    timed_out = False
+    while process.poll() is None:
+        if oversized.is_set():
+            process.kill()
+            break
+        if time.monotonic() >= deadline:
+            timed_out = True
+            process.kill()
+            break
+        time.sleep(0.01)
+    returncode = process.wait()
+    for reader in readers:
+        reader.join(timeout=1)
+    if timed_out:
+        raise TimeoutError
+    if oversized.is_set():
+        raise OverflowError
+    return returncode, b''.join(buffers['stdout']), b''.join(buffers['stderr'])
 
 def _safe_path(path,root):
     root=Path(root).resolve(); value=Path(path)
@@ -25,9 +75,17 @@ def _normalize(payload):
     for raw in payload['streams']:
         if not isinstance(raw,dict) or raw.get('codec_type') not in {'video','audio','subtitle'}: continue
         row={'type':str(raw['codec_type']),'codec':str(raw.get('codec_name') or '')}
-        tags=raw.get('tags') if isinstance(raw.get('tags'),dict) else {}
-        for key in ('width','height','channels','sample_rate','bits_per_raw_sample','pix_fmt'):
+        for key in ('index','codec_long_name','profile','level'):
             if raw.get(key) not in (None,''): row[key]=raw[key]
+        tags=raw.get('tags') if isinstance(raw.get('tags'),dict) else {}
+        for key in ('width','height','channels','sample_rate','bits_per_raw_sample','bits_per_coded_sample','pix_fmt'):
+            if raw.get(key) not in (None,''): row[key]=raw[key]
+        bit_depth=raw.get('bits_per_raw_sample') or raw.get('bits_per_coded_sample')
+        if bit_depth not in (None,''):
+            row['bit_depth']=bit_depth
+        disposition=raw.get('disposition')
+        if isinstance(disposition,dict):
+            row['disposition']={key:bool(disposition[key]) for key in ('default','forced','hearing_impaired') if key in disposition}
         for key in ('language','title'):
             value=raw.get(key) or tags.get(key) or tags.get(key.title())
             if value not in (None,''): row[key]=value
@@ -37,16 +95,33 @@ def _normalize(payload):
 
 class MediaProbe:
     def __init__(self,store,root,*,executable='ffprobe',timeout=8):
-        self.store,self.root=store,Path(root).resolve();self.executable=executable;self.timeout=max(1,min(int(timeout),30))
+        self.store,self.root=store,Path(root).resolve();self.executable=executable;self.timeout=max(1,min(int(timeout),30));self._slots=threading.BoundedSemaphore(2)
         with store.transaction() as db: db.execute("CREATE TABLE IF NOT EXISTS media_probe_results (file_id TEXT PRIMARY KEY,library_task_id TEXT NOT NULL,path TEXT NOT NULL,status TEXT NOT NULL,payload TEXT NOT NULL DEFAULT '{}',error TEXT NOT NULL DEFAULT '',updated_at REAL NOT NULL)")
+
+    def status(self):
+        """Return non-sensitive provider availability for the settings UI."""
+        configured = bool(str(self.executable or '').strip())
+        available = bool(shutil.which(self.executable)) if configured else False
+        return {'configured': configured, 'available': available, 'timeout': self.timeout}
+
     def probe(self,path):
         target=_safe_path(path,self.root)
-        try: result=subprocess.run([self.executable,'-v','error','-print_format','json','-show_format','-show_streams','-protocol_whitelist','file',os.fspath(target)],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,shell=False,timeout=self.timeout,check=False)
-        except FileNotFoundError: raise AppError('FFPROBE_UNAVAILABLE','未找到 FFprobe',503) from None
-        except subprocess.TimeoutExpired: raise AppError('MEDIA_PROBE_TIMEOUT','媒体检测超时',504) from None
-        if len(result.stdout)>MAX_OUTPUT or len(result.stderr)>MAX_OUTPUT: raise AppError('MEDIA_PROBE_OUTPUT_LIMIT','媒体检测结果过大',502)
-        if result.returncode!=0: raise AppError('MEDIA_PROBE_FAILED','媒体检测失败',422)
-        try: payload=json.loads(result.stdout.decode('utf-8','replace'))
+        if not self._slots.acquire(False):
+            raise AppError('MEDIA_PROBE_BUSY','媒体检测正在进行，请稍后重试',429)
+        try:
+            try:
+                args=[self.executable,'-v','error','-probesize','50M','-analyzeduration','10M',
+                      '-format_whitelist',FORMAT_WHITELIST,'-print_format','json','-show_format',
+                      '-show_streams','-protocol_whitelist','file',os.fspath(target)]
+                returncode, stdout, stderr = _run_bounded(args, self.timeout)
+            except FileNotFoundError: raise AppError('FFPROBE_UNAVAILABLE','未找到 FFprobe',503) from None
+            except TimeoutError: raise AppError('MEDIA_PROBE_TIMEOUT','媒体检测超时',504) from None
+            except OverflowError: raise AppError('MEDIA_PROBE_OUTPUT_LIMIT','媒体检测结果过大',502) from None
+            except OSError: raise AppError('FFPROBE_UNAVAILABLE','无法启动 FFprobe',503) from None
+        finally:
+            self._slots.release()
+        if returncode!=0: raise AppError('MEDIA_PROBE_FAILED','媒体检测失败',422)
+        try: payload=json.loads(stdout.decode('utf-8','replace'))
         except (TypeError,ValueError): raise AppError('MEDIA_PROBE_INVALID','媒体检测结果无效',502) from None
         return _normalize(payload)
     def probe_task(self,task_id,file_ids=None):
@@ -60,6 +135,7 @@ class MediaProbe:
         for item in selected:
             try: payload=self.probe(item['target_path']);status='READY';message='';row={'file_id':item['file_id'],'name':item['name'],'status':status,'payload':payload}
             except AppError as error: payload={};status='FAILED';message=error.message;row={'file_id':item['file_id'],'name':item['name'],'status':status,'error':message}
+            except OSError: payload={};status='FAILED';message='媒体检测失败';row={'file_id':item['file_id'],'name':item['name'],'status':status,'error':message}
             rows.append(row)
             with self.store.transaction() as db: db.execute("INSERT INTO media_probe_results(file_id,library_task_id,path,status,payload,error,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(file_id) DO UPDATE SET library_task_id=excluded.library_task_id,path=excluded.path,status=excluded.status,payload=excluded.payload,error=excluded.error,updated_at=excluded.updated_at",(item['file_id'],task['id'],item['target_path'],status,json.dumps(payload,ensure_ascii=False,separators=(',',':')),message,time.time()))
         return {'task_id':str(task_id),'items':rows}

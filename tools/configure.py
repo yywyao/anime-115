@@ -12,6 +12,20 @@ def configure(root):
     if uid==0:uid=gid=10001
     target=root/'runtime'/'app'
     if not target.resolve().is_relative_to(root):raise SystemExit('Unsafe runtime directory')
+    existing=dest.is_file()
+    if existing and target.is_dir():
+        print('Existing private configuration retained.')
+        return
+    if existing and hasattr(os,'geteuid') and os.geteuid()==0:
+        saved={}
+        for line in dest.read_text(encoding='utf-8-sig').splitlines():
+            name,separator,value=line.partition('=')
+            name=name.strip()
+            if separator and name in {'APP_UID','APP_GID'}:
+                value=value.split('#',1)[0].strip().strip('\"\'')
+                if not value.isascii() or not value.isdecimal():raise SystemExit(f'Invalid {name} in .env')
+                saved[name]=int(value)
+        uid=saved.get('APP_UID',10001);gid=saved.get('APP_GID',10001)
     target.mkdir(parents=True,exist_ok=True,mode=0o700)
     target.chmod(0o700)
     if hasattr(os,'geteuid') and os.geteuid()==0:os.chown(target,uid,gid)

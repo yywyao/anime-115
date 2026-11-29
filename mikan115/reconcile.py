@@ -250,6 +250,8 @@ class MediaReconciler:
             return not allowed or any(path == item or path.startswith(item + '/') or item.startswith(path + '/') for item in allowed)
         entries = []; visited = set(); complete = set(); queue = [(str(binding['root_cid']), '')]; incomplete = False
         max_dirs, max_files = 250, 5000
+        # Keep the provider lock only around one network call.  A large cloud
+        # scan must not block transfers or VPS downloads for its whole run.
         with self.workflow.connection_lock:
             bound = self.store.binding(False)
             try:
@@ -257,64 +259,74 @@ class MediaReconciler:
             except Exception:
                 raise AppError('COOKIE_REQUIRED', '请先连接 115', 409)
             pan.verify_child('0', bound['root_cid'], bound['root_name'])
-            cloud_identity=self._digest([bound['account_uid'],bound['root_cid']])
-            layouts = self.store.all('''SELECT l.*,s.name AS series_name,s.cid AS series_cid
+        cloud_identity=self._digest([bound['account_uid'],bound['root_cid']])
+        layouts = self.store.all('''SELECT l.*,s.name AS series_name,s.cid AS series_cid
                 FROM cloud_layouts l JOIN cloud_series s ON s.series_key=l.series_key
                 WHERE l.status='PUBLISHED' AND (?='' OR l.series_key=?)''', (series_key, series_key))
-            expected = {}
-            for row in self.store.all('''SELECT o.remote_id,o.file_id,o.name,o.size,o.transfer_id,l.target_cid,l.series_key
+        expected = {}
+        for row in self.store.all('''SELECT o.remote_id,o.file_id,o.name,o.size,o.transfer_id,l.target_cid,l.series_key
                 FROM cloud_outputs o JOIN cloud_layouts l ON l.transfer_id=o.transfer_id
                 WHERE o.status='DONE' AND l.status='PUBLISHED' AND o.remote_id<>'' AND (?='' OR l.series_key=?)''', (series_key, series_key)):
-                expected.setdefault(str(row.get('target_cid') or ''), []).append(row)
-            known = {str(row['remote_id']): row for rows in expected.values() for row in rows if row.get('remote_id')}
-            while queue and len(visited) < max_dirs and len(entries) < max_files:
-                cid, rel = queue.pop(0)
-                if cid in visited: continue
-                visited.add(cid)
-                try: remote = pan.list_files(cid)
-                except Exception:
-                    incomplete = True
+            expected.setdefault(str(row.get('target_cid') or ''), []).append(row)
+        known = {str(row['remote_id']): row for rows in expected.values() for row in rows if row.get('remote_id')}
+        while queue and len(visited) < max_dirs and len(entries) < max_files:
+            cid, rel = queue.pop(0)
+            if cid in visited: continue
+            visited.add(cid)
+            try:
+                with self.workflow.connection_lock:
+                    current = self.store.binding(False)
+                    if (not current or not current.get('ready') or
+                            str(current.get('account_uid')) != str(bound.get('account_uid')) or
+                            str(current.get('root_cid')) != str(bound.get('root_cid')) or
+                            str(current.get('cookie_encrypted')) != str(bound.get('cookie_encrypted'))):
+                        raise AppError('CLOUD_SCOPE_CHANGED', '115 绑定已变化，请重新扫描', 409)
+                    remote = pan.list_files(cid)
+            except AppError:
+                raise
+            except Exception:
+                incomplete = True
+                continue
+            seen = set(); complete.add(cid)
+            for item in remote:
+                name = str(item.get('n') or item.get('name') or '').strip()
+                child = str(item.get('cid') or '')
+                fid = str(item.get('fid') or '')
+                child_rel = '/'.join(part for part in (rel, name) if part)
+                if not fid and child.isdigit() and child != '0':
+                    if selected(child_rel): queue.append((child, child_rel))
                     continue
-                seen = set(); complete.add(cid)
-                for item in remote:
-                    name = str(item.get('n') or item.get('name') or '').strip()
-                    child = str(item.get('cid') or '')
-                    fid = str(item.get('fid') or '')
-                    child_rel = '/'.join(part for part in (rel, name) if part)
-                    if not fid and child.isdigit() and child != '0':
-                        if selected(child_rel): queue.append((child, child_rel))
-                        continue
-                    if not fid or not _is_video(name) or not selected(rel): continue
-                    seen.add(fid); size = int(item.get('s') or item.get('size') or 0); match = known.get(fid)
-                    if match:
-                        state = 'MANAGED' if int(match['size']) == size and str(match.get('target_cid') or cid) == cid and str(match['name']) == name else 'DRIFT'
-                        assoc = {'transfer_id': match['transfer_id'], 'file_id': match['file_id']}
-                    else:
-                        by_name = next((row for row in expected.get(cid, []) if str(row['name']) == name and int(row['size']) == size), None)
-                        state = 'DRIFT' if by_name else 'UNMATCHED'; assoc = ({'transfer_id': by_name['transfer_id'], 'file_id': by_name['file_id']} if by_name else {})
-                    entries.append(self._entry(run_id, scope_type='cloud', source_id=fid, path=child_rel, name=name,
-                                               size=size, kind='video', identity={'episodes': [list(x) for x in _episodes(name)],
-                                               'cloud_identity':cloud_identity}, state=state, association=assoc))
-                    if len(entries) >= max_files: break
-                if cid in expected and cid in complete and selected(rel):
-                    for old in expected[cid]:
-                        if str(old['remote_id']) in seen: continue
-                        entries.append(self._entry(run_id, scope_type='cloud', source_id=old['remote_id'],
-                            path='/'.join(part for part in (rel, str(old['name'])) if part), name=old['name'], size=old['size'],
-                            kind='video', identity={'episodes': [list(x) for x in _episodes(old['name'])]}, state='MISSING',
-                            association={'transfer_id': old['transfer_id'], 'file_id': old['file_id']}))
-            partial = incomplete or bool(queue) or len(visited) >= max_dirs or len(entries) >= max_files
-            if partial:
-                entries=[entry for entry in entries if entry['state']!='MISSING']
-            elif not series_key:
-                present={row['entry_key'] for row in entries}
-                remote_ids={row['source_id'] for row in entries if row['state']!='MISSING'}
-                for old in self.store.all("""SELECT e.* FROM reconcile_associations a
+                if not fid or not _is_video(name) or not selected(rel): continue
+                seen.add(fid); size = int(item.get('s') or item.get('size') or 0); match = known.get(fid)
+                if match:
+                    state = 'MANAGED' if int(match['size']) == size and str(match.get('target_cid') or cid) == cid and str(match['name']) == name else 'DRIFT'
+                    assoc = {'transfer_id': match['transfer_id'], 'file_id': match['file_id']}
+                else:
+                    by_name = next((row for row in expected.get(cid, []) if str(row['name']) == name and int(row['size']) == size), None)
+                    state = 'DRIFT' if by_name else 'UNMATCHED'; assoc = ({'transfer_id': by_name['transfer_id'], 'file_id': by_name['file_id']} if by_name else {})
+                entries.append(self._entry(run_id, scope_type='cloud', source_id=fid, path=child_rel, name=name,
+                                           size=size, kind='video', identity={'episodes': [list(x) for x in _episodes(name)],
+                                           'cloud_identity':cloud_identity}, state=state, association=assoc))
+                if len(entries) >= max_files: break
+            if cid in expected and cid in complete and selected(rel):
+                for old in expected[cid]:
+                    if str(old['remote_id']) in seen: continue
+                    entries.append(self._entry(run_id,scope_type='cloud',source_id=old['remote_id'],
+                        path='/'.join(part for part in (rel, str(old['name'])) if part), name=old['name'], size=old['size'],
+                        kind='video', identity={'episodes': [list(x) for x in _episodes(old['name'])]}, state='MISSING',
+                        association={'transfer_id': old['transfer_id'], 'file_id': old['file_id']}))
+        partial = incomplete or bool(queue) or len(visited) >= max_dirs or len(entries) >= max_files
+        if partial:
+            entries=[entry for entry in entries if entry['state']!='MISSING']
+        elif not series_key:
+            present={row['entry_key'] for row in entries}
+            remote_ids={row['source_id'] for row in entries if row['state']!='MISSING'}
+            for old in self.store.all("""SELECT e.* FROM reconcile_associations a
                         JOIN reconcile_entries e ON e.id=a.entry_id WHERE a.scope_type='cloud' AND a.status='CONFIRMED'"""):
-                    identity=json.loads(old['identity_json'])
-                    covered=not allowed or any(old['path'].startswith(directory+'/') for directory in allowed)
-                    if old['entry_key'] in present or not covered or identity.get('cloud_identity')!=cloud_identity:continue
-                    entries.append(self._entry(run_id,scope_type='cloud',source_id=old['source_id'],path=old['path'],
+                identity=json.loads(old['identity_json'])
+                covered=not allowed or any(old['path'].startswith(directory+'/') for directory in allowed)
+                if old['entry_key'] in present or not covered or identity.get('cloud_identity')!=cloud_identity:continue
+                entries.append(self._entry(run_id,scope_type='cloud',source_id=old['source_id'],path=old['path'],
                                                name=old['name'],size=old['size'],identity=identity,
                                                state='DRIFT' if old['source_id'] in remote_ids else 'MISSING'))
         return entries, {'directories': len(visited), 'files': len(entries), 'partial': partial, 'series': len(layouts)}

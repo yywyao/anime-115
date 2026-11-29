@@ -72,11 +72,21 @@ def parse(title,group_id='',group_name=''):
                     if values[-1]<=end<=values[-1]+500:values.extend(range(values[-1]+1,end+1))
                 if len(values)>len(episodes) and max(values)<=9999:episodes=sorted(set(values))
     else:
-        match=re.search(r'(?:第\s*|\b(?:episode|ep|e)[ ._-]*)(\d{1,4})(?:\s*[-~至]\s*(\d{1,4}))?\s*(?:集|话|話|\b)',title,re.I)
+        # Accept both ``E01-E03`` and ``EP01-EP03`` forms.  The optional
+        # repeated marker is deliberately limited to episode markers so a
+        # date such as ``2026-01-03`` cannot become a three-episode pack.
+        match=re.search(r'(?:第\s*|\b(?:episode|ep|e)[ ._-]*)(\d{1,4})(?:\s*[-~至]\s*(?:(?:episode|ep|e)[ ._-]*)?(\d{1,4}))?\s*(?:集|话|話|\b)',title,re.I)
         if not match:match=re.search(r'(?:\s-\s*|[\[【])(\d{1,3})(?:\s*[-~至]\s*(\d{1,3}))?(?=v\d|[\]】\s_.(]|$)',title,re.I)
         if match:
             start=int(match[1]);end=int(match[2]) if match[2] else start
             if start<=end<=start+500:episodes=list(range(start,end+1))
+        # A few providers omit the ``Sxx`` season marker and concatenate
+        # episode markers (``E01E02E03``). Require at least two explicit
+        # markers before treating this as a pack.
+        markers=list(re.finditer(r'(?i)(?:\b(?:episode|ep|e)|(?<=\d)(?:ep|e))[ ._-]*(\d{1,4})',title))
+        if len(markers)>=2:
+            values=[int(found[1]) for found in markers]
+            if max(values)<=9999 and len(values)>len(episodes):episodes=sorted(set(values))
     # Bracketed comma/plus collections occur in addition to ordinary ranges.
     # Restrict parsing to a bracketed token so dates and titles are not treated
     # as episodes. Unknown or out-of-range values remain unparsed.

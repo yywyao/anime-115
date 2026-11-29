@@ -1,4 +1,5 @@
 import contextlib
+from collections import OrderedDict
 import gzip
 import hashlib
 import hmac
@@ -10,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sqlite3
 import threading
 import urllib.parse
 
@@ -172,7 +174,56 @@ class Application:
 class Server(http.server.ThreadingHTTPServer):
     daemon_threads=True
     def __init__(self,address,app):
-        self.app=app;super().__init__(address,Handler)
+        self.app=app;self.ready=True;self.active_posts=0;self.requests=threading.Condition()
+        self.assets=OrderedDict();self.asset_bytes=0;self.asset_lock=threading.Lock()
+        super().__init__(address,Handler)
+
+    def get_request(self):
+        connection,address=super().get_request()
+        connection.settimeout(30)
+        return connection,address
+
+    def handle_error(self,request,client_address):
+        with contextlib.suppress(sqlite3.Error,OSError):
+            self.app.store.log('warning','server','REQUEST_FAILED',code='REQUEST_INTERRUPTED')
+
+    def static_asset(self,path,want_gzip):
+        def signature(stat):return stat.st_mtime_ns,stat.st_size,stat.st_ino
+        current=signature(path.stat())
+        with self.asset_lock:
+            entry=self.assets.get(path)
+            if entry is None or entry[0]!=current:
+                with path.open('rb') as file:
+                    raw=file.read();current=signature(os.fstat(file.fileno()))
+                packed=None
+                etag='W/"'+hashlib.sha256(raw).hexdigest()+'"'
+            else:_,raw,packed,etag=entry
+            if want_gzip and len(raw)>=1024 and packed is None:packed=gzip.compress(raw,compresslevel=5,mtime=0)
+            size=len(raw)+len(packed or b'')
+            old=self.assets.pop(path,None)
+            if old:self.asset_bytes-=len(old[1])+len(old[2] or b'')
+            if size<=4*1024*1024:
+                self.assets[path]=(current,raw,packed,etag);self.asset_bytes+=size
+                while len(self.assets)>64 or self.asset_bytes>12*1024*1024:
+                    _,removed=self.assets.popitem(last=False)
+                    self.asset_bytes-=len(removed[1])+len(removed[2] or b'')
+            return (packed,'gzip',etag) if want_gzip and packed is not None else (raw,None,etag)
+
+    def set_ready(self,ready):
+        with self.requests:self.ready=ready
+
+    def start_post(self):
+        with self.requests:
+            if not self.ready:return False
+            self.active_posts+=1
+            return True
+
+    def finish_post(self):
+        with self.requests:
+            self.active_posts-=1;self.requests.notify_all()
+
+    def drain_posts(self):
+        with self.requests:self.requests.wait_for(lambda:self.active_posts==0)
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -195,7 +246,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def send_json(self,data,status=200,cookie=None):
         if status>=400:
             route='settings' if self.path.startswith('/api/settings/') else 'transfer' if self.path.startswith('/api/transfers') else 'other'
-            self.app.store.log('warning' if status<500 else 'error','server','REQUEST_FAILED',code=data.get('code','REQUEST_ERROR'),status=status,route=route)
+            with contextlib.suppress(sqlite3.Error,OSError):
+                self.app.store.log('warning' if status<500 else 'error','server','REQUEST_FAILED',code=data.get('code','REQUEST_ERROR'),status=status,route=route)
         raw=json.dumps(data,ensure_ascii=False,separators=(',',':')).encode()
         raw,encoding=self.encode_body(raw)
         self.send_response(status);self.headers_common();self.send_header('Content-Type','application/json; charset=utf-8')
@@ -205,14 +257,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Length',str(len(raw)));self.end_headers()
         if self.command!='HEAD':self.wfile.write(raw)
 
-    def encode_body(self,raw):
+    def accepts_gzip(self):
         for item in self.headers.get('Accept-Encoding','').split(','):
             parts=[x.strip() for x in item.split(';')]
             if parts[0].lower()!='gzip':continue
             try:q=next((float(x.split('=',1)[1]) for x in parts[1:] if x.startswith('q=')),1)
             except (ValueError,IndexError):q=0
-            if q>0 and len(raw)>=1024:return gzip.compress(raw,compresslevel=5,mtime=0),'gzip'
-            break
+            return 0<q<=1
+        return False
+
+    def encode_body(self,raw):
+        if len(raw)>=1024 and self.accepts_gzip():return gzip.compress(raw,compresslevel=5,mtime=0),'gzip'
         return raw,None
 
     def session_token(self):
@@ -225,18 +280,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
         session=self.app.auth.session(self.session_token())
         if not session:raise AppError('LOGIN_REQUIRED','请先登录本地账号',401)
         if admin and not session['user']['is_admin']:raise AppError('ADMIN_REQUIRED','需要管理员权限',403)
-        if csrf and not hmac.compare_digest(self.headers.get('X-CSRF-Token',''),session['csrf']):raise AppError('CSRF_REQUIRED','页面会话已变化，请刷新后重试',403)
+        if csrf and not hmac.compare_digest(self.headers.get('X-CSRF-Token','').encode(),session['csrf'].encode()):raise AppError('CSRF_REQUIRED','页面会话已变化，请刷新后重试',403)
         return session['user']
 
-    def read_json(self,limit=32768):
-        if self.headers.get('Transfer-Encoding'):
+    def body_length(self):
+        if self.headers.get_all('Transfer-Encoding'):
             self.close_connection=True;raise AppError('UNSUPPORTED_BODY','不支持此请求传输方式',400)
-        try:size=int(self.headers.get('Content-Length','0'))
-        except ValueError:raise AppError('INVALID_BODY','请求内容长度不正确')
-        if size<0 or size>262144:
+        values=self.headers.get_all('Content-Length',[])
+        if not values:return 0
+        if len(values)!=1 or not re.fullmatch(r'[0-9]{1,10}',values[0]):
+            self.close_connection=True;raise AppError('INVALID_BODY','请求内容长度不正确')
+        return int(values[0])
+
+    def read_json(self,limit=32768):
+        size=self.body_length()
+        if size>limit:
             self.close_connection=True;raise AppError('BODY_TOO_LARGE','请求内容过大',413)
         raw=self.rfile.read(size)
-        if size>limit:raise AppError('BODY_TOO_LARGE','请求内容过大',413)
+        if len(raw)!=size:
+            self.close_connection=True;raise AppError('INVALID_BODY','请求内容不完整')
         if self.headers.get_content_type()!='application/json':raise AppError('JSON_REQUIRED','请使用 JSON 请求',415)
         try:data=json.loads(raw)
         except (ValueError,UnicodeError):raise AppError('INVALID_JSON','请求内容格式不正确')
@@ -263,8 +325,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_HEAD(self):self.do_GET()
     def do_GET(self):
         try:
+            if self.body_length():
+                self.close_connection=True;raise AppError('UNSUPPORTED_BODY','此操作不接受请求内容',400)
             path,q=self.route()
             if path=='/api/health':return self.send_json({'ok':True,'service':'mikan115','version':os.environ.get('MIKAN_RUNNING_VERSION','bundled'),'boot_id':os.environ.get('MIKAN_BOOT_ID','')})
+            if not self.server.ready:raise AppError('UPDATE_IN_PROGRESS','应用启动中，请稍后再试',503)
             if path=='/api/auth/config':return self.send_json({'setup_required':self.app.auth.setup_required(),'registration_enabled':False,'auth_type':'local','cookie_login_for_115_only':True})
             if path=='/api/auth/me':
                 s=self.app.auth.session(self.session_token())
@@ -297,7 +362,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if len(ids)>500:raise AppError('INVALID_LIBRARY_IDS','一次最多查询 500 部作品')
                 return self.send_json(self.app.library.summary(user,list(dict.fromkeys(Batch.source_id(i) for i in ids))))
             if path in ('/api/transfers','/api/my-requests','/api/library'):
-                user=self.session();tasks=self.app.workflow.list(user)
+                user=self.session()
+                if path=='/api/transfers' and 'page' in q:
+                    return self.send_json(self.app.workflow.page(user,q['page'],ready=q.get('ready')=='1'))
+                tasks=self.app.workflow.list(user)
                 if path=='/api/library':return self.send_json({'items':tasks,'series':[],'count':len(tasks),'source':'115'})
                 return self.send_json({'tasks':tasks,'requests':tasks,'count':len(tasks)})
             m=re.fullmatch(r'/api/transfers/([a-f0-9]{32})',path)
@@ -309,7 +377,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             m=re.fullmatch(r'/api/tasks/([a-f0-9]{32})/probe',path)
             if m:
                 user=self.session();self.app.library._authorize(user,self.app.library._task_row(m[1]))
-                return self.send_json(self.app.media_probe.results(m[1]))
+                return self.send_json({**self.app.media_probe.results(m[1]),'ffprobe':self.probe_status()})
             if path=='/api/subscriptions':return self.send_json({'subscriptions':self.app.rss.list(self.session(),q.get('scope')=='all'),'settings':self.app.rss.settings()})
             if path=='/api/subscriptions/calendar':
                 return self.send_json(self.app.calendar.list(self.session(),q.get('page','1')))
@@ -356,7 +424,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.session(admin=True);return self.send_json({**self.app.media.status(),'nfo_enabled':self.app.store.setting('nfo_enabled','0')=='1',
                     'strm_origin':self.app.store.setting('strm_origin','')})
             if path in ('/api/settings/resource-limits','/api/settings/traffic'):
-                self.session(admin=True);return self.send_json(self.app.limits.status(self.app.library.root))
+                self.session(admin=True);return self.send_json({**self.app.limits.status(self.app.library.root),'ffprobe':self.probe_status()})
             if path=='/api/settings/reconcile':
                 self.session(admin=True);return self.send_json(self.app.reconciler.latest())
             m=re.fullmatch(r'/api/settings/reconcile/runs/([A-Fa-f0-9]{16,64})',path)
@@ -404,6 +472,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception:self.send_json({'error':'服务暂时无法处理请求','code':'INTERNAL_ERROR'},500)
 
     def do_POST(self):
+        if not self.server.start_post():
+            self.close_connection=True
+            return self.send_json({'error':'应用启动中，请稍后再试','code':'UPDATE_IN_PROGRESS'},503)
+        try:self.handle_post()
+        finally:self.server.finish_post()
+
+    def handle_post(self):
         try:
             # Consume the bounded body before rejecting its origin, so the
             # HTTP connection cannot retain unread JSON as a next request.
@@ -564,6 +639,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if m:
                 if set(data)-{'file_ids'}:raise AppError('INVALID_LIBRARY_FILES','请选择要下载的文件')
                 return self.send_json(self.app.library.request(user,m[1],data),202)
+            m=re.fullmatch(r'/api/tasks/([a-f0-9]{32})/vps-download/retry',path)
+            if m:
+                if data:raise AppError('INVALID_LIBRARY_FILES','重试请求无效')
+                return self.send_json(self.app.library.retry(user,m[1]),202)
             if path=='/api/transfers':
                 if set(data)&{'cid','folder_id','wp_path_id','path','mount_path','task_path','root_cid'}:raise AppError('FOLDER_OVERRIDE_FORBIDDEN','普通转存请求不能指定或改变目标目录',403)
                 if 'release_ids' in data:
@@ -626,6 +705,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (BrokenPipeError,ConnectionError):self.close_connection=True
         except Exception:self.send_json({'error':'服务暂时无法处理请求','code':'INTERNAL_ERROR'},500)
 
+    def probe_status(self):
+        return {**self.app.media_probe.status(),'enabled':self.app.limits.config()['ffprobe_enabled']}
+
     def send_strm(self,token):
         if not self.app.store.setting('strm_origin',''):raise AppError('STRM_DISABLED','STRM 已停用',404)
         record=self.app.strm.resolve(token)
@@ -646,11 +728,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not target.is_relative_to(allowed_root) or not target.is_file():raise AppError('NOT_FOUND','资源不存在',404)
         if is_asset and target.suffix.lower() not in {'.js','.css','.html','.svg','.png','.jpg','.jpeg','.webp','.ico','.woff','.woff2','.ttf'}:
             raise AppError('NOT_FOUND','资源不存在',404)
-        raw=target.read_bytes();etag='W/"'+hashlib.sha256(raw).hexdigest()+'"'
+        raw,encoding,etag=self.server.static_asset(target,self.accepts_gzip() and target.suffix.lower() in {'.html','.js','.css','.svg'})
         cache='public, max-age=0, must-revalidate' if is_asset else 'no-store'
         if is_asset and self.headers.get('If-None-Match')==etag:
             self.send_response(304);self.headers_common(cache);self.send_header('ETag',etag);self.send_header('Vary','Accept-Encoding');self.end_headers();return
-        raw,encoding=self.encode_body(raw);self.send_response(200);self.headers_common(cache)
+        self.send_response(200);self.headers_common(cache)
         if is_asset:self.send_header('ETag',etag)
         self.send_header('Vary','Accept-Encoding')
         if encoding:self.send_header('Content-Encoding',encoding)
@@ -664,11 +746,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
         range_header=self.headers.get('Range')
         requested=re.fullmatch(r'bytes=(\d{0,19})-(\d{0,19})',range_header) if range_header else None
         if range_header and (not requested or not (requested[1] or requested[2])):raise AppError('INVALID_RANGE','仅支持单段字节范围',416)
+        # STRM playback has a stable file size recorded when the capability was
+        # issued.  Validate the requested interval before contacting Alist so
+        # an unsatisfiable range cannot be turned into a misleading 200/206
+        # response by an upstream that ignores Range.
+        if inline and expected_size is not None:
+            try:expected_size=int(expected_size)
+            except (TypeError,ValueError):raise AppError('STRM_NOT_FOUND','STRM 文件大小无效',404)
+            if expected_size<=0:raise AppError('STRM_NOT_FOUND','STRM 文件大小无效',404)
+            if requested:
+                first,last=requested[1],requested[2]
+                if first:
+                    start=int(first);end=int(last) if last else expected_size-1
+                    if start>=expected_size or end<start:
+                        raise AppError('INVALID_RANGE','请求范围超出文件大小',416)
+                    requested_start,requested_end=start,min(end,expected_size-1)
+                else:
+                    suffix=int(last)
+                    if suffix<=0:
+                        raise AppError('INVALID_RANGE','请求范围无效',416)
+                    requested_start=max(0,expected_size-suffix);requested_end=expected_size-1
+            else:requested_start=requested_end=None
+        else:requested_start=requested_end=None
         try:f,upstream=self.app.workflow.download(user,tid,fid,range_header)
         except AppError as error:
             if not inline or error.code not in {'UPSTREAM_UNAVAILABLE','UPSTREAM_HTTP_ERROR'}:raise
             f,upstream=self.app.workflow.download(user,tid,fid,range_header)
-        completed=False;total=0
+        completed=False;total=0;meter=None
         try:
             if expected_size is not None and int(f['size'])!=expected_size:
                 raise AppError('STRM_NOT_FOUND','STRM 文件已变化',404)
@@ -676,54 +780,82 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if status not in (200,206):raise AppError('DOWNLOAD_UPSTREAM_FAILED','Alist 未返回可下载文件',502)
             if inline and requested:
                 content_range=re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)',upstream.headers.get('Content-Range',''))
-                start=int(requested[1]) if requested[1] else max(0,expected_size-int(requested[2]))
-                end=min(expected_size-1,int(requested[2])) if requested[1] and requested[2] else expected_size-1
-                if status!=206 or not content_range or tuple(map(int,content_range.groups()))!=(start,end,expected_size):
+                if status!=206 or not content_range or tuple(map(int,content_range.groups()))!=(requested_start,requested_end,expected_size):
                     raise AppError('STRM_RANGE_UNAVAILABLE','上游未返回所需播放范围',502)
+            elif inline and status!=200:
+                raise AppError('STRM_RANGE_UNAVAILABLE','上游返回了无效播放范围',502)
+            content_type=upstream.headers.get('Content-Type') or 'application/octet-stream'
+            if len(content_type)>256 or any(ord(char)<32 for char in content_type):content_type='application/octet-stream'
+            length=upstream.headers.get('Content-Length')
+            numeric_length=int(length) if length and re.fullmatch(r'\d+',length) else None
+            expected_body=(requested_end-requested_start+1) if inline and requested else expected_size if inline else None
+            if inline and length and (numeric_length is None or numeric_length!=expected_body):
+                raise AppError('STRM_RANGE_UNAVAILABLE','上游返回了无效文件长度',502)
+            content_range_value=upstream.headers.get('Content-Range')
+            if content_range_value and (len(content_range_value)>128 or any(ord(char)<32 for char in content_range_value)):
+                raise AppError('DOWNLOAD_UPSTREAM_FAILED','上游返回了无效文件范围',502)
+            if inline and self.command!='HEAD':meter=self.app.limits.meter('strm_proxy')
             self.send_response(status);self.headers_common()
-            self.send_header('Content-Type',upstream.headers.get('Content-Type') or 'application/octet-stream')
+            self.send_header('Content-Type',content_type)
             name=Path(f['name']).name.replace('\\','_').replace('\r','').replace('\n','')
             disposition='inline' if inline else 'attachment'
             self.send_header('Content-Disposition',disposition+"; filename*=UTF-8''"+urllib.parse.quote(name,safe=''))
-            length=upstream.headers.get('Content-Length')
-            if length and length.isdigit():self.send_header('Content-Length',length)
+            if numeric_length is not None:self.send_header('Content-Length',str(numeric_length))
             else:self.send_header('Connection','close');self.close_connection=True
-            if upstream.headers.get('Content-Range'):self.send_header('Content-Range',upstream.headers['Content-Range'])
+            if content_range_value:self.send_header('Content-Range',content_range_value)
             self.send_header('Accept-Ranges','bytes');self.end_headers()
             if self.command=='HEAD':return
-            while chunk:=upstream.read(1024*256):self.wfile.write(chunk);total+=len(chunk)
-            completed=not length or total==int(length)
+            while chunk:=upstream.read(1024*256):
+                self.wfile.write(chunk);total+=len(chunk)
+                if meter:meter.add(len(chunk))
+            expected_total=expected_body if expected_body is not None else numeric_length
+            if expected_total is None and requested and content_range_value:
+                ranged=re.fullmatch(r'bytes (\d+)-(\d+)/(?:\d+|\*)',content_range_value)
+                if ranged:expected_total=int(ranged[2])-int(ranged[1])+1
+            if expected_total is None:
+                try:expected_total=int(f.get('size') or 0)
+                except (TypeError,ValueError):expected_total=0
+            completed=bool(expected_total) and total==expected_total
         except (BrokenPipeError,ConnectionResetError,OSError):self.close_connection=True
         finally:
+            if meter:meter.flush()
             upstream.close()
             if self.command!='HEAD' and not inline:
                 if completed:
                     with self.app.store.transaction() as c:c.execute('UPDATE transfer_files SET downloads=downloads+1 WHERE id=?',(fid,))
                 self.app.store.event(tid,'DOWNLOAD_STREAM_FINISHED' if completed else 'DOWNLOAD_STREAM_INTERRUPTED',f'Alist 下载流已发送 {total} 字节')
-            if self.command!='HEAD' and inline and total:
-                try:self.app.limits.record('strm_proxy',total)
-                except Exception:self.app.store.log('warning','media','TRAFFIC_ACCOUNTING_FAILED',tid,code='TRAFFIC_ACCOUNTING_FAILED')
 
 
 def main():
-    config=Config.from_env();app=Application(config)
+    from .supervisor import runtime_lock
+    config=Config.from_env();home=config.data/'updates'
+    home.mkdir(parents=True,exist_ok=True,mode=0o700)
+    with runtime_lock(home/'worker.lock'):serve(config)
+
+
+def serve(config):
+    app=Application(config)
     if app.auth.setup_required():
         print('Administrator setup required.',flush=True)
     server=Server((config.host,config.port),app)
     if os.environ.get('MIKAN_SUPERVISED')=='1':
+        server.set_ready(False)
         def control():
             started=False
             while not app.stop_event.wait(.25):
                 state=read_json(app.updates.home/'control.json')
                 if state.get('boot_id')!=os.environ.get('MIKAN_BOOT_ID'):continue
-                if state.get('stop'):server.shutdown();return
-                if state.get('active') and not started:app.start_worker();started=True
+                if state.get('stop'):
+                    server.set_ready(False);server.shutdown();return
+                if state.get('active') and not started:
+                    app.start_worker();started=True;server.set_ready(True)
         threading.Thread(target=control,name='update-control',daemon=True).start()
     else:app.start_worker()
     print(f'Anime115 listening on {config.host}:{config.port}',flush=True)
     try:server.serve_forever()
     except KeyboardInterrupt:pass
-    finally:app.close();server.server_close()
+    finally:
+        server.set_ready(False);server.drain_posts();app.close();server.server_close()
 
 
 if __name__=='__main__':main()

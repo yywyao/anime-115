@@ -260,8 +260,12 @@ class MediaServerManager:
             raise AppError("INVALID_MEDIA_PATH", "媒体路径无效")
         verified = []
         for value in paths:
-            path = _safe_relative(Path(value), self.root)
-            if not path.is_file() or (path.suffix.lower() not in _VIDEO_EXTENSIONS and not (
+            try:
+                path = _safe_relative(Path(value), self.root)
+                ready=path.is_file()
+            except (OSError,TypeError,ValueError):
+                raise AppError("INVALID_MEDIA_PATH", "媒体路径无效") from None
+            if not ready or (path.suffix.lower() not in _VIDEO_EXTENSIONS and not (
                     path.suffix.lower()=='.strm' and self.store.one("SELECT 1 FROM strm_items WHERE target_path=? AND status='ACTIVE'",(str(path),)))):
                 raise AppError("MEDIA_FILE_NOT_READY", "媒体文件尚未完成入库", 409)
             verified.append(str(path))
@@ -314,7 +318,8 @@ class MediaServerManager:
         for server in self.store.all("SELECT id,enabled FROM media_servers WHERE enabled=1"):
             safe=[]
             for value in paths:
-                safe.append(str(_safe_relative(Path(value),self.root)))
+                try:safe.append(str(_safe_relative(Path(value),self.root)))
+                except (OSError,TypeError,ValueError):raise AppError('INVALID_MEDIA_PATH','媒体路径无效') from None
             with self.store.transaction() as db:
                 row=db.execute("INSERT OR IGNORE INTO media_refresh_outbox(task_id,server_id,paths_json,status,next_retry,created_at,updated_at) VALUES(?,?,?,'QUEUED',0,?,?)",(str(task_id),server['id'],json.dumps(safe),now,now))
                 queued+=row.rowcount

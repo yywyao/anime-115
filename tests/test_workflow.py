@@ -33,14 +33,18 @@ class Harness(unittest.TestCase):
         self.pan=lambda ck:Pan115(ck,LocalOnlyHTTP(3),my_base=self.mock.base+'/115-user',web_base=self.mock.base+'/115-web',offline_base=self.mock.base+'/115-offline')
         self.catalog=Catalog(self.store,self.config,LocalOnlyHTTP(3))
         self.app=Application(self.config,store=self.store,alist=self.alist,pan_factory=self.pan,catalog=self.catalog)
-        self.server=Server(('127.0.0.1',0),self.app);self.thread=threading.Thread(target=self.server.serve_forever,kwargs={'poll_interval':.02},daemon=True);self.thread.start()
+        self.server=Server(('127.0.0.1',0),self.app)
+        # Downloads record their result after sending the last byte. Wait for
+        # handlers to finish before removing the temporary SQLite database.
+        self.server.daemon_threads=False
+        self.thread=threading.Thread(target=self.server.serve_forever,kwargs={'poll_interval':.02},daemon=True);self.thread.start()
         self.base='http://127.0.0.1:'+str(self.server.server_port)
         self.jar=http.cookiejar.CookieJar();self.client=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar));self.csrf=''
         self.request('POST','/api/auth/setup',{'username':'testadmin','password':'artificial-password-123','setup_token':self.config.setup_token})
         _,data,_=self.request('POST','/api/auth/login',{'username':'testadmin','password':'artificial-password-123'});self.user=data['user']
 
     def tearDown(self):
-        self.app.close();self.server.shutdown();self.server.server_close();self.thread.join(timeout=5);self.mock.close();self.temp.cleanup()
+        self.server.shutdown();self.server.server_close();self.thread.join(timeout=5);self.app.close();self.mock.close();self.temp.cleanup()
 
     def request(self,method,path,data=None,headers=None,*,client=None,csrf=True,binary=False):
         h={'Content-Type':'application/json'}
@@ -64,6 +68,23 @@ class Harness(unittest.TestCase):
 
 
 class ClosedLoop(Harness):
+    def test_ready_task_pages_are_stable_and_limited_to_the_current_owner(self):
+        _,owner,_=self.request('POST','/api/admin/users',{'username':'fixture-owner','password':'fixture-owner-password'})
+        _,other,_=self.request('POST','/api/admin/users',{'username':'fixture-other','password':'fixture-other-password'})
+        with self.store.transaction() as db:
+            for number in range(64):
+                ident=f'{number:032x}';state='FILES_READY' if number<60 else 'NEW'
+                db.execute('INSERT INTO transfers(id,account_uid,infohash,magnet,title,state,created_at,updated_at) VALUES(?,?,?,?,?,?,1,1)',
+                           (ident,'fixture',f'{number:040x}','',f'fixture {number}',state))
+                db.execute('INSERT INTO transfer_owners VALUES(?,?)',(ident,owner['user']['id'] if number<54 else other['user']['id']))
+        self.request('POST','/api/auth/login',{'username':'fixture-owner','password':'fixture-owner-password'})
+        _,first,_=self.request('GET','/api/transfers?page=1&ready=1')
+        _,second,_=self.request('GET','/api/transfers?page=2&ready=1')
+        self.assertEqual((len(first['tasks']),first['has_more'],len(second['tasks']),second['has_more']),(50,True,4,False))
+        ids=[row['id'] for page in (first,second) for row in page['tasks']]
+        self.assertEqual(ids,[f'{number:032x}' for number in reversed(range(54))])
+        self.assertEqual(self.request('GET','/api/transfers?page=0')[0],400)
+
     def test_without_ck_worker_never_contacts_alist_or_115(self):
         self.app.workflow.tick();self.app.rss.tick();self.assertEqual(self.state.calls,[])
 

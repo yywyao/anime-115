@@ -64,6 +64,9 @@ class MediaFeatures(unittest.TestCase):
         self.assertTrue(any(call[0] == 'POST' and call[1].endswith('/Library/Media/Updated') for call in http.calls))
         with self.assertRaises(AppError):
             manager.refresh('home', [self.library / 'missing.mkv'])
+        with self.assertRaises(AppError) as error:
+            manager.refresh('home', [None])
+        self.assertEqual(error.exception.code, 'INVALID_MEDIA_PATH')
 
     def test_refresh_outbox_is_durable_and_retried(self):
         http = _HTTP()
@@ -146,6 +149,16 @@ class MediaFeatures(unittest.TestCase):
         result = NfoWriter(self.library).write(video, {'title_zh': '电影', 'media_type': 'movie', 'tmdb_id': 88})
         self.assertIsNone(result['show'])
         self.assertIn('<movie>', Path(result['episode']).read_text(encoding='utf-8'))
+
+    def test_nfo_does_not_replace_existing_user_sidecar(self):
+        video = self.library / 'Series' / 'Series - S01E01.mkv'
+        video.parent.mkdir(parents=True)
+        video.write_bytes(b'video')
+        nfo = video.with_suffix('.nfo')
+        nfo.write_text('<custom/>', encoding='utf-8')
+        result = NfoWriter(self.library).write(video, {'title_zh': '新标题'})
+        self.assertFalse(result['written'])
+        self.assertEqual(nfo.read_text(encoding='utf-8'), '<custom/>')
 
     def test_strm_is_owner_scoped_and_does_not_store_credentials(self):
         video = self.library / 'Series' / 'Series - S01E01.mkv'

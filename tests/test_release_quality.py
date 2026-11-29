@@ -55,6 +55,9 @@ class ReleaseQualityTests(unittest.TestCase):
         self.assertEqual(parsed['episodes'],[1,2,3,4])
         parsed=releases.parse('[G] Demo [01+02+04][1080p].mkv')
         self.assertEqual(parsed['episodes'],[1,2,4])
+        self.assertEqual(releases.parse('[G] Demo EP01-EP03 [1080p].mkv')['episodes'],[1,2,3])
+        self.assertEqual(releases.parse('[G] Demo E01E02E03 [1080p].mkv')['episodes'],[1,2,3])
+        self.assertEqual(releases.parse('[G] Demo 2026-01-03 [1080p].mkv')['episodes'],[])
 
 
 if __name__=='__main__':

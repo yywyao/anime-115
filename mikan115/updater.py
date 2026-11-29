@@ -18,7 +18,7 @@ BRANCH='main'
 API='https://api.github.com/repos/'+REPOSITORY
 RAW='https://raw.githubusercontent.com/'+REPOSITORY
 REQUIRED={'run.py','requirements.txt','mikan115/server.py','mikan115/supervisor.py','static/mikan115-ui.js','static/assets/mikan115-app.js','templates/index.html','seed/catalog.sqlite'}
-AUTOMATION_STORAGE_VERSION=2
+AUTOMATION_STORAGE_VERSION=3
 
 
 def atomic_json(path,value):
@@ -130,15 +130,18 @@ class Updates:
 
     def workflow_storage_version(self):
         from .resource_limits import DEFAULTS
+        tables={row['name'] for row in self.store.all("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'library_publish' in tables and self.store.one('SELECT 1 FROM library_publish LIMIT 1'):return 3
         configured=self.store.setting('resource_limits')
         if configured:
             try:
-                if any(value!=DEFAULTS.get(key) for key,value in json.loads(configured).items()):return 2
+                values=json.loads(configured)
+                if values.get('timezone','UTC')!='UTC' or values.get('reset_minute',0):return 3
+                if any(value!=DEFAULTS.get(key) for key,value in values.items()):return 2
             except (ValueError,AttributeError):return 2
         global_rules=self.store.setting('rss_global_rules','') or ''
         rule_keys=tuple('"'+key+'"' for key in ('storage_target','quality_min_score','quality_target','quality_weights'))
         if any(key in global_rules for key in rule_keys):return 2
-        tables={row['name'] for row in self.store.all("SELECT name FROM sqlite_master WHERE type='table'")}
         if 'subscriptions' in tables and any(self.store.one('SELECT 1 FROM subscriptions WHERE instr(rules_json,?)>0 LIMIT 1',(key,)) for key in rule_keys):return 2
         if 'transfer_naming' in tables and any(self.store.one('SELECT 1 FROM transfer_naming WHERE instr(metadata,?)>0 LIMIT 1',(key,)) for key in rule_keys):return 2
         for table in ('strm_queue','strm_postprocess','reconcile_associations','traffic_usage'):
@@ -254,6 +257,8 @@ class Updates:
     def request(self,rollback=False):
         with self.lock:
             if not self.status()['supervised']:raise AppError('UPDATE_SUPERVISOR_REQUIRED','更新服务未启动，请通过 run.py 启动一次',409)
+            if read_json(self.home/'request.json') or read_json(self.home/'activation.json'):
+                raise AppError('UPDATE_BUSY','更新处理中',409)
             current=read_json(self.home/'current.json')
             if rollback:
                 version=(current.get('previous') or {}).get('version')
