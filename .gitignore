@@ -37,6 +37,8 @@ __pycache__/
 .venv/
 venv/
 frontend/node_modules/
+seanime-web/node_modules/
+seanime-web/dist/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/

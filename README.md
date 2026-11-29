@@ -107,6 +107,7 @@ docker compose up -d --build
 
 - [使用与维护指南](docs/usage.md)
 - [追番、媒体库与通知](docs/automation.md)
+- [Seanime 移植前端与许可](docs/seanime-web.md)
 - [环境变量配置](.env.example)
 - [目录数据来源与署名](NOTICE-Catalog-Data.md)
 - [GitHub Issues](https://github.com/yywyao/anime-115/issues)

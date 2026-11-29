@@ -22,6 +22,8 @@ cache
 **/__pycache__
 **/*.pyc
 frontend/node_modules
+seanime-web/node_modules
+seanime-web/dist
 release
 test-results
 work-run-*.json

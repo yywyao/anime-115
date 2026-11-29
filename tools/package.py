@@ -6,7 +6,7 @@ p=argparse.ArgumentParser();p.add_argument('--output',type=pathlib.Path,required
 output=a.output.resolve();output.parent.mkdir(parents=True,exist_ok=True)
 if output.is_relative_to(root):raise SystemExit('Write the release outside the active application tree.')
 skip={'node_modules','__pycache__','.venv','.git','data','runtime','release','test-results','source-reference',
-      'logs','cache','updates','.deps','.pytest_cache','.mypy_cache','.ruff_cache','.idea','.vscode'}
+      'logs','cache','updates','.deps','.pytest_cache','.mypy_cache','.ruff_cache','.idea','.vscode','dist'}
 private_suffixes={'.pyc','.log','.key','.pem','.p12','.pfx','.db','.sqlite','.sqlite3'}
 files=[]
 for f in sorted(root.rglob('*')):

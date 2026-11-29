@@ -1,0 +1,66 @@
+/* Anime115 workflow bridge. Uses Seanime v3.10.5 theme variables and Tailwind configuration. */
+html.light {
+  color-scheme: light;
+  --background: #f6f6f8;
+  --foreground: #202024;
+  --paper: #fff;
+  --paper-lighter: #f0eff3;
+  --border: #d7d6dc;
+  --muted: #56545e;
+  --gray: #494851;
+  --brand: #6152df;
+}
+html.dark { color-scheme: dark; }
+.anime115-dialog { max-height: calc(100dvh - 2rem); }
+[data-drawer-wrapper] .anime115-dialog { max-height: 100dvh; }
+@media (max-width: 639px) {
+  .anime115-dialog { max-height: 100dvh; max-width: 100%; }
+}
+.m115-page { @apply space-y-4; }
+.m115-card, .m115-task { @apply min-w-0 rounded-[--radius] border border-[--border] bg-[--paper] p-4; }
+.m115-card + .m115-card { @apply mt-3; }
+.m115-heading { @apply flex items-center justify-between flex-wrap gap-2; }
+.m115-heading h1 { @apply text-2xl font-bold; }
+.m115-heading h2, .m115-card h2 { @apply text-lg font-semibold; }
+.m115-form { @apply grid gap-3; }
+.m115-form label { @apply grid gap-1.5; }
+.m115-form input:not([type="checkbox"],[type="radio"]), .m115-form select, .m115-form textarea,
+.m115-search input, select:not([data-radix-select-viewport]) {
+  @apply min-w-0 rounded-[--radius] border border-[--border] bg-[--paper] px-3 py-2 text-[--foreground];
+}
+.m115-form label:has(input[type="checkbox"]), .m115-form label:has(input[type="radio"]), .m115-inline, .m115-check { @apply flex flex-wrap items-center gap-2; }
+.primary-button, .secondary-button, .m115-text-button, .m115-tabs button, .m115-resource-filter button, .m115-destination-tabs button {
+  @apply inline-flex items-center justify-center rounded-lg border text-sm font-medium px-3 py-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[--brand] disabled:opacity-50;
+}
+.primary-button { @apply border-brand-400/20 bg-brand-500 text-white hover:bg-brand-600; }
+.secondary-button, .m115-tabs button, .m115-resource-filter button, .m115-destination-tabs button { @apply border-[--border] text-[--foreground] bg-transparent hover:bg-gray-500/10; }
+.m115-text-button { @apply border-transparent text-[--brand] hover:bg-brand-500/10; }
+.m115-tabs button.active, .m115-destination-tabs button[aria-pressed="true"], .m115-resource-filter button[aria-pressed="true"] { @apply border-brand-500/40 bg-brand-500/20 text-[--brand]; }
+.m115-actions, .m115-tabs, .m115-search, .m115-choices { @apply flex flex-wrap items-center gap-2; }
+.m115-rule-grid { @apply grid gap-2 grid-cols-2; }
+.m115-rule-grid > * { @apply min-w-0; }
+.m115-status { @apply grid gap-1 rounded-md bg-[--paper-lighter] p-3; }
+.m115-status > div { @apply flex flex-wrap justify-between gap-2; }
+.m115-status :is(dt, dd), .m115-files li, .m115-release-tags, .m115-episode-list { overflow-wrap: anywhere; }
+.m115-pill, .m115-release-tags span { @apply inline-flex rounded border border-[--border] bg-[--paper-lighter] px-1.5 py-0.5 text-xs; }
+.m115-pill.ready { @apply text-green-400; }
+.m115-release-tags { @apply inline-flex flex-wrap gap-1; }
+.m115-group-options, .m115-group-order { @apply overflow-auto max-h-56; }
+.m115-group-options label { @apply flex items-center gap-2; }
+.m115-files li, .m115-log, .m115-service-row, .m115-aggregate-row, .m115-rename-row, .m115-resource,
+.m115-resource-group-heading, .m115-magnet-row { @apply flex flex-wrap items-center justify-between gap-2 border-b border-[--border] py-2; }
+.m115-resource { @apply grid grid-cols-[auto_minmax(0,1fr)_auto]; }
+.m115-resource-group, .m115-resource-filters, .m115-library-actions { @apply space-y-2; }
+.m115-resource-filters fieldset { @apply flex flex-wrap gap-2 rounded border border-[--border] p-2 min-w-0; }
+.m115-resource-filters label { @apply inline-flex gap-1 items-center; }
+.m115-resource-destinations, .m115-inventory-summary, .m115-resource-group-actions, .m115-destination-tabs,
+.m115-follow-controls, .m115-follow-counts, .m115-support-tools { @apply flex flex-wrap items-center gap-2; }
+.m115-source-list { @apply grid gap-2; }
+.m115-source { @apply rounded border border-[--border] bg-[--paper] p-2 text-left; }
+.m115-feedback-preview { @apply max-h-[45dvh] overflow-auto whitespace-pre-wrap break-words; }
+.m115-follow-list, .m115-accepted { @apply grid gap-2; }
+.m115-sr-only { @apply sr-only; }
+.muted { @apply text-[--muted]; }
+@media (prefers-reduced-motion: reduce) {
+  [data-page-wrapper], [data-media-page-header] { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; }
+}
