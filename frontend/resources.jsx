@@ -11,11 +11,11 @@ function FilterChoices({label,values,choices,onChange}){
   {Object.entries(choices).map(([id,name])=><label key={id}><input type="checkbox" checked={values.includes(id)} onChange={e=>onChange(e.target.checked?[...values,id]:values.filter(v=>v!==id))}/>{name}</label>)}
  </fieldset>;
 }
-export function ResourceModal({work,close}){
+export function ResourceModal({work,close,initialDestination='cloud'}){
  const {useState,useEffect,useRef}=window.Mikan115Runtime.React;
  const [data,setData]=useState(null),[filters,setFilters]=useState(emptyFilters),[selected,setSelected]=useState(null);
  const [expanded,setExpanded]=useState(new Set()),[follow,setFollow]=useState(null),[sources,setSources]=useState([]);
- const [term,setTerm]=useState(work.homeTitle||work.title||''),[action,setAction]=useState('missing'),[destination,setDestination]=useState('cloud');
+ const [term,setTerm]=useState(work.homeTitle||work.title||''),[action,setAction]=useState('missing'),[destination,setDestination]=useState(initialDestination);
  const [plan,setPlan]=useState(null),[error,setError]=useState(''),[busy,setBusy]=useState('load'),[planning,setPlanning]=useState(false);
  const [message,setMessage]=useState(''),[login,setLogin]=useState(false),[refresh,setRefresh]=useState(0);
  const lastRefresh=useRef(0),request=useRef(0),invoker=useRef(document.activeElement),subscriptions=useFollowing();

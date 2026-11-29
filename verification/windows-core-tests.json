@@ -1,9 +1,17 @@
 {
-  "verified_utc": "2026-11-28T19:03:53.357317+00:00",
+  "verified_utc": "2026-11-29T03:45:40.901166+00:00",
   "python": "3.12.14",
-  "tests_run": 285,
+  "tests_run": 309,
   "success": true,
   "cases": [
+    {
+      "name": "tests.test_aggregate_following.AggregateFollowing.test_disabled_candidate_is_not_recreated_and_source_key_is_stable",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_aggregate_following.AggregateFollowing.test_preview_persists_confirmable_and_unknown_candidates",
+      "result": "passed"
+    },
     {
       "name": "tests.test_alist_provision.AlistProvisionTests.test_create_without_id_rereads_owned_mount_and_waits_for_work",
       "result": "passed"
@@ -42,6 +50,34 @@
     },
     {
       "name": "tests.test_automatic_presentation.ChineseTranslations.test_traditional_chinese_is_used_when_simplified_chinese_is_missing",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_automation_delivery.CalendarTests.test_calendar_separates_release_and_airtime_and_marks_missing_by_destination",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_automation_delivery.FollowingAutomationTests.test_aggregate_review_confirmation_and_archive_cannot_recreate_rule",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_automation_delivery.FollowingAutomationTests.test_bulk_preferences_preserve_explicit_override_and_require_current_preview",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_automation_delivery.FollowingAutomationTests.test_preferences_rank_allowed_resources_without_rejecting_unpreferred_variants",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_automation_delivery.NotificationTests.test_opt_in_deduplication_and_recovery_through_inbox",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_automation_delivery.NotificationTests.test_public_webhook_rejects_non_public_dns_before_connecting",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_automation_delivery.NotificationTests.test_webhook_retry_survives_worker_restart_and_destination_change_cancels",
       "result": "passed"
     },
     {
@@ -161,6 +197,14 @@
       "result": "passed"
     },
     {
+      "name": "tests.test_cloud_layout.SeriesLayout.test_cloud_strm_range_revoke_and_same_id_after_root_migration",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_cloud_layout.SeriesLayout.test_custom_filename_without_episode_numbers_keeps_verified_inventory",
+      "result": "passed"
+    },
+    {
       "name": "tests.test_cloud_layout.SeriesLayout.test_directory_creation_timeout_recovers_marker_without_duplicate_series",
       "result": "passed"
     },
@@ -190,6 +234,10 @@
     },
     {
       "name": "tests.test_cloud_layout.SeriesLayout.test_shared_local_series_never_adopts_an_untracked_equal_size_file",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_cloud_layout.SeriesLayout.test_shared_season_directory_is_owned_on_cloud_and_vps",
       "result": "passed"
     },
     {
@@ -274,6 +322,14 @@
     },
     {
       "name": "tests.test_diagnostics.DiagnosticTests.test_retention_is_bounded_by_age_and_count",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_episode_alignment.EpisodeAlignmentTests.test_confirmed_history_normalizes_three_episode_file_once",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_episode_alignment.EpisodeAlignmentTests.test_conflicting_offsets_require_review_and_specials_do_not_supply_offsets",
       "result": "passed"
     },
     {
@@ -505,6 +561,10 @@
       "result": "passed"
     },
     {
+      "name": "tests.test_library.LibraryTests.test_network_interruption_resumes_only_unfinished_files",
+      "result": "passed"
+    },
+    {
       "name": "tests.test_library.LibraryTests.test_no_paths_or_unconfirmed_mikan_id_are_accepted",
       "result": "passed"
     },
@@ -566,6 +626,26 @@
     },
     {
       "name": "tests.test_magnet_import.MagnetImports.test_raw_hashes_are_not_merged_by_similar_titles_or_guessed_ids",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_media.MediaFeatures.test_media_server_keeps_secret_encrypted_and_refreshes_only_completed_video",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_media.MediaFeatures.test_nfo_contains_only_explicit_metadata_and_is_scoped",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_media.MediaFeatures.test_nfo_supports_movie_without_tvshow_sidecar",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_media.MediaFeatures.test_refresh_outbox_is_durable_and_retried",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_media.MediaFeatures.test_strm_is_owner_scoped_and_does_not_store_credentials",
       "result": "passed"
     },
     {
@@ -646,6 +726,22 @@
     },
     {
       "name": "tests.test_metadata_and_loading.MetadataHTTPRoutes.test_settings_roundtrip_masks_key_and_requires_admin_and_csrf",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_naming_templates.NamingTemplates.test_custom_is_data_only_and_supports_metadata",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_naming_templates.NamingTemplates.test_default_keeps_standard_shape",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_naming_templates.NamingTemplates.test_invalid_template_cannot_execute_or_escape",
+      "result": "passed"
+    },
+    {
+      "name": "tests.test_naming_templates.NamingTemplates.test_original_preserves_stem",
       "result": "passed"
     },
     {
@@ -1150,39 +1246,44 @@
     "mikan115/alist.py": "e051cf3f6b0b48758e93750157a0044d2c247da885edb7a95d4937ce5180de50",
     "mikan115/auth.py": "0476fde889d03bf7aad2b65184f99c44e9812bafe9e482ee983712096aa0ec31",
     "mikan115/batch.py": "9e6ec286d57e59fe08fc1959b05baee358ef0b8b9825dda465b3225afbb3451c",
-    "mikan115/catalog.py": "5276c72bfdae34ddebe59be2b7a958d6a849994d679d19d95df3a003f87625fa",
+    "mikan115/catalog.py": "171794e0c268cbb1f664014894b73b6a0637267cd3e992ebf471dfc3484d4b45",
     "mikan115/catalog_sync.py": "65c5e36dacb06fbd223d2ebaae8759bde79240048fd03baa8a8d0c3c63738fd9",
-    "mikan115/cloud_layout.py": "5557c8f6e182778d9d2f84ef45fc7776179a4cbb019fea4113e6acdb567cfdc8",
+    "mikan115/cloud_layout.py": "9eb59b6f5f1afb2c13b0d747616575facafb4914065d786258cac8999d44ff4c",
     "mikan115/config.py": "e7fc7a2fbfc857321a03739a0cd42818442feb44fff32b1ebb4839b91dc1e36e",
-    "mikan115/diagnostics.py": "234b96febaef3d97141d7f2a8470ef489574dca2e175619a2a5dab6d03bb0d2d",
+    "mikan115/diagnostics.py": "582ce6002db736487822636d112a126968f00c5f89346ca3718ef771d2ec874e",
+    "mikan115/episode_alignment.py": "21ef7c8205e5206e656537430c70f58bdeff10dccd4af4f95c7dc8d4ea62ab03",
     "mikan115/errors.py": "0d16ff3d29664623429e5e4ea2f66962765e6a6410afe38879a8f7d530d025a6",
     "mikan115/feed_matching.py": "c747619b8315e17b8f70a5c7ad19c321fba3209b7c14ee35f4483bd2b0d3b90d",
     "mikan115/feed_sources.py": "535aa3ce37c7af4db1670ca8cf3b37492766343130c88d093d8f76181f517400",
-    "mikan115/following.py": "844c03002c728808825446e4d310e6bc6e28e5981d0052cf75dc5dd36f5d3bc1",
+    "mikan115/following.py": "3054cee08e2856036e9c9b0feed2c356074ba6053bb7a11029424a96902fc4b0",
+    "mikan115/follow_calendar.py": "fdd703e7a4fa7e4c7e7cdd58bb66031f17905c889a53c8494cdd15a1660cec9d",
     "mikan115/http_client.py": "7624434c4bf47476720c0a491adeccf295c1c70592bb414deda339dded95c7a9",
-    "mikan115/inventory.py": "dcbb5e5c13bea7d1e5c8e84487d823397f38261dd6d0713eb407f620bf9d9403",
-    "mikan115/library.py": "b883591136cd3bd73045825563596c59d358442e4a23e2e0013aa2851b30a719",
+    "mikan115/inventory.py": "e0bf7a096016005877c4fa02f65d493f27e76362ebd7e60b268c650f419b22e4",
+    "mikan115/library.py": "4709f53f561ddc23d00461d9d088e0b6e0cc338db53d09e0b811db5babecb279",
     "mikan115/library_paths.py": "30985d4d2a9a812879da38d49f0c8f80f5ec5f2f4eafc56b84423b12d76a9ebc",
     "mikan115/magnet_import.py": "b484d5db9aaa48fd34934270d38784ebc87d5b63f81ba5b5445cee78cbb17615",
-    "mikan115/metadata.py": "b215d78e9168c5dcf3cc969c8f74b70ed9d5cb64b3fe5dfc963ba1ea3e088c24",
+    "mikan115/media.py": "d32117859ed447a6001eb77abbbbe6b98073b2694adf9e7b1d550c911636bf02",
+    "mikan115/metadata.py": "f8f014d783dd99cd559da180a3272d2e1c06a182be1da0c2bb66b5f370bf9968",
     "mikan115/mikan_parser.py": "f65d3c9e95b8e63ec2befee55b7b68be212f4ee52d7dcc476f12b597cb985456",
-    "mikan115/organizer.py": "4d9cc0138126a562ee834af8ceffecff27785ada9c57b7a0d78518f290a9d0b9",
+    "mikan115/naming_templates.py": "1f74ef83049e74df2598c9751b928fd980c67a765f613a65b24766d64e515cb2",
+    "mikan115/notifications.py": "29dc4537fba2d254d80ddd81e9c03b1c40a1a960f5fa69b6430189350de1db74",
+    "mikan115/organizer.py": "de1f4885bba2084323c28a4f6d171c6c442edbd3ccf7d409a9c833f3bd10f643",
     "mikan115/pan115.py": "625384d7d4ca3bac14111c8bd59c92826ff3dc9e45581667d7a4947d9635fe0a",
     "mikan115/presentation.py": "db2587dcf9664b90514f6b435b24e38db3fbdc338a4de3dc1a795d82b35f6e16",
     "mikan115/public_presentation.py": "4350acb816760f0ff330ea8d39b06b22a85bfcaf5371e39150967bf7f08b7a88",
-    "mikan115/releases.py": "38586e2c2fb662394c09dd40f5b82f2c07f800b26fb52f30a46355c3a111e6ff",
+    "mikan115/releases.py": "b5da868dd3f1fb4b44ffd14e49b5ed7f9f1cea9ed2ef9fc7cd8c55d661d7296d",
     "mikan115/rss.py": "11cbcb3dc0bdc2f35e38205f386d6c0a97908d7f2e5c61a2ecb9efdb99eda749",
     "mikan115/search.py": "8f017a8e5669a43bedad32dd6b3d99a0fcb5ce31d803db892044c2fb2868fc56",
-    "mikan115/server.py": "4f50ede2211e3e59fa6c56dc6ed87ad89bbddd4d94e8f6e4fc8a60a40c57ce68",
+    "mikan115/server.py": "c6039f43cc92eaa744d61f7edbe9d4a5127441551c3c77509d8b124d3abbeb8b",
     "mikan115/sonarr.py": "4107512ae13b988245d01ee76d217bb5c353659410e44f2268a10ae1676c7b2b",
-    "mikan115/store.py": "6a30f5cabc136e510aa7e39c47a2a0fa58366e372a508058d1f9c77b24ee8063",
-    "mikan115/supervisor.py": "2743c856306461a805a6e75e1292694a5337330ccc7e99e5e85f5bc805d6e98a",
+    "mikan115/store.py": "d45f6b878ee9a8f3e698922d238af0a4ef36c7331e73b9c23744f8c49331bda5",
+    "mikan115/supervisor.py": "a9518a2d394ef6841223d8ab98fcf55c829ccd0ea6098ee67f5830c31a011827",
     "mikan115/torrent.py": "c823fa17b1ed208bee27b0382096b8b11d3fa8640aa494fe0d2e11ef955cc85d",
     "mikan115/tracking_catalog.py": "32a432c0801d4c4c91d315b34d1cf1a465f7275648957ebff99d55c0190706da",
-    "mikan115/updater.py": "786846edc8ed038a36781db306149c9dee7980fdbecd001b855abaaaf6145c31",
-    "mikan115/workflow.py": "e11adfbaedd0141e1d52e1ade37854dc851778e14408fe83a18c873eea20e5b1",
+    "mikan115/updater.py": "1dd52a32077580bf3d7a642cef85636e99a914feab9592dfa8fdc8e7f7e8b5bf",
+    "mikan115/workflow.py": "fcce04ef596934e4542d645ab1080dbad48e170bbb73f053201cab63b13201da",
     "mikan115/__init__.py": "76cc8c988f15dfe1edb00c35815cba83409b22cb00ba60e592a90e16b11ad8b4",
     "static/assets/mikan115-app.js": "914ae28a12936f2489e53c4ffc0dc4b154fae793999afe408e4f9767987913af",
-    "static/mikan115-ui.js": "dccd26b33561d35ea99d06943a1d20f9c9c72576f8895276dc3907128718b856"
+    "static/mikan115-ui.js": "b333ad5301e66efa90f5b0fb9efee67d2cde382c4e3c8d7b0139f2c33b071df0"
   }
 }

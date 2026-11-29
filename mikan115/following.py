@@ -8,12 +8,21 @@ from . import releases
 from .feed_sources import FeedSources
 from .feed_matching import bound_reason
 from .inventory import work_scope
+from .notifications import emit, report_health
 
 class RSS:
     def __init__(self,store,config,catalog,workflow):
         self.store,self.config,self.catalog,self.workflow=store,config,catalog,workflow
         self.lock=threading.RLock();self.stop_event=threading.Event();self.worker=None
         self.feeds=FeedSources(config,catalog);self.inventory=getattr(workflow,'inventory',None)
+        self.episode_aligner=None
+
+    def align_item(self,item,sub,rule):
+        aligner=self.episode_aligner
+        if not callable(aligner):return item,''
+        result=aligner(item,sub,rule)
+        if isinstance(result,tuple) and len(result)==2:return result
+        return result,''
 
     def source(self,body):
         raw=str(body.get('rss_url') or '').strip()
@@ -154,7 +163,17 @@ class RSS:
             owned={e for file in snapshot[destination] for e in file['episodes'] if
                 (rule['dedupe']=='hash' and item.get('infohash')==file['infohash']) or
                 (rule['dedupe']=='episode_version' and file['release']['version']==item['release']['version'])}
-        if episodes&owned:return '已有剧集',context,snapshot
+        if episodes&owned:
+            current=item['release']
+            files=[file for file in snapshot[destination] if episodes.intersection(file['episodes'])]
+            fields=('group_id','version','resolution','codec','subtitle_mode')
+            can_upgrade=(rule['revision_upgrade'] and current.get('group_id') and
+                         current.get('revision',1)>1 and episodes<=owned and
+                         not episodes.intersection(snapshot['pending'][destination]) and files and
+                         all(all(current.get(field)==file['release'].get(field) and current.get(field) not in (None,'','unknown')
+                                 for field in fields) and current['revision']>file['release'].get('revision',1) for file in files))
+            if not can_upgrade:return '已有剧集',context,snapshot
+            item['upgrade']=True
         # Persisted claims in Workflow make the final atomic decision. Pending
         # cloud work can be reused for a separate VPS request.
         if rule['dedupe']=='episode' and episodes&set(snapshot['pending'][destination]):return '正在处理',context,snapshot
@@ -171,7 +190,7 @@ class RSS:
 
     def prepare(self,body):
         if set(body)-{'rss_url','bangumi_id','subgroup_id','work_id','title','rules','include_existing','provider'}:raise AppError('INVALID_FEED','追新包含不支持的字段')
-        rule=releases.rules(body.get('rules'));source_body=dict(body)
+        rule=self.merged_rules(body.get('rules'));source_body=dict(body)
         if not body.get('rss_url') and body.get('provider','mikan')=='mikan' and str(body.get('subgroup_id') or '0')=='0' and len(rule['group_ids'])==1 and rule['group_ids'][0].isdigit():source_body['subgroup_id']=rule['group_ids'][0]
         bid,sg,kind,path=self.source(source_body)
         source=self.feeds.normalize(urllib.parse.urljoin(self.config.mikan_url,path))
@@ -219,11 +238,12 @@ class RSS:
                 entry['resources']+=1
                 if release['version'] not in entry['versions']:entry['versions'].append(release['version'])
             result={**result,'groups':list(groups.values())}
-        return {**result,'work':work,'bangumi_id':sub['bangumi_id'],'work_id':sub['work_id'],'scope_key':sub['scope_key'],
+        return {**result,'work':work,'bangumi_id':sub['bangumi_id'],'work_id':sub['work_id'],'scope_key':sub['scope_key'],'global_rules':self.global_rules(),
                 'source_kind':sub['source_kind'],'source_subgroup_id':sub['subgroup_id'],'title':sub['title']}
 
     def create(self,user,body):
         prepared=self.prepare(body);items=self.read(prepared);sid=secrets.token_hex(16);now=time.time()
+        baseline=json.dumps(self.global_rules(),ensure_ascii=False)
         source=self.sources(prepared)[0]
         with self.store.transaction() as c:
             old=c.execute('SELECT * FROM subscriptions WHERE user_id=? AND (bangumi_id=? OR (scope_key<>\'\' AND scope_key=?)) AND subgroup_id=? AND removed=0',
@@ -240,10 +260,11 @@ class RSS:
                 if body.get('include_existing') is True:
                     c.execute("DELETE FROM subscription_releases WHERE subscription_id=? AND status='BASELINE'",(sid,))
                     c.execute("DELETE FROM subscription_items WHERE subscription_id=? AND transfer_id='IGNORED_BASELINE'",(sid,))
-                c.execute('UPDATE subscriptions SET enabled=1,removed=0,revision=revision+1,work_id=?,title=?,rules_json=?,source_encrypted=?,source_kind=?,scope_key=?,accept_after=? WHERE id=?',
+                c.execute("UPDATE subscriptions SET enabled=1,removed=0,lifecycle='following',revision=revision+1,work_id=?,title=?,rules_json=?,source_encrypted=?,source_kind=?,scope_key=?,accept_after=? WHERE id=?",
                     (prepared['work_id'],prepared['title'],prepared['rules_json'],prepared['source_encrypted'],prepared['source_kind'],prepared['scope_key'],0 if body.get('include_existing') is True else now,sid))
             else:c.execute('INSERT INTO subscriptions(id,user_id,work_id,bangumi_id,subgroup_id,title,initialized,last_polled,rules_json,source_encrypted,source_kind,scope_key,accept_after) VALUES(?,?,?,?,?,?,1,?,?,?,?,?,?)',
                 (sid,user['id'],prepared['work_id'],prepared['bangumi_id'],prepared['subgroup_id'],prepared['title'],now,prepared['rules_json'],prepared['source_encrypted'],prepared['source_kind'],prepared['scope_key'],0 if body.get('include_existing') is True else now))
+            if not old and not archived:c.execute('UPDATE subscriptions SET global_baseline=? WHERE id=?',(baseline,sid))
             c.execute('INSERT OR IGNORE INTO subscription_sources VALUES(?,?,?,?,?)',(sid,source.key,source.provider,prepared['source_encrypted'],now))
             if body.get('include_existing') is not True:
                 for entry in items:
@@ -257,7 +278,7 @@ class RSS:
         return row
 
     def public(self,row):
-        out={k:row[k] for k in ['id','work_id','bangumi_id','subgroup_id','title','enabled','last_polled','last_error','source_kind','revision','user_id']}
+        out={k:row[k] for k in ['id','work_id','bangumi_id','subgroup_id','title','enabled','last_polled','last_error','source_kind','revision','user_id','lifecycle']}
         out['rules']=releases.rules(json.loads(row['rules_json']));out['username']=row.get('username','')
         out['scope_key']=row.get('scope_key','')
         out['providers']=sorted({source.provider for source in self.sources(row)})
@@ -280,10 +301,23 @@ class RSS:
 
     def settings(self):
         binding=self.store.binding(False)
-        return {'paused':self.store.setting('rss_paused','0')=='1','interval_seconds':int(self.store.setting('rss_interval',self.config.rss_interval)),'connection_ready':bool(binding and binding['ready'])}
+        return {'paused':self.store.setting('rss_paused','0')=='1','interval_seconds':int(self.store.setting('rss_interval',self.config.rss_interval)),'connection_ready':bool(binding and binding['ready']), 'global_rules':self.global_rules()}
+
+    def global_rules(self):
+        raw=self.store.setting('rss_global_rules','')
+        if not raw:return releases.rules()
+        try:return releases.rules(json.loads(raw))
+        except (ValueError,TypeError,AppError):
+            self.store.set_setting('rss_global_rules',json.dumps(releases.rules(),ensure_ascii=False));return releases.rules()
+
+    def merged_rules(self,value):
+        base=self.global_rules()
+        if value is None:return base
+        if not isinstance(value,dict):raise AppError('INVALID_RULES','追新规则无效')
+        return releases.rules({**base,**value})
 
     def configure(self,body):
-        if set(body)-{'paused','interval_seconds'}:raise AppError('INVALID_SETTINGS','设置无效')
+        if set(body)-{'paused','interval_seconds','global_rules'}:raise AppError('INVALID_SETTINGS','设置无效')
         if 'interval_seconds' in body:
             n=body['interval_seconds']
             if isinstance(n,bool) or not isinstance(n,int) or not 60<=n<=86400:raise AppError('INVALID_INTERVAL','检查间隔应为 60–86400 秒')
@@ -291,11 +325,184 @@ class RSS:
         if 'paused' in body:
             if not isinstance(body['paused'],bool):raise AppError('INVALID_SETTINGS','暂停设置无效')
             self.store.set_setting('rss_paused','1' if body['paused'] else '0')
+        if 'global_rules' in body:
+            self.store.set_setting('rss_global_rules',json.dumps(releases.rules(body['global_rules']),ensure_ascii=False))
         return self.settings()
+
+    def global_preview(self,db,owner,ids):
+        current=db.execute("SELECT value FROM settings WHERE key='rss_global_rules'").fetchone()
+        defaults=releases.rules(json.loads(current['value']) if current else {})
+        rows=db.execute("SELECT * FROM subscriptions WHERE user_id=? AND removed=0 ORDER BY id LIMIT 500",(owner,)).fetchall()
+        plans=[]
+        for row in rows:
+            if ids is not None and row['id'] not in ids:continue
+            before=releases.rules(json.loads(row['rules_json']))
+            baseline=json.loads(row['global_baseline'])
+            keep={'season','episode_offset','min_episode','max_episode'}
+            if row['subgroup_id']!='0':keep.add('group_ids')
+            changes={key:value for key,value in defaults.items() if key not in keep and key in baseline
+                     and before[key]==baseline[key] and value!=before[key]}
+            if changes:plans.append({'id':row['id'],'title':row['title'],'revision':row['revision'],'changes':changes,
+                                     'rules':{**before,**changes},'baseline':{**baseline,**changes}})
+        digest=hashlib.sha256(json.dumps(plans,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+        return plans,digest
+
+    def apply_globals(self,user,body):
+        ids=body.get('ids')
+        if ids is not None and (not isinstance(ids,list) or len(ids)>500 or any(not isinstance(s,str) or not re.fullmatch('[a-f0-9]{32}',s) for s in ids)):
+            raise AppError('INVALID_RULES','请选择有效追新规则')
+        with self.lock,self.store.transaction() as db:
+            plans,digest=self.global_preview(db,user['id'],ids)
+            if 'digest' not in body:
+                return {'items':[{k:p[k] for k in ('id','title','changes')} for p in plans],'digest':digest}
+            if body['digest']!=digest:
+                raise AppError('FOLLOW_PLAN_CHANGED','追新规则已变化，请重新预览',409)
+            for plan in plans:
+                db.execute('UPDATE subscriptions SET rules_json=?,global_baseline=?,revision=revision+1 WHERE id=?',
+                           (json.dumps(plan['rules'],ensure_ascii=False),json.dumps(plan['baseline'],ensure_ascii=False),plan['id']))
+                db.execute("UPDATE subscription_releases SET status='WAITING',reason='' WHERE subscription_id=? AND status='FILTERED'",(plan['id'],))
+        return {'updated':len(plans)}
+
+    def _block_aggregate(self,sub):
+        scope=str(sub.get('scope_key') or '')
+        if not scope:return
+        with self.store.transaction() as c:
+            feeds=c.execute('SELECT id FROM aggregate_feeds WHERE user_id=?',(sub['user_id'],)).fetchall()
+            for feed in feeds:c.execute('INSERT OR IGNORE INTO aggregate_blocks VALUES(?,?,?,?,?)',(sub['user_id'],feed['id'],scope,str(sub.get('subgroup_id') or ''),time.time()))
+
+    def _unblock_aggregate(self,sub):
+        scope=str(sub.get('scope_key') or '')
+        if not scope:return
+        with self.store.transaction() as c:
+            c.execute('DELETE FROM aggregate_blocks WHERE user_id=? AND scope_key=? AND group_id=?',(sub['user_id'],scope,str(sub.get('subgroup_id') or '')))
+
+    def aggregate_list(self,user):
+        rows=self.store.all('SELECT * FROM aggregate_feeds WHERE user_id=? ORDER BY created_at DESC',(user['id'],))
+        return [self.aggregate_public(row) for row in rows]
+
+    def aggregate_create(self,user,body):
+        if set(body)-{'rss_url','title','enabled'}:raise AppError('INVALID_FEED','聚合 RSS 设置无效')
+        raw=str(body.get('rss_url') or '').strip()
+        source=self.feeds.normalize(raw)
+        if source.provider!='mikan' or source.kind!='personal':raise AppError('AGGREGATE_FEED_REQUIRED','聚合 RSS 需要蜜柑个人 RSS 链接')
+        if 'enabled' in body and not isinstance(body['enabled'],bool):raise AppError('INVALID_FEED','聚合 RSS 开关无效')
+        encoded=source.url
+        now=time.time();aid=secrets.token_hex(16)
+        title=str(body.get('title') or '聚合 RSS')[:120]
+        encrypted=self.store.encrypt(encoded);source_key=source.key
+        for existing in self.store.all('SELECT id,source_encrypted,source_key FROM aggregate_feeds WHERE user_id=?',(user['id'],)):
+            if existing.get('source_key')==source_key or self.store.decrypt(existing['source_encrypted'])==encoded:
+                if not existing.get('source_key'):
+                    with self.store.transaction() as c:c.execute('UPDATE aggregate_feeds SET source_key=? WHERE id=?',(source_key,existing['id']))
+                return {'id':existing['id'],'existing':True}
+        with self.store.transaction() as c:
+            existing=c.execute('SELECT id FROM aggregate_feeds WHERE user_id=? AND source_key=?',(user['id'],source_key)).fetchone()
+            if existing:return {'id':existing['id'],'existing':True}
+            if c.execute('SELECT count(*) FROM aggregate_feeds WHERE user_id=?',(user['id'],)).fetchone()[0]>=20:
+                raise AppError('TOO_MANY_FEEDS','最多添加 20 个聚合 RSS',409)
+            c.execute('INSERT INTO aggregate_feeds(id,user_id,title,source_encrypted,source_key,enabled,revision,last_polled,last_error,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)',(aid,user['id'],title,encrypted,source_key,int(body.get('enabled',True)),1,0,None,now))
+        return {'id':aid,'existing':False}
+
+    def aggregate_update(self,user,aid,body):
+        row=self.store.one('SELECT * FROM aggregate_feeds WHERE id=?',(aid,))
+        if not row or (row['user_id']!=user['id'] and not user['is_admin']):raise AppError('AGGREGATE_NOT_FOUND','聚合 RSS 不存在',404)
+        if set(body)-{'enabled','title','discover','auto_confirm'}:raise AppError('INVALID_FEED','聚合 RSS 设置无效')
+        values={}
+        if 'title' in body:values['title']=str(body['title'])[:120]
+        if 'enabled' in body:
+            if not isinstance(body['enabled'],bool):raise AppError('INVALID_FEED','聚合 RSS 开关无效')
+            values['enabled']=int(body['enabled'])
+        if 'auto_confirm' in body:
+            if not isinstance(body['auto_confirm'],bool):raise AppError('INVALID_FEED','聚合 RSS 设置无效')
+            values['auto_confirm']=int(body['auto_confirm'])
+        if values:
+            with self.store.transaction() as c:c.execute('UPDATE aggregate_feeds SET '+','.join(k+'=?' for k in values)+',revision=revision+1 WHERE id=?',(*values.values(),aid))
+        if body.get('discover') is True:self.aggregate_discover(user,aid)
+        return self.aggregate_public(self.store.one('SELECT * FROM aggregate_feeds WHERE id=?',(aid,)))
+
+    @staticmethod
+    def aggregate_public(row):
+        return {'id':row['id'],'title':row['title'],'enabled':bool(row['enabled']),'auto_confirm':bool(row['auto_confirm']),
+                'last_polled':row['last_polled'],'last_error':row['last_error'],'revision':row['revision']}
+
+    def aggregate_discover(self,user,aid):
+        """Refresh aggregate candidates. Confirmation creates subscriptions."""
+        row=self.store.one('SELECT * FROM aggregate_feeds WHERE id=?',(aid,))
+        if not row or (row['user_id']!=user['id'] and not user['is_admin']):raise AppError('AGGREGATE_NOT_FOUND','聚合 RSS 不存在',404)
+        if not row['enabled']:return {'candidates':[],'created':0,'skipped':0,'errors':[]}
+        source=self.feeds.normalize(self.store.decrypt(row['source_encrypted']))
+        items=self.feeds.entries(source);skipped=0;errors=[];seen=set();now=time.time(); candidates=[]
+        for item in items[:300]:
+            try:
+                identified=self.identify(item)
+                bid=str(identified.get('bangumi_id') or '')
+                release=identified.get('release') or {};group=str(release.get('group_id') or source.group_id or '0')
+                status='pending';reason='';scope=''
+                work={}
+                if bid.isdigit():
+                    try:work=self.catalog.work(bid) or {}
+                    except AppError:pass
+                if not work:status='review';reason='作品未确认';skipped+=1
+                scope=work_scope(self.catalog,work) if work else ('mikan:'+bid if bid.isdigit() else '')
+                key=(scope,group) if status=='pending' else ('review',identified['key'])
+                if key in seen:continue
+                seen.add(key)
+                blocked=self.store.one("""SELECT 1 FROM subscriptions WHERE user_id=? AND (bangumi_id=? OR (scope_key!='' AND scope_key=?))
+                    AND (subgroup_id=? OR subgroup_id='0') AND (enabled=0 OR removed=1 OR lifecycle!='following')""",
+                    (row['user_id'],bid,scope,group))
+                blocked=blocked or self.store.one('SELECT 1 FROM aggregate_blocks WHERE user_id=? AND aggregate_id=? AND scope_key=? AND group_id=?',(row['user_id'],aid,scope,group))
+                if blocked:status='blocked';reason='已停用';skipped+=1
+                payload={**identified,'bangumi_id':bid,'aggregate_scope':scope,'aggregate_group_id':group}
+                item_key=hashlib.sha256((':'.join(key)).encode()).hexdigest()
+                with self.store.transaction() as c:
+                    c.execute("""INSERT INTO aggregate_candidates(aggregate_id,item_key,payload,scope_key,group_id,status,reason,created_at,updated_at)
+                      VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(aggregate_id,item_key) DO UPDATE SET
+                      payload=excluded.payload,scope_key=excluded.scope_key,group_id=excluded.group_id,
+                      status=CASE WHEN aggregate_candidates.status='confirmed' THEN 'confirmed' ELSE excluded.status END,
+                      reason=excluded.reason,updated_at=excluded.updated_at""",
+                              (aid,item_key,json.dumps(payload,ensure_ascii=False),scope,group,status,reason,now,now))
+            except AppError as error:errors.append({'code':error.code,'message':error.message});skipped+=1
+        with self.store.transaction() as c:c.execute('UPDATE aggregate_feeds SET last_polled=?,last_error=?,revision=revision+1 WHERE id=?',(now,'; '.join(sorted({e['message'] for e in errors}))[:500] or None,aid))
+        return {'candidates':self.aggregate_candidates(user,aid),'created':0,'skipped':skipped,'errors':errors}
+
+    def aggregate_candidates(self,user,aid):
+        row=self.store.one('SELECT * FROM aggregate_feeds WHERE id=?',(aid,))
+        if not row or (row['user_id']!=user['id'] and not user['is_admin']):raise AppError('AGGREGATE_NOT_FOUND','聚合 RSS 不存在',404)
+        rows=self.store.all("""SELECT item_key,scope_key,group_id,status,reason,created_at,updated_at,payload
+            FROM aggregate_candidates WHERE aggregate_id=? ORDER BY updated_at DESC LIMIT 300""",(aid,))
+        return [{**{key:value for key,value in item.items() if key!='payload'},'title':json.loads(item['payload']).get('title','')}
+                for item in rows]
+
+    def aggregate_confirm(self,user,aid,item_keys):
+        with self.lock:return self._aggregate_confirm(user,aid,item_keys)
+
+    def _aggregate_confirm(self,user,aid,item_keys):
+        if not isinstance(item_keys,list) or not item_keys or len(item_keys)>500 or any(not isinstance(key,str) or len(key)>128 for key in item_keys):raise AppError('INVALID_FEED','请选择待确认作品')
+        row=self.store.one('SELECT * FROM aggregate_feeds WHERE id=?',(aid,))
+        if not row or (row['user_id']!=user['id'] and not user['is_admin']):raise AppError('AGGREGATE_NOT_FOUND','聚合 RSS 不存在',404)
+        if not row['enabled']:raise AppError('AGGREGATE_PAUSED','请先启用聚合 RSS',409)
+        owner=self.store.one('SELECT * FROM users WHERE id=? AND disabled=0',(row['user_id'],))
+        if not owner:raise AppError('USER_DISABLED','用户不可用',409)
+        created=skipped=0;errors=[]
+        for key in dict.fromkeys(item_keys):
+            candidate=self.store.one('SELECT * FROM aggregate_candidates WHERE aggregate_id=? AND item_key=?',(aid,key))
+            if not candidate or candidate['status']!='pending':skipped+=1;continue
+            payload=json.loads(candidate['payload']);bid=str(payload.get('bangumi_id') or '');group=str(payload.get('aggregate_group_id') or '0')
+            if not bid.isdigit():skipped+=1;continue
+            if self.store.one("""SELECT 1 FROM subscriptions WHERE user_id=? AND (bangumi_id=? OR (scope_key!='' AND scope_key=?))
+                AND (subgroup_id=? OR subgroup_id='0') AND (enabled=0 OR removed=1 OR lifecycle!='following')""",
+                (row['user_id'],bid,candidate['scope_key'],group)):
+                skipped+=1;continue
+            try:
+                self.create(owner,{'bangumi_id':bid,'subgroup_id':group if group.isdigit() else '0','rules':self.global_rules(),'include_existing':False})
+                status='confirmed';created+=1
+            except AppError as error:status='review';errors.append({'item_key':key,'code':error.code,'message':error.message})
+            with self.store.transaction() as c:c.execute('UPDATE aggregate_candidates SET status=?,reason=?,updated_at=? WHERE aggregate_id=? AND item_key=?',(status,errors[-1]['message'] if status=='review' else '',time.time(),aid,key))
+        return {'created':created,'skipped':skipped,'errors':errors}
 
     def update(self,user,sid,body):
         current=self.authorize(user,sid)
-        if set(body)-{'enabled','rules','title','remove'}:raise AppError('INVALID_RULES','修改包含不支持的字段')
+        if set(body)-{'enabled','rules','title','remove','lifecycle'}:raise AppError('INVALID_RULES','修改包含不支持的字段')
         values={}
         if 'rules' in body:
             rule=self.bound_rules(current,body['rules'])
@@ -308,12 +515,21 @@ class RSS:
         if 'enabled' in body:
             if not isinstance(body['enabled'],bool):raise AppError('INVALID_RULES','开关无效')
             values['enabled']=int(body['enabled'])
+            values['lifecycle']='following' if body['enabled'] else 'paused'
+        if 'lifecycle' in body:
+            if body['lifecycle'] not in {'following','paused','review','completed','archived'}:
+                raise AppError('INVALID_LIFECYCLE','追新状态无效')
+            values['lifecycle']=body['lifecycle']
+            if body['lifecycle'] in {'paused','review','completed','archived'}:values['enabled']=0
+            elif body['lifecycle']=='following':values['enabled']=1
         if body.get('remove') is True:values.update(enabled=0,removed=1)
         if values:
             with self.store.transaction() as c:
                 c.execute('UPDATE subscriptions SET '+','.join(k+'=?' for k in values)+',revision=revision+1 WHERE id=?',(*values.values(),sid))
                 if 'rules' in body:c.execute("UPDATE subscription_releases SET status='WAITING',reason='' WHERE subscription_id=? AND status IN ('FILTERED','DUPLICATE')",(sid,))
-        return {'id':sid,'enabled':bool(values.get('enabled',self.store.one('SELECT enabled FROM subscriptions WHERE id=?',(sid,))['enabled']))}
+        if values.get('enabled')==0 or values.get('lifecycle') in {'paused','review','completed','archived'}:self._block_aggregate(current)
+        elif values.get('enabled')==1 or values.get('lifecycle')=='following':self._unblock_aggregate(current)
+        return {'id':sid,'enabled':bool(values.get('enabled',self.store.one('SELECT enabled FROM subscriptions WHERE id=?',(sid,))['enabled'])),'lifecycle':values.get('lifecycle',current.get('lifecycle','following'))}
 
     def toggle(self,user,sid,enabled):return self.update(user,sid,{'enabled':enabled})
 
@@ -329,7 +545,7 @@ class RSS:
     def preview(self,user,body,sid=None):
         sub=self.authorize(user,sid) if sid else self.prepare(body);rule=self.bound_rules(sub,body.get('rules',json.loads(sub['rules_json'])));rows=[];memo={}
         for item in self.read(sub)[:100]:
-            item=self.identify_bound(item,sub);reason=item.get('binding_error') or releases.admit(item,rule)
+            item=self.identify_bound(item,sub);item,alignment_reason=self.align_item(item,sub,rule);reason=item.get('binding_error') or alignment_reason or releases.admit(item,rule)
             if any(not 0<=n<=9999 for n in releases.normalized_episodes(item['release'],rule)):reason='集号偏移无效'
             if sub['source_kind']=='personal' and not item.get('bangumi_id'):reason='作品未确认'
             prior=self.store.one('SELECT status FROM subscription_releases WHERE subscription_id=? AND item_key=?',(sid,item['key'])) if sid else None
@@ -345,7 +561,9 @@ class RSS:
 
     @staticmethod
     def claim_keys(item,rule):
-        return [key+(':vps' if rule['download_to_vps'] else '') for key in releases.episode_keys(item,rule)]
+        suffix=':vps' if rule['download_to_vps'] else ''
+        if item.get('upgrade'):suffix+=':rev'+str(item['release']['revision'])
+        return [key+suffix for key in releases.episode_keys(item,rule)]
 
     def history(self,user,sid):
         self.authorize(user,sid)
@@ -355,12 +573,48 @@ class RSS:
     def decision(self,sid,key,status,reason='',transfer_id=None):
         with self.store.transaction() as c:c.execute('UPDATE subscription_releases SET status=?,reason=?,transfer_id=?,updated_at=? WHERE subscription_id=? AND item_key=?',(status,reason,transfer_id,time.time(),sid,key))
 
+    def maintain_season(self,user,sub,rule,memo):
+        if not self.inventory or not sub['work_id'] or not (rule['auto_fill'] or rule['auto_archive']):return False
+        now=time.time()
+        key='following:season:'+sub['id']
+        if self.store.cache_get(key):return False
+        context,stock=self.inventory.snapshot(user,sub['work_id'])
+        memo[user['id'],sub['work_id']]=(context,stock)
+        destination='vps' if rule['download_to_vps'] else 'cloud'
+        if not stock['cloud_verified']:return False
+        self.store.cache_set(key,True,1800)
+        aired=set(stock['aired_episodes']);expected=set(stock['expected_episodes'])
+        if not aired:return False
+        owned=self.inventory.owned(stock,destination)
+        pending=set(stock['pending'][destination])|set(stock['pending']['cloud'])
+        missing=aired-owned-pending
+        if missing and rule['auto_fill']:
+            emit(self.store,'episodes_missing',context['scope_key']+':'+destination+':'+','.join(map(str,sorted(missing))))
+            rows=self.store.all("SELECT item_key,payload FROM subscription_releases WHERE subscription_id=? AND status='BASELINE' ORDER BY first_seen DESC LIMIT 300",(sub['id'],))
+            matching=[]
+            for row in rows:
+                item=self.identify_bound(json.loads(row['payload']),sub);item,reason=self.align_item(item,sub,rule)
+                eps=set(releases.normalized_episodes(item['release'],rule))
+                if eps and eps<=missing and not (reason or item.get('binding_error') or releases.admit(item,rule)):
+                    matching.append((sub['id'],row['item_key']))
+            if matching:
+                with self.store.transaction() as db:
+                    db.executemany("UPDATE subscription_releases SET status='WAITING',reason='' WHERE subscription_id=? AND item_key=? AND status='BASELINE'",matching)
+        status=context['work'].get('series_status') or context['work'].get('status')
+        scoped_count=context['work'].get('season_episode_count')
+        if (rule['auto_archive'] and status=='Ended' and type(scoped_count) is int and scoped_count>0
+                and expected==aired==set(range(1,scoped_count+1)) and expected<=owned and not pending
+                and not stock.get('pending_tasks')):
+            self.update(user,sub['id'],{'lifecycle':'archived'})
+            return True
+        return False
+
     def poll(self,sub):
         with self.lock:
             sub=self.store.one('SELECT * FROM subscriptions WHERE id=?',(sub['id'],))
-            if not sub or not sub['enabled'] or sub['removed'] or self.settings()['paused'] or self.store.setting('update_maintenance')=='1':return
+            if not sub or not sub['enabled'] or sub['removed'] or sub.get('lifecycle','following')!='following' or self.settings()['paused'] or self.store.setting('update_maintenance')=='1':return
             try:
-                items=self.read(sub);rule=releases.rules(json.loads(sub['rules_json']));now=time.time()
+                items=self.read(sub);rule=releases.rules(json.loads(sub['rules_json']));now=time.time();new_items=[]
                 user=self.store.one('SELECT * FROM users WHERE id=? AND disabled=0',(sub['user_id'],))
                 if not user:return
                 with self.store.transaction() as c:
@@ -368,22 +622,29 @@ class RSS:
                         baseline=c.execute('SELECT transfer_id FROM subscription_items WHERE subscription_id=? AND item_key IN (?,?)',(sub['id'],item['key'],item['legacy_key'])).fetchone()
                         if baseline and baseline['transfer_id'] not in ('PENDING',None):continue
                         before=item.get('published_at') and item['published_at']<sub.get('accept_after',0)
-                        c.execute('INSERT OR IGNORE INTO subscription_releases VALUES(?,?,?,?,?,?,?,?)',(sub['id'],item['key'],json.dumps(item,ensure_ascii=False),'BASELINE' if before else 'WAITING','创建前资源' if before else '',None,now,now))
+                        inserted=c.execute('INSERT OR IGNORE INTO subscription_releases VALUES(?,?,?,?,?,?,?,?)',(sub['id'],item['key'],json.dumps(item,ensure_ascii=False),'BASELINE' if before else 'WAITING','创建前资源' if before else '',None,now,now))
+                        if inserted.rowcount and not before:new_items.append(item)
+                memo={}
+                if self.maintain_season(user,sub,rule,memo):return
                 pending=self.store.all("SELECT * FROM subscription_releases WHERE subscription_id=? AND status IN ('WAITING','ERROR','PENDING') ORDER BY first_seen LIMIT 500",(sub['id'],));candidates=[];first_seen={}
+                new_keys={item['key'] for item in new_items}
                 for row in pending:
-                    item=self.identify_bound(json.loads(row['payload']),sub);reason=item.get('binding_error') or releases.admit(item,rule)
+                    item=self.identify_bound(json.loads(row['payload']),sub);item,alignment_reason=self.align_item(item,sub,rule);reason=item.get('binding_error') or alignment_reason or releases.admit(item,rule)
+                    if item.get('key'):
+                        with self.store.transaction() as c:c.execute('UPDATE subscription_releases SET payload=? WHERE subscription_id=? AND item_key=?',(json.dumps(item,ensure_ascii=False),sub['id'],item['key']))
                     if any(not 0<=n<=9999 for n in releases.normalized_episodes(item['release'],rule)):reason='集号偏移无效'
                     if reason:self.decision(sub['id'],item['key'],'FILTERED',reason);continue
                     if not item.get('bangumi_id') and sub['source_kind']=='personal':self.decision(sub['id'],item['key'],'ERROR','作品未确认');continue
+                    if item['key'] in new_keys:
+                        emit(self.store,'release_found',f"{item.get('scope_key','')}:{item['key']}")
                     candidates.append(item)
                     for key in self.claim_keys(item,rule):first_seen[key]=min(first_seen.get(key,now),row['first_seen'])
                 candidates=[item for item in candidates if all(now-first_seen[key]>=rule['wait_minutes']*60 for key in self.claim_keys(item,rule))]
                 candidates.sort(key=lambda item:releases.priority(item,rule))
-                memo={}
                 for item in candidates:
                     if self.stop_event.is_set() or self.settings()['paused']:return
-                    keys=self.claim_keys(item,rule)
                     reason,context,snapshot=self.inventory_reason(user,item,sub,rule,memo)
+                    keys=self.claim_keys(item,rule)
                     if reason:
                         self.decision(sub['id'],item['key'],'DUPLICATE' if reason in {'已有剧集','正在处理'} else 'ERROR',reason);continue
                     with self.store.transaction() as c:
@@ -398,16 +659,17 @@ class RSS:
                     self.decision(sub['id'],item['key'],'PENDING')
                     try:
                         episodes=releases.normalized_episodes(item['release'],rule)
-                        reuse=self.inventory.reusable(snapshot,episodes,rule) if snapshot and rule['download_to_vps'] else None
+                        reuse=self.inventory.reusable(snapshot,episodes,rule) if snapshot and rule['download_to_vps'] and not item.get('upgrade') else None
                         if snapshot and not snapshot['cloud_verified']:raise AppError('INVENTORY_UNAVAILABLE',snapshot['error'] or '库存未确认',409)
                         source=next((s for s in self.sources(sub) if s.key==item.get('source_key')),None)
                         magnet=self.workflow.authorize(user,reuse['transfer_id'])['magnet'] if reuse else item['magnet'] or torrent_magnet(self.feeds.torrent(source,item['torrent']),item['title'])
                         work_id=item.get('work_id') or sub['work_id'] or item['bangumi_id']
-                        metadata={'release':item['release'],'rules':rule,'work_id':work_id,'bangumi_id':item['bangumi_id'],'resource_hash':item.get('resource_hash','')}
+                        metadata={'release':item['release'],'rules':rule,'work_id':work_id,'bangumi_id':item['bangumi_id'],'resource_hash':item.get('resource_hash',''),'provider':item.get('provider'),
+                                  'action':'upgrade' if item.get('upgrade') else 'complete'}
                         if context:
                             metadata['scope_key']=context['scope_key']
                             metadata['acquisition']={'scope_key':context['scope_key'],'episodes':episodes,'destination':'vps' if rule['download_to_vps'] else 'cloud',
-                                'dedupe':rule['dedupe'],'version':item['release']['version'],'verified_tasks':list({f['transfer_id'] for f in snapshot['cloud']}|set(snapshot.get('pending_tasks',[])))}
+                                'dedupe':rule['dedupe'],'version':item['release']['version'],'upgrade':bool(item.get('upgrade')),'verified_tasks':list({f['transfer_id'] for f in snapshot['cloud']}|set(snapshot.get('pending_tasks',[])))}
                         job=self.workflow.create(user,magnet,item['title'],work_id,subscription_id=sub['id'],subscription_revision=sub['revision'],naming=metadata)
                         if job is None:return
                         with self.store.transaction() as c:
@@ -421,9 +683,13 @@ class RSS:
                         self.decision(sub['id'],item['key'],'TRANSFERRED','已创建转存',job['id'])
                     except AppError as e:self.decision(sub['id'],item['key'],'ERROR',e.message)
                 with self.store.transaction() as c:c.execute('UPDATE subscriptions SET last_polled=?,last_error=NULL WHERE id=?',(time.time(),sub['id']))
+                try:report_health(self.store,'rss_failed',sub['id'],True)
+                except Exception:pass
             except AppError as e:
                 self.store.log('warning','rss','WORKER_FAILED',code=e.code)
                 with self.store.transaction() as c:c.execute('UPDATE subscriptions SET last_polled=?,last_error=? WHERE id=?',(time.time(),e.message,sub['id']))
+                try:report_health(self.store,'rss_failed',sub['id'],False)
+                except Exception:pass
 
     def enqueue_downloads(self,library):
         if self.settings()['paused'] or self.store.setting('update_maintenance')=='1':return
@@ -460,8 +726,22 @@ class RSS:
 
     def tick(self):
         settings=self.settings()
-        if settings['paused'] or not settings['connection_ready']:return
-        for sub in self.store.all('SELECT * FROM subscriptions WHERE enabled=1 AND removed=0 AND last_polled<? ORDER BY last_polled LIMIT 5',(time.time()-settings['interval_seconds'],)):self.poll(sub)
+        if settings['paused'] or self.store.setting('update_maintenance')=='1':return
+        if settings['connection_ready']:
+            for sub in self.store.all("SELECT * FROM subscriptions WHERE enabled=1 AND removed=0 AND lifecycle='following' AND last_polled<? ORDER BY last_polled LIMIT 5",(time.time()-settings['interval_seconds'],)):self.poll(sub)
+        for aggregate in self.store.all('SELECT * FROM aggregate_feeds WHERE enabled=1 AND last_polled<? ORDER BY last_polled LIMIT 2',(time.time()-settings['interval_seconds'],)):
+            owner=self.store.one('SELECT * FROM users WHERE id=? AND disabled=0',(aggregate['user_id'],))
+            if owner:
+                try:
+                    discovery=self.aggregate_discover(owner,aggregate['id'])
+                    latest=self.store.one('SELECT enabled,auto_confirm FROM aggregate_feeds WHERE id=?',(aggregate['id'],))
+                    if latest and latest['enabled'] and latest['auto_confirm']:
+                        approved=[row['item_key'] for row in discovery['candidates'] if row['status']=='pending'][:10]
+                        if approved:self.aggregate_confirm(owner,aggregate['id'],approved)
+                    report_health(self.store,'rss_failed',aggregate['id'],True)
+                except AppError as error:
+                    with self.store.transaction() as c:c.execute('UPDATE aggregate_feeds SET last_polled=?,last_error=? WHERE id=?',(time.time(),error.message,aggregate['id']))
+                    report_health(self.store,'rss_failed',aggregate['id'],False)
 
     def discover_groups(self):
         if not self.config.catalog_auto_update:return

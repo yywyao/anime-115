@@ -34,6 +34,11 @@ from .updater import Updates,read_json
 from .magnet_import import MagnetImport
 from .releases import VERSIONS
 from .diagnostics import Diagnostics
+from .notifications import Notifications
+from .follow_calendar import FollowCalendar
+from .episode_alignment import evaluate as evaluate_numbering
+from . import naming_templates
+from .media import MediaServerManager, NfoWriter, StrmManager, _url as media_url
 
 
 class Application:
@@ -45,19 +50,39 @@ class Application:
         self.layout=CloudLayout(self.store,self.workflow,self.catalog);self.workflow.layout=self.layout
         self.metadata=getattr(self.catalog,'metadata',None) or Metadata(self.store)
         self.rss=RSS(self.store,config,self.catalog,self.workflow)
+        self.rss.episode_aligner=self.align_episode
         self.sonarr=Sonarr(self.store,config=config);self.organizer=Organizer(self.store,self.workflow,self.catalog,self.sonarr)
         self.library=Library(self.store,self.workflow,catalog=self.catalog)
+        self.media=MediaServerManager(self.store,self.library.root)
+        self.nfo=NfoWriter(self.library.root)
+        self.strm=StrmManager(self.store,self.library.root,endpoint='/api/strm')
+        self.library.media=self.media
+        self.library.nfo=self.nfo
         self.inventory=Inventory(self.store,self.catalog,self.workflow,self.library)
+        self.calendar=FollowCalendar(self.store,self.inventory)
         self.batch=Batch(self.catalog,self.workflow,self.library,self.inventory)
         self.rss.inventory=self.inventory
         self.workflow.inventory=self.inventory
         self.tracking_catalog=TrackingCatalog(self.catalog,self.metadata)
         self.updates=Updates(self.store,config)
         self.diagnostics=Diagnostics(self.store,config)
+        self.notifications=Notifications(self.store)
         self.magnet_import=MagnetImport(self.workflow,self.inventory,self.library,self.catalog)
         if self.auth.setup_required() and not config.setup_token and not self.store.setting('setup_token'):
             self.store.set_setting('setup_token',secrets.token_urlsafe(32))
-        self.stop_event=threading.Event();self.worker=None;self.library_worker=None
+        self.stop_event=threading.Event();self.worker=None;self.library_worker=None;self.notification_worker=None;self.media_worker=None
+
+    def align_episode(self,item,sub,rule):
+        if item.get('binding_error') or not item.get('scope_key'):
+            return item,''
+        work=(sub.get('_work_context') or {}).get('work')
+        if work is None and item.get('work_id'):
+            try:work=self.catalog.work(item['work_id'])
+            except AppError:return item,''
+        if not work:return item,''
+        alignment=evaluate_numbering(self.store,self.catalog,work,item,rule)
+        if not alignment:return item,''
+        return {**item,'release':{**item['release'],'alignment':alignment}},alignment.get('reason','')
 
     def start_worker(self):
         self.updates.start()
@@ -80,11 +105,36 @@ class Application:
                     print('Library worker failed; durable task state retained.',flush=True)
                 self.stop_event.wait(max(1,self.config.worker_interval))
         self.library_worker=threading.Thread(target=run_library,name='mikan115-library',daemon=True);self.library_worker.start()
+        def run_media():
+            while not self.stop_event.is_set():
+                try:
+                    if self.store.setting('update_maintenance')!='1':
+                        self.library.tick_media();self.media.tick()
+                except Exception:
+                    self.store.log('warning','library','WORKER_FAILED',code='MEDIA_WORKER_FAILED')
+                self.stop_event.wait(5)
+        self.media_worker=threading.Thread(target=run_media,name='mikan115-media',daemon=True);self.media_worker.start()
+        def run_notifications():
+            import time
+            next_check=0
+            while not self.stop_event.is_set():
+                try:
+                    self.notifications.tick()
+                    if time.monotonic()>=next_check:
+                        next_check=time.monotonic()+180
+                        self.notifications.check_services(self.alist,self.sonarr)
+                except Exception:
+                    self.store.log('warning','server','WORKER_FAILED',code='NOTIFICATION_WORKER_FAILED')
+                self.stop_event.wait(5)
+        self.notification_worker=threading.Thread(target=run_notifications,name='mikan115-notifications',daemon=True)
+        self.notification_worker.start()
 
     def close(self):
         self.stop_event.set()
         if self.worker:self.worker.join(timeout=25)
         if self.library_worker:self.library_worker.join(timeout=2)
+        if self.notification_worker:self.notification_worker.join(timeout=2)
+        if self.media_worker:self.media_worker.join(timeout=2)
         self.rss.close()
         self.updates.close()
         if hasattr(self.catalog,'close'):self.catalog.close()
@@ -228,6 +278,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             m=re.fullmatch(r'/api/tasks/([a-f0-9]{32})/vps-download',path)
             if m:return self.send_json(self.app.library.task(self.session(),m[1]))
             if path=='/api/subscriptions':return self.send_json({'subscriptions':self.app.rss.list(self.session(),q.get('scope')=='all'),'settings':self.app.rss.settings()})
+            if path=='/api/subscriptions/calendar':
+                return self.send_json(self.app.calendar.list(self.session(),q.get('page','1')))
+            if path=='/api/subscriptions/aggregate':
+                return self.send_json({'feeds':self.app.rss.aggregate_list(self.session())})
+            m=re.fullmatch(r'/api/subscriptions/aggregate/([a-f0-9]{32})/candidates',path)
+            if m:return self.send_json({'candidates':self.app.rss.aggregate_candidates(self.session(),m[1])})
             if path=='/api/subscriptions/options':
                 self.session();return self.send_json(self.app.rss.options(q.get('work_id',''),q.get('bangumi_id')))
             if path=='/api/subscriptions/search':
@@ -249,10 +305,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.session(admin=True);return self.send_json(self.app.metadata.status())
             if path=='/api/settings/updates':
                 self.session(admin=True);return self.send_json(self.app.updates.status())
+            if path=='/api/settings/naming':
+                self.session(admin=True)
+                raw=self.app.store.setting('naming_template','{}')
+                try:config=naming_templates.validate(json.loads(raw))
+                except (TypeError,ValueError,AppError):config=naming_templates.validate({})
+                return self.send_json({'config':config})
             if path=='/api/settings/logs':
                 self.session(admin=True);return self.send_json(self.app.diagnostics.logs(q.get('level',''),q.get('limit','50')))
             if path=='/api/settings/diagnostics':
                 self.session(admin=True);return self.send_json(self.app.diagnostics.report())
+            if path=='/api/settings/notifications':
+                self.session(admin=True);return self.send_json(self.app.notifications.status())
+            if path=='/api/settings/notifications/inbox':
+                self.session(admin=True);return self.send_json(self.app.notifications.inbox())
+            if path=='/api/settings/media':
+                self.session(admin=True);return self.send_json({**self.app.media.status(),'nfo_enabled':self.app.store.setting('nfo_enabled','0')=='1',
+                    'strm_origin':self.app.store.setting('strm_origin','')})
+            if path=='/api/strm':
+                user=self.session()
+                transfer=q.get('transfer_id','')
+                return self.send_json({'enabled':bool(self.app.store.setting('strm_origin')),
+                    'items':[{'id':r['id'],'name':Path(r['target_path']).name,'transfer_id':r['transfer_id'],'status':r['status']}
+                             for r in self.app.strm.inventory(user['id'],transfer) if r['status'] in {'ACTIVE','REVOKED'}]})
+            m=re.fullmatch(r'/api/settings/media/([^/]+)/libraries',path)
+            if m:
+                self.session(admin=True);return self.send_json({'libraries':self.app.media.libraries(m[1])})
+            m=re.fullmatch(r'/api/strm/([^/]+)',path)
+            if m:return self.send_strm(m[1])
             if path=='/api/admin/users':
                 self.session(admin=True);rows=self.app.store.all('SELECT * FROM users ORDER BY id')
                 return self.send_json({'users':[public_user(x) for x in rows]})
@@ -299,6 +379,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path.startswith('/api/auth/') and path not in ('/api/auth/logout','/api/auth/password/change'):
                 raise AppError('ROUTE_REMOVED','请使用本地账号登录',410)
             user=self.session(csrf=True)
+            if path=='/api/subscriptions/calendar':
+                return self.send_json(self.app.calendar.set_timezone(user,data.get('timezone')))
             if path=='/api/auth/logout':
                 self.app.auth.logout(self.session_token());return self.send_json({'success':True},cookie=self.cookie('',True))
             if path=='/api/auth/password/change':
@@ -323,6 +405,38 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send_json(result)
             if path=='/api/settings/feedback':
                 self.session(admin=True);return self.send_json(self.app.diagnostics.feedback(data))
+            if path=='/api/settings/notifications':
+                self.session(admin=True,csrf=True);return self.send_json(self.app.notifications.configure(data))
+            if path=='/api/settings/notifications/test':
+                self.session(admin=True,csrf=True);return self.send_json(self.app.notifications.test(data.get('channel')))
+            if path=='/api/settings/notifications/read':
+                self.session(admin=True,csrf=True);return self.send_json(self.app.notifications.mark_read(data.get('id','')))
+            if path=='/api/settings/notifications/retry':
+                self.session(admin=True,csrf=True);return self.send_json(self.app.notifications.retry(data.get('id'),data.get('channel')))
+            if path=='/api/settings/media':
+                self.session(admin=True)
+                if set(data)=={'nfo_enabled'} and type(data['nfo_enabled']) is bool:
+                    self.app.store.set_setting('nfo_enabled','1' if data['nfo_enabled'] else '0')
+                    return self.send_json({'nfo_enabled':data['nfo_enabled']})
+                if set(data)=={'strm_origin'} and isinstance(data['strm_origin'],str):
+                    value=media_url(data['strm_origin']) if data['strm_origin'].strip() else ''
+                    if value and urllib.parse.urlsplit(value).path:
+                        raise AppError('INVALID_STRM_ORIGIN','请输入不含路径的播放地址')
+                    previous=self.app.store.setting('strm_bound_origin','')
+                    if value and previous and value!=previous and self.app.store.one("SELECT 1 FROM strm_items WHERE status IN ('ACTIVE','WRITING') LIMIT 1"):
+                        raise AppError('STRM_ORIGIN_IN_USE','现有 STRM 正在使用原地址',409)
+                    with self.app.workflow.connection_lock,self.app.store.transaction() as db:
+                        db.execute("INSERT OR REPLACE INTO settings VALUES('strm_origin',?)",(value,))
+                        if value:db.execute("INSERT OR REPLACE INTO settings VALUES('strm_bound_origin',?)",(value,))
+                    return self.send_json({'strm_origin':value})
+                return self.send_json(self.app.media.configure(data.get('id'),data))
+            m=re.fullmatch(r'/api/settings/media/([^/]+)/(check|retry)',path)
+            if m:
+                self.session(admin=True)
+                return self.send_json(self.app.media.check(m[1]) if m[2]=='check' else self.app.media.retry_failed(m[1]))
+            m=re.fullmatch(r'/api/settings/media/([^/]+)/refresh',path)
+            if m:
+                self.session(admin=True);return self.send_json(self.app.media.refresh_selected(m[1]),202)
             if path=='/api/settings/metadata':
                 self.session(admin=True)
                 if set(data)-{'tmdb_credential','clear_tmdb'}:raise AppError('INVALID_METADATA_FIELDS','设置无效')
@@ -333,12 +447,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.session(admin=True);return self.send_json(self.app.workflow.configure_alist(data))
             if path=='/api/settings/following':
                 self.session(admin=True);return self.send_json(self.app.rss.configure(data))
+            if path=='/api/settings/following/apply':
+                self.session(admin=True);return self.send_json(self.app.rss.apply_globals(user,data))
             if path=='/api/settings/updates':
                 self.session(admin=True)
                 if 'action' in data:
                     if set(data)!={'action'}:raise AppError('INVALID_UPDATE','更新操作无效')
                     return self.send_json(self.app.updates.run(data['action']),202)
                 return self.send_json(self.app.updates.configure(data))
+            if path=='/api/settings/naming':
+                self.session(admin=True)
+                config=naming_templates.validate(data)
+                naming_templates.preview(config)
+                self.app.store.set_setting('naming_template',json.dumps(config,ensure_ascii=False,separators=(',',':')))
+                return self.send_json({'config':config})
+            if path=='/api/settings/naming/preview':
+                self.session(admin=True)
+                config=naming_templates.validate(data.get('config') or {})
+                return self.send_json(naming_templates.preview(config))
             if path=='/api/library/actions':
                 return self.send_json(self.app.batch.action(user,data),202 if 'digest' in data else 200)
             if path=='/api/transfers/import':
@@ -353,6 +479,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     try:tasks.append(self.app.library.enqueue(user,tid,{}))
                     except AppError as error:failed.append({'transfer_id':tid,'code':error.code,'message':error.message})
                 return self.send_json({'tasks':tasks,'failed':failed},202)
+            m=re.fullmatch(r'/api/transfers/([a-f0-9]{32})/strm',path)
+            if m:
+                with self.app.workflow.connection_lock:
+                    return self.send_json(self.create_cloud_strm(user,m[1],data),201)
+            m=re.fullmatch(r'/api/strm/([a-f0-9]{32})/revoke',path)
+            if m:
+                with self.app.workflow.connection_lock:return self.send_json(self.app.strm.revoke(m[1],user['id']))
             if path=='/api/library/resources':
                 if set(data)-{'mikan_id','release_ids','rules'}:raise AppError('INVALID_RELEASES','下载参数无效')
                 result=self.app.batch.selected(user,data.get('mikan_id'),data.get('release_ids'),data.get('rules'),destination='vps')
@@ -384,6 +517,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 else:self.app.workflow.poll(m[1],True);task=self.app.workflow.get(user,m[1])
                 return self.send_json({'task':task})
             if path=='/api/subscriptions':return self.send_json(self.app.rss.create(user,data),201)
+            if path=='/api/subscriptions/aggregate':return self.send_json(self.app.rss.aggregate_create(user,data),201)
+            m=re.fullmatch(r'/api/subscriptions/aggregate/([a-f0-9]{32})/(preview|confirm)',path)
+            if m:
+                if m[2]=='preview':return self.send_json(self.app.rss.aggregate_discover(user,m[1]))
+                if set(data)-{'item_keys'}:raise AppError('INVALID_FEED','聚合 RSS 确认参数无效')
+                return self.send_json(self.app.rss.aggregate_confirm(user,m[1],data.get('item_keys')))
+            m=re.fullmatch(r'/api/subscriptions/aggregate/([a-f0-9]{32})(?:/(discover))?',path)
+            if m:
+                if m[2]:return self.send_json(self.app.rss.aggregate_update(user,m[1],{'discover':True}))
+                return self.send_json(self.app.rss.aggregate_update(user,m[1],data))
             if path=='/api/subscriptions/tmdb':return self.send_json(self.app.tracking_catalog.choose(data))
             if path=='/api/subscriptions/options':
                 return self.send_json(self.app.rss.configuration(user,data))
@@ -413,6 +556,54 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (BrokenPipeError,ConnectionError):self.close_connection=True
         except Exception:self.send_json({'error':'服务暂时无法处理请求','code':'INTERNAL_ERROR'},500)
 
+    def create_cloud_strm(self,user,transfer_id,data):
+        if not isinstance(data,dict) or set(data)-{'file_ids'}:
+            raise AppError('INVALID_STRM_REQUEST','STRM 请求无效')
+        task=self.app.workflow.authorize(user,transfer_id)
+        if task['state']!='FILES_READY':raise AppError('FILES_NOT_READY','转存完成后可生成 STRM',409)
+        origin=self.app.store.setting('strm_origin','')
+        if not origin:raise AppError('STRM_DISABLED','请在设置中填写 STRM 播放地址',409)
+        if self.app.store.setting('update_maintenance')=='1':raise AppError('UPDATE_IN_PROGRESS','更新中，请稍后再试',503)
+        _,pan=self.app.workflow.scope(task)
+        rows=self.app.store.all('SELECT * FROM transfer_files WHERE transfer_id=? ORDER BY name',(transfer_id,))
+        requested=data.get('file_ids')
+        if requested is not None and (not isinstance(requested,list) or not 1<=len(requested)<=100
+                or any(not isinstance(fid,str) or not re.fullmatch('[a-f0-9]{32}',fid) for fid in requested)):
+            raise AppError('INVALID_STRM_REQUEST','请选择有效文件')
+        wanted={str(value) for value in requested} if requested is not None else None
+        layout=self.app.layout.row(transfer_id) if self.app.layout else None
+        if not layout or layout['status']!='PUBLISHED' or not layout.get('series_name'):
+            raise AppError('STRM_LAYOUT_NOT_READY','请先完成云端整理后生成 STRM',409)
+        relative=self.app.library._safe_name(layout.get('target_path') or layout['series_name'])
+        base=self.app.library.root/'.strm'/relative
+        rows=[item for item in rows if (wanted is None or item['id'] in wanted)
+              and Path(item['name']).suffix.lower() in {'.mkv','.mp4','.avi','.mov','.webm','.ts','.m2ts','.flv','.wmv'}]
+        if wanted is not None and wanted!={item['id'] for item in rows}:
+            raise AppError('INVALID_STRM_REQUEST','所选视频已变化，请刷新')
+        if len(rows)>100:raise AppError('INVALID_STRM_REQUEST','一次最多选择 100 个视频')
+        result=[]
+        for item in rows:
+            target=base/Path(item['name']).name
+            self.app.layout.check_file(task,pan,item,layout)
+            result.append(self.app.strm.create_cloud(transfer_id,item['id'],user['id'],target,item['name'],item['size'],base_url=origin))
+        if not result:raise AppError('STRM_FILES_NOT_FOUND','没有可生成 STRM 的视频文件',409)
+        from .notifications import emit
+        for item in result:
+            emit(self.app.store,'strm_ready',item['id'])
+        try:
+            records=self.app.strm.inventory(user['id'],transfer_id)
+            self.app.media.enqueue_paths('strm:'+transfer_id,[r['target_path'] for r in records if r['status']=='ACTIVE'])
+        except (AppError,OSError):
+            self.app.store.log('warning','library','TASK_ERROR',transfer_id,code='MEDIA_QUEUE_FAILED')
+        return {'transfer_id':transfer_id,'items':result,'mode':'cloud'}
+
+    def send_strm(self,token):
+        if not self.app.store.setting('strm_origin',''):raise AppError('STRM_DISABLED','STRM 已停用',404)
+        record=self.app.strm.resolve(token)
+        user=self.app.store.one('SELECT id,is_admin FROM users WHERE id=? AND disabled=0',(record['owner_user_id'],))
+        if not user:raise AppError('STRM_NOT_FOUND','STRM 文件不可用',404)
+        self.send_download(user,record['transfer_id'],record['file_id'],inline=True,expected_size=record['size'])
+
     def send_static(self,path):
         if '..' in path.split('/') or '\\' in path or '\0' in path:raise AppError('NOT_FOUND','页面不存在',404)
         root=self.app.config.root
@@ -440,18 +631,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Length',str(len(raw)));self.end_headers()
         if self.command!='HEAD':self.wfile.write(raw)
 
-    def send_download(self,user,tid,fid):
+    def send_download(self,user,tid,fid,inline=False,expected_size=None):
         range_header=self.headers.get('Range')
-        if range_header and not re.fullmatch(r'bytes=\d*-\d*',range_header):raise AppError('INVALID_RANGE','仅支持单段字节范围',416)
-        f,upstream=self.app.workflow.download(user,tid,fid,range_header)
+        requested=re.fullmatch(r'bytes=(\d{0,19})-(\d{0,19})',range_header) if range_header else None
+        if range_header and (not requested or not (requested[1] or requested[2])):raise AppError('INVALID_RANGE','仅支持单段字节范围',416)
+        try:f,upstream=self.app.workflow.download(user,tid,fid,range_header)
+        except AppError as error:
+            if not inline or error.code not in {'UPSTREAM_UNAVAILABLE','UPSTREAM_HTTP_ERROR'}:raise
+            f,upstream=self.app.workflow.download(user,tid,fid,range_header)
         completed=False;total=0
         try:
+            if expected_size is not None and int(f['size'])!=expected_size:
+                raise AppError('STRM_NOT_FOUND','STRM 文件已变化',404)
             status=upstream.status
             if status not in (200,206):raise AppError('DOWNLOAD_UPSTREAM_FAILED','Alist 未返回可下载文件',502)
+            if inline and requested:
+                content_range=re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)',upstream.headers.get('Content-Range',''))
+                start=int(requested[1]) if requested[1] else max(0,expected_size-int(requested[2]))
+                end=min(expected_size-1,int(requested[2])) if requested[1] and requested[2] else expected_size-1
+                if status!=206 or not content_range or tuple(map(int,content_range.groups()))!=(start,end,expected_size):
+                    raise AppError('STRM_RANGE_UNAVAILABLE','上游未返回所需播放范围',502)
             self.send_response(status);self.headers_common()
             self.send_header('Content-Type',upstream.headers.get('Content-Type') or 'application/octet-stream')
             name=Path(f['name']).name.replace('\\','_').replace('\r','').replace('\n','')
-            self.send_header('Content-Disposition',"attachment; filename*=UTF-8''"+urllib.parse.quote(name,safe=''))
+            disposition='inline' if inline else 'attachment'
+            self.send_header('Content-Disposition',disposition+"; filename*=UTF-8''"+urllib.parse.quote(name,safe=''))
             length=upstream.headers.get('Content-Length')
             if length and length.isdigit():self.send_header('Content-Length',length)
             else:self.send_header('Connection','close');self.close_connection=True
@@ -463,7 +667,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (BrokenPipeError,ConnectionResetError,OSError):self.close_connection=True
         finally:
             upstream.close()
-            if self.command!='HEAD':
+            if self.command!='HEAD' and not inline:
                 if completed:
                     with self.app.store.transaction() as c:c.execute('UPDATE transfer_files SET downloads=downloads+1 WHERE id=?',(fid,))
                 self.app.store.event(tid,'DOWNLOAD_STREAM_FINISHED' if completed else 'DOWNLOAD_STREAM_INTERRUPTED',f'Alist 下载流已发送 {total} 字节')

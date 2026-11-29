@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import time
 from cryptography.fernet import Fernet, InvalidToken
 
 from .errors import AppError
+from .notifications import SCHEMA as NOTIFICATION_SCHEMA
 
 
 SCHEMA = '''
@@ -49,6 +51,9 @@ CREATE TABLE IF NOT EXISTS transfer_files (
  id TEXT PRIMARY KEY, transfer_id TEXT NOT NULL REFERENCES transfers(id),
  path TEXT NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL, downloads INTEGER NOT NULL DEFAULT 0,
  UNIQUE(transfer_id,path));
+CREATE TABLE IF NOT EXISTS transfer_episode_numbers (
+ file_id TEXT PRIMARY KEY REFERENCES transfer_files(id) ON DELETE CASCADE,
+ season INTEGER NOT NULL, episodes TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS subscriptions (
  id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), work_id TEXT NOT NULL,
  bangumi_id TEXT NOT NULL, subgroup_id TEXT NOT NULL, title TEXT NOT NULL,
@@ -89,6 +94,7 @@ CREATE TABLE IF NOT EXISTS subscription_releases (
  subscription_id TEXT NOT NULL REFERENCES subscriptions(id),item_key TEXT NOT NULL,payload TEXT NOT NULL,
  status TEXT NOT NULL,reason TEXT NOT NULL DEFAULT '',transfer_id TEXT,first_seen REAL NOT NULL,updated_at REAL NOT NULL,
  PRIMARY KEY(subscription_id,item_key));
+CREATE INDEX IF NOT EXISTS subscription_releases_pending ON subscription_releases(subscription_id,status,first_seen);
 CREATE TABLE IF NOT EXISTS subscription_claims (
  user_id INTEGER NOT NULL REFERENCES users(id),episode_key TEXT NOT NULL,
  subscription_id TEXT NOT NULL,item_key TEXT NOT NULL,transfer_id TEXT,
@@ -105,6 +111,22 @@ CREATE TABLE IF NOT EXISTS following_downloads (
  revision INTEGER NOT NULL, submitted INTEGER NOT NULL DEFAULT 0, next_retry REAL NOT NULL DEFAULT 0,
  PRIMARY KEY(subscription_id,transfer_id));
 CREATE INDEX IF NOT EXISTS following_download_pending ON following_downloads(submitted,next_retry);
+CREATE TABLE IF NOT EXISTS aggregate_feeds (
+ id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), title TEXT NOT NULL,
+ source_encrypted TEXT NOT NULL, source_key TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1,
+ revision INTEGER NOT NULL DEFAULT 1, last_polled REAL NOT NULL DEFAULT 0,
+ last_error TEXT, created_at REAL NOT NULL,
+ UNIQUE(user_id,source_key));
+CREATE TABLE IF NOT EXISTS aggregate_blocks (
+ user_id INTEGER NOT NULL REFERENCES users(id), aggregate_id TEXT NOT NULL REFERENCES aggregate_feeds(id),
+ scope_key TEXT NOT NULL, group_id TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL,
+ PRIMARY KEY(user_id,aggregate_id,scope_key,group_id));
+CREATE TABLE IF NOT EXISTS aggregate_candidates (
+ aggregate_id TEXT NOT NULL REFERENCES aggregate_feeds(id) ON DELETE CASCADE,
+ item_key TEXT NOT NULL, payload TEXT NOT NULL, scope_key TEXT NOT NULL DEFAULT '',
+ group_id TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending', reason TEXT NOT NULL DEFAULT '',
+ created_at REAL NOT NULL, updated_at REAL NOT NULL,
+ PRIMARY KEY(aggregate_id,item_key));
 CREATE TABLE IF NOT EXISTS rename_operations (
  transfer_id TEXT NOT NULL REFERENCES transfers(id),file_id TEXT NOT NULL,old_path TEXT NOT NULL,new_path TEXT NOT NULL,
  size INTEGER NOT NULL,status TEXT NOT NULL,updated_at REAL NOT NULL,remote_id TEXT NOT NULL,parent_cid TEXT NOT NULL,
@@ -127,10 +149,14 @@ class Store:
                 pass
         self.fernet = Fernet(key_file.read_bytes().strip())
         with contextlib.closing(self.connect()) as c:
-            c.executescript(SCHEMA)
+            c.executescript(SCHEMA + NOTIFICATION_SCHEMA)
+            aggregate_columns={r['name'] for r in c.execute('PRAGMA table_info(aggregate_feeds)')}
+            if 'auto_confirm' not in aggregate_columns:c.execute('ALTER TABLE aggregate_feeds ADD COLUMN auto_confirm INTEGER NOT NULL DEFAULT 0')
+            if 'source_key' not in aggregate_columns:c.execute("ALTER TABLE aggregate_feeds ADD COLUMN source_key TEXT NOT NULL DEFAULT ''")
             columns={r['name'] for r in c.execute('PRAGMA table_info(subscriptions)')}
-            for name,definition in [('rules_json',"TEXT NOT NULL DEFAULT '{}'"),('source_encrypted',"TEXT NOT NULL DEFAULT ''"),('source_kind',"TEXT NOT NULL DEFAULT 'bangumi'"),('revision','INTEGER NOT NULL DEFAULT 1'),('removed','INTEGER NOT NULL DEFAULT 0'),('scope_key',"TEXT NOT NULL DEFAULT ''"),('accept_after','REAL NOT NULL DEFAULT 0')]:
+            for name,definition in [('rules_json',"TEXT NOT NULL DEFAULT '{}'"),('source_encrypted',"TEXT NOT NULL DEFAULT ''"),('source_kind',"TEXT NOT NULL DEFAULT 'bangumi'"),('revision','INTEGER NOT NULL DEFAULT 1'),('removed','INTEGER NOT NULL DEFAULT 0'),('scope_key',"TEXT NOT NULL DEFAULT ''"),('accept_after',"REAL NOT NULL DEFAULT 0"),('lifecycle',"TEXT NOT NULL DEFAULT 'following'"),('global_opt_in','INTEGER NOT NULL DEFAULT 0')]:
                 if name not in columns:c.execute('ALTER TABLE subscriptions ADD COLUMN '+name+' '+definition)
+            if 'global_baseline' not in columns:c.execute("ALTER TABLE subscriptions ADD COLUMN global_baseline TEXT NOT NULL DEFAULT '{}' ")
             download_columns={r['name'] for r in c.execute('PRAGMA table_info(following_downloads)')}
             if 'episodes_json' not in download_columns:c.execute("ALTER TABLE following_downloads ADD COLUMN episodes_json TEXT NOT NULL DEFAULT '[]'")
             rename_columns={r['name'] for r in c.execute('PRAGMA table_info(rename_operations)')}

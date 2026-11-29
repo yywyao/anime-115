@@ -92,7 +92,7 @@ class Workflow:
                               ('verified_115_fingerprint',hashlib.sha256(cookie.encode()).hexdigest())]:
                 db.execute('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,value))
             expired=db.execute("SELECT value FROM settings WHERE key='connection_error_code'").fetchone()
-            db.execute("DELETE FROM settings WHERE key='cookie_error'")
+            db.execute("DELETE FROM settings WHERE key IN ('cookie_error','cookie_error_code')")
             if expired and expired['value']=='COOKIE_EXPIRED':db.execute("DELETE FROM settings WHERE key IN ('connection_error','connection_error_code')")
         return prior,pan,identity,cookie
 
@@ -102,7 +102,7 @@ class Workflow:
         with self.connection_lock:
             try:self._verify_cookie(cookie,cookie_source)
             except AppError as error:
-                self.store.set_setting('cookie_error',error.message);raise
+                self.store.set_setting('cookie_error',error.message);self.store.set_setting('cookie_error_code',error.code);raise
             self.store.set_setting('connection_directory_pending','1')
             with self.store.transaction() as db:db.execute('UPDATE binding SET ready=0 WHERE id=1')
             return self.connection_status()
@@ -178,7 +178,7 @@ class Workflow:
         self.alist.list_files(mount)
         with self.store.transaction() as c:
             c.execute('UPDATE binding SET storage_id=?,ready=1,updated_at=? WHERE id=1',(sid,time.time()))
-            c.execute("DELETE FROM settings WHERE key IN ('pending_115_cookie','connection_error','connection_error_code','connection_directory_pending','cookie_error')")
+            c.execute("DELETE FROM settings WHERE key IN ('pending_115_cookie','connection_error','connection_error_code','connection_directory_pending','cookie_error','cookie_error_code')")
             c.execute("INSERT INTO settings VALUES('cloud_directory_version','2') ON CONFLICT(key) DO UPDATE SET value=excluded.value")
         return self.connection_status()
 

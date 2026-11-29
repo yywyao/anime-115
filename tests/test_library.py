@@ -74,6 +74,31 @@ class LibraryTests(unittest.TestCase):
         self.workflow.contents['f1']=b'one';second=self.library.enqueue(self.user,'transfer-1',{'mikan_id':'236','file_ids':['f1']})
         self.assertEqual(second['task_id'],first['task_id']);self.assertEqual(second['status'],'queued');self.assertEqual(self.library.run(first['task_id'])['status'],'complete')
 
+    def test_network_interruption_resumes_only_unfinished_files(self):
+        class InterruptedStream(Stream):
+            def read(self,*args):raise ConnectionResetError
+        task=self.library.enqueue(self.user,'transfer-1',{'mikan_id':'236','file_ids':['f1','f2']})
+        original=self.workflow.download
+        attempts=[]
+        fail={'f2'}
+        def stream(user,tid,fid):
+            attempts.append(fid)
+            file,response=original(user,tid,fid)
+            if fid in fail:
+                fail.remove(fid);response.close()
+                return file,InterruptedStream()
+            return file,response
+        self.workflow.download=stream
+        interrupted=self.library.run(task['task_id'])
+        self.assertEqual(interrupted['status'],'queued')
+        self.assertEqual(self.library.tick(),[])
+        self.assertEqual(self.store.one('SELECT retry_count FROM library_tasks')['retry_count'],1)
+        with self.store.transaction() as db:db.execute('UPDATE library_tasks SET lease_until=0')
+        restarted=Library(Store(self.store.data),self.workflow,catalog=Catalog())
+        self.assertEqual(restarted.tick()[0]['status'],'complete')
+        self.assertEqual(attempts.count('f1'),1)
+        self.assertEqual(attempts.count('f2'),2)
+
     def test_completed_task_accepts_incremental_file_ids_without_new_task(self):
         first=self.library.enqueue(self.user,'transfer-1',{'mikan_id':'236','file_ids':['f1']})
         self.assertEqual(self.library.run(first['task_id'])['status'],'complete')

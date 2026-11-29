@@ -15,6 +15,7 @@ import urllib.request
 from .config import Config
 from .errors import AppError
 from .store import Store
+from .notifications import emit
 from .updater import Updates,atomic_json,read_json
 
 
@@ -96,6 +97,7 @@ class Supervisor:
         atomic_json(self.home/'current.json',self.current)
         (self.home/'activation.json').unlink(missing_ok=True);(self.home/'request.json').unlink(missing_ok=True)
         self.status(phase='rolled_back',error='更新中断，已恢复原版本')
+        emit(self.store,'update_rolled_back',interrupted['backup'])
 
     def activate(self,request):
         previous=dict(self.current);rollback=request.get('kind')=='rollback'
@@ -118,6 +120,7 @@ class Supervisor:
             (self.home/'activation.json').unlink(missing_ok=True)
             self.store.set_setting('update_maintenance','0');self.control(active=True)
             self.status(phase='current',available=False,error=None,staged=None)
+            emit(self.store,'update_rolled_back' if rollback else 'update_applied',backup.name)
         except Exception:
             if not self.stop_child():
                 self.status(phase='waiting',error='等待更新进程退出');return False
@@ -126,6 +129,7 @@ class Supervisor:
             self.store.set_setting('update_maintenance','0');self.spawn(previous['version'])
             if self.await_health():self.control(active=True)
             self.status(phase='rolled_back',error='新版本启动失败，已恢复原版本')
+            emit(self.store,'update_rolled_back',backup.name)
         (self.home/'request.json').unlink(missing_ok=True);return True
 
     def run(self):
@@ -145,6 +149,7 @@ class Supervisor:
                     try:self.activate(request)
                     except AppError as error:
                         self.status(phase='error',error=error.message);(self.home/'request.json').unlink(missing_ok=True)
+                        emit(self.store,'update_failed',str(request.get('version'))+':'+error.code)
                         self.store.set_setting('update_maintenance','0');self.control(active=True)
                 elif self.child.poll() is not None:
                     self.spawn(self.current['version'])

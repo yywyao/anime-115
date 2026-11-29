@@ -14,7 +14,7 @@ export function FollowModal({work={},subscription,initialGroups=[],initialRules:
  const [url,setUrl]=useState(''),[useUrl,setUseUrl]=useState(false),[options,setOptions]=useState(null),[allGroups,setAllGroups]=useState([]);
  const [rule,setRule]=useState(()=>({...initialRules,...(subscription?.rules||inherited),...(!subscription&&initialGroups.length?{group_ids:initialGroups}:{}),...(initialGroup!=='0'?{group_ids:[initialGroup]}:{})}));
  const [preview,setPreview]=useState(null),[history,setHistory]=useState(null),[includeExisting,setIncludeExisting]=useState(false);
- const [busy,setBusy]=useState(''),[error,setError]=useState(''),[login,setLogin]=useState(false),[tmdb,setTmdb]=useState(false),sequence=useRef(0);
+ const [busy,setBusy]=useState(''),[error,setError]=useState(''),[login,setLogin]=useState(false),[tmdb,setTmdb]=useState(false),sequence=useRef(0),ruleTouched=useRef(false);
  const ident=workId(selected),fixedGroup=String(options?.source_subgroup_id||initialGroup||'0');
  const data=()=>({work_id:ident||undefined,provider,...(initialGroup!=='0'?{subgroup_id:initialGroup}:{}),...(useUrl&&url?{rss_url:url}:{}),rules:rule,include_existing:includeExisting});
  function fail(e){setError(e.message);setLogin(e.status===401);}
@@ -25,7 +25,7 @@ export function FollowModal({work={},subscription,initialGroups=[],initialRules:
   const c=new AbortController();let active=true;setBusy('options');setError('');
   const timer=setTimeout(async()=>{try{
    const result=subscription?await api(`/subscriptions/${subscription.id}/options`,{signal:c.signal}):await api('/subscriptions/options',{method:'POST',body:JSON.stringify(data()),signal:c.signal});
-   if(active){setOptions(result);if(!ident&&result.work_id)setSelected(result.work);
+   if(active){setOptions(result);if(!ident&&result.work_id)setSelected(result.work);if(!subscription&&!ruleTouched.current&&result.global_rules)setRule(()=>({...initialRules,...result.global_rules,...inherited,...(initialGroups.length?{group_ids:initialGroups}:{}),...(initialGroup!=='0'?{group_ids:[initialGroup]}:{})}));
     const season=result.work?.tmdb_season??null;setRule(r=>({...r,season,group_ids:result.source_subgroup_id&&result.source_subgroup_id!=='0'?[result.source_subgroup_id]:r.group_ids}));}
   }catch(e){if(active&&e.name!=='AbortError')fail(e);}finally{if(active)setBusy('');}},200);
   return()=>{active=false;clearTimeout(timer);c.abort();};
@@ -57,7 +57,7 @@ export function FollowModal({work={},subscription,initialGroups=[],initialRules:
   {!subscription&&<><div className="m115-form"><label>来源<select aria-label="来源" value={provider} onChange={e=>{setProvider(e.target.value);setUseUrl(false);setRule(r=>({...r,group_ids:[]}));}}>{Object.entries(providers).map(([key,name])=><option key={key} value={key}>{name}</option>)}</select></label></div><details className="m115-feed-link" onToggle={e=>setUseUrl(e.currentTarget.open)}><summary>使用 RSS 链接</summary><label>RSS 或搜索链接<input type="url" value={url} onChange={e=>setUrl(e.target.value)} autoComplete="off" spellCheck="false" placeholder="https://…"/></label></details></>}
   {options?.work_required&&<Notice>请选择对应动漫</Notice>}
   {options&&!options.source_required&&!options.work_required&&<>
-   <RulesEditor value={rule} onChange={setRule} groups={options.groups||[]} allGroups={provider==='mikan'?allGroups:[]} fixedGroupId={fixedGroup!=='0'?fixedGroup:null}/>
+   <RulesEditor value={rule} onChange={v=>{ruleTouched.current=true;setRule(v)}} groups={options.groups||[]} allGroups={provider==='mikan'?allGroups:[]} fixedGroupId={fixedGroup!=='0'?fixedGroup:null}/>
    {!subscription&&<label className="m115-checkbox"><input type="checkbox" checked={includeExisting} onChange={e=>setIncludeExisting(e.target.checked)}/>同时收集现有剧集</label>}
   </>}
   {!!busy&&<Notice>{busy==='preview'?'匹配中…':'加载中…'}</Notice>}

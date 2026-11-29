@@ -18,6 +18,7 @@ BRANCH='main'
 API='https://api.github.com/repos/'+REPOSITORY
 RAW='https://raw.githubusercontent.com/'+REPOSITORY
 REQUIRED={'run.py','requirements.txt','mikan115/server.py','mikan115/supervisor.py','static/mikan115-ui.js','static/assets/mikan115-app.js','templates/index.html','seed/catalog.sqlite'}
+AUTOMATION_STORAGE_VERSION=1
 
 
 def atomic_json(path,value):
@@ -103,6 +104,19 @@ class Updates:
             'auto_check':self.store.setting('update_auto_check','1')=='1','auto_update':self.store.setting('update_auto_apply','0')=='1'}
 
     def layout_compatible(self,root):
+        # Saved automation configuration and queued media outputs need their
+        # corresponding handlers after a manual rollback.
+        active=any(self.store.setting(key) for key in ('naming_template','rss_global_rules','notification_configuration'))
+        for table in ('aggregate_feeds','media_servers','strm_items'):
+            if not active and self.store.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)):
+                active=bool(self.store.one(f'SELECT 1 FROM {table} LIMIT 1'))
+        if active:
+            if root is None:return False
+            try:source=ast.parse((Path(root)/'mikan115/updater.py').read_bytes())
+            except (OSError,SyntaxError):return False
+            compatible=any(isinstance(node,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='AUTOMATION_STORAGE_VERSION' for t in node.targets)
+                           and isinstance(node.value,ast.Constant) and node.value.value==AUTOMATION_STORAGE_VERSION for node in source.body)
+            if not compatible:return False
         binding=self.store.binding(False)
         if not ((binding and binding['root_name']=='anime') or self.store.setting('cloud_directory_version')=='2' or self.store.setting('library_directory_version','').startswith('anime:')):return True
         if root is None:return False

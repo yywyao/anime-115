@@ -163,6 +163,8 @@ Docker 部署的应用数据位于 `runtime/app`，其中 `library` 存放下载
 
 ## 技术参考
 
+自动化设置、媒体路径映射和 STRM 使用见 [追番、媒体库与通知](automation.md)。
+
 - [AList v3.66.0](https://github.com/AlistGo/alist/tree/v3.66.0)
 - [AList 115 驱动](https://github.com/AlistGo/alist/tree/v3.66.0/drivers/115)
 - [AList 115 云下载实现](https://github.com/AlistGo/alist/blob/v3.66.0/internal/offline_download/115/client.go)

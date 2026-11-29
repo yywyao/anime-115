@@ -239,14 +239,23 @@ class Catalog:
             except Exception:self.sync_result(key,{'status':'retry'},3600,True)
             return year,season
 
-    def work(self,ident):
+    def local_work(self,ident):
+        """Resolve an exact ID from the local catalog without a provider request."""
         ident=str(ident)
         rows=self.seed_rows('WHERE id=?',(ident,),1)
-        if rows:return self.present_detail(self.decorate(rows[0],lookup=False))
+        if rows:return self.decorate(rows[0],lookup=False)
         if ident.startswith('mikan:'):ident=ident.split(':',1)[1]
         if ident.isdigit():
             known=self.mikan_work(self.seed_rows('WHERE mikan_id=?',(ident,)))
-            if known:return self.present_detail(self.decorate(known,lookup=False))
+            if known:return self.decorate(known,lookup=False)
+        return None
+
+    def work(self,ident):
+        known=self.local_work(ident)
+        if known:return self.present_detail(known)
+        ident=str(ident)
+        if ident.startswith('mikan:'):ident=ident.split(':',1)[1]
+        if ident.isdigit():
             work=self.mikan_detail(ident)
             if self._references:work=self._references.enrich(work)
             return self.present_detail(work)

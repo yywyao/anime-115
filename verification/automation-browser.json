@@ -1,0 +1,16 @@
+{
+  "environment": "Chromium, browser connected only to an isolated local fixture application",
+  "desktop_viewport": [1440, 900],
+  "mobile_viewport": [390, 844],
+  "passed_on_both_viewports": [
+    "Saved inbox notifications, sent a test notification and marked it read",
+    "Previewed a standard Chinese series filename",
+    "Settings fit viewport",
+    "Calendar uses the supplied weekday and applies a user timezone",
+    "Calendar opens the missing-episode dialog with the correct VPS destination",
+    "Escape closes dialog",
+    "Following page fits viewport"
+  ],
+  "page_errors": 0,
+  "real_provider_access": false
+}

@@ -1,5 +1,7 @@
 import {api,post} from './api.js';
 import {Modal} from './components.jsx';
+import {NotificationSettings} from './notification-settings.jsx';
+import {NamingSettings} from './naming-settings.jsx';
 const R=()=>window.Mikan115Runtime.React;
 const levels={info:'信息',warning:'警告',error:'错误'};
 const components={transfer:'转存',naming:'改名',library:'下载',storage:'目录',rss:'追新',update:'更新',server:'服务',feedback:'反馈'};
@@ -14,7 +16,7 @@ export function SupportSettings(){
  async function refresh(){request.current?.abort();const controller=new AbortController();request.current=controller;setLogs([]);setBusy(true);setError('');try{const data=await api('/settings/logs?level='+level,{signal:controller.signal});if(!controller.signal.aborted)setLogs(data.logs);}catch(e){if(e.name!=='AbortError')setError(e.message);}finally{if(request.current===controller)setBusy(false);}}
  useEffect(()=>{refresh();return()=>request.current?.abort();},[level]);
  async function exportLogs(){setBusy(true);setError('');try{download(await api('/settings/diagnostics'),'anime-115-diagnostics.json');}catch(e){setError(e.message);}finally{setBusy(false);}}
- return <section className="m115-card m115-support">
+ return <><NotificationSettings/><NamingSettings/><section className="m115-card m115-support">
   <div className="m115-heading"><h2>日志与反馈</h2><button className="secondary-button" onClick={()=>setOpen(true)}>问题反馈</button></div>
   <div className="m115-support-tools"><label>级别<select aria-label="日志级别" value={level} onChange={e=>setLevel(e.target.value)}><option value="">全部</option>{Object.entries(levels).map(([key,name])=><option key={key} value={key}>{name}</option>)}</select></label><button className="secondary-button" disabled={busy} onClick={refresh}>刷新日志</button><button className="secondary-button" disabled={busy} onClick={exportLogs}>导出日志</button></div>
   {error&&<p className="m115-notice error" role="alert">{error}</p>}
@@ -23,7 +25,7 @@ export function SupportSettings(){
    {logs.map(log=><details key={log.id} className={'m115-log '+log.level}><summary><time dateTime={new Date(log.last_seen*1000).toISOString()}>{new Date(log.last_seen*1000).toLocaleString()}</time><span>{levels[log.level]} · {components[log.component]||'服务'}</span><strong>{log.message}</strong>{log.occurrences>1&&<span>×{log.occurrences}</span>}</summary><dl><div><dt>事件</dt><dd>{log.event}</dd></div>{log.task_id&&<div><dt>任务</dt><dd>{log.task_id}</dd></div>}{Object.entries(log.details).map(([key,value])=><div key={key}><dt>{({code:'错误码',stage:'阶段',files:'文件数',skipped:'待核对',status:'状态',source:'来源',route:'操作'})[key]||key}</dt><dd>{String(value)}</dd></div>)}</dl></details>)}
   </div>
   {open&&<Feedback close={()=>setOpen(false)}/>}
- </section>;
+ </section></>;
 }
 
 function Feedback({close}){

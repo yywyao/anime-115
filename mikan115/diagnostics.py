@@ -8,6 +8,7 @@ import time
 import urllib.parse
 
 from .errors import AppError
+from .notifications import KEY as NOTIFICATION_KEY, enqueue
 
 MESSAGES={
  'TASK_EVENT':'任务状态更新','TASK_STATE':'任务状态变化','TASK_ERROR':'任务处理失败',
@@ -37,21 +38,32 @@ def record(store,level,component,event,task_id,details):
         else:db.execute('INSERT INTO diagnostic_logs(created_at,last_seen,level,component,event,task_id,details) VALUES(?,?,?,?,?,?,?)',(now,now,level,component,event,task_id,encoded))
         db.execute('DELETE FROM diagnostic_logs WHERE last_seen<?',(now-14*86400,))
         db.execute('DELETE FROM diagnostic_logs WHERE id NOT IN (SELECT id FROM diagnostic_logs ORDER BY last_seen DESC,id DESC LIMIT 5000)')
+        code=safe.get('code')
+        notice=(
+            'cloud_ready' if event=='TASK_STATE' and safe.get('stage')=='FILES_READY' else
+            'episodes_missing' if event=='NAMING_REVIEW' and code=='BATCH_EPISODES_MISSING' else
+            'naming_failed' if event=='NAMING_REVIEW' else None
+        )
+        if notice:enqueue(store,db,notice,task_id)
 
 
 def known_secrets(store,config=None):
     values=[];binding=store.binding(False)
+    media=store.all("SELECT config_encrypted FROM media_servers") if store.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_servers'") else []
     for encrypted in [binding['cookie_encrypted'] if binding else '',store.setting('pending_115_cookie'),
-                      *[store.setting(k) for k in ('alist_connection','alist_credentials','sonarr_credentials','tmdb_credentials','native_alist_password','managed_preview_alist_password')]]:
+                      *[store.setting(k) for k in ('alist_connection','alist_credentials','sonarr_credentials','tmdb_credentials','native_alist_password','managed_preview_alist_password',NOTIFICATION_KEY)],
+                      *[row['config_encrypted'] for row in media]]:
         if not encrypted:continue
         try:text=store.decrypt(encrypted)
         except AppError:continue
         values.append(text)
         if 'UID=' in text:
             values.extend(part.split('=',1)[1].strip() for part in text.split(';') if '=' in part)
-        try:config=json.loads(text)
+        try:decoded=json.loads(text)
         except ValueError:continue
-        if isinstance(config,dict):values.extend(v for k,v in config.items() if k in {'password','token','api_key','cookie'} and isinstance(v,str))
+        if isinstance(decoded,dict):
+            for item in [decoded,*[v for v in decoded.values() if isinstance(v,dict)]]:
+                values.extend(v for k,v in item.items() if k in {'password','token','api_key','cookie','secret','chat_id','url'} and isinstance(v,str))
     values.append(store.setting('setup_token') or '')
     if config:values.extend(str(getattr(config,k,'') or '') for k in ('setup_token','alist_password','sonarr_api_key'))
     return sorted({v for v in values if len(v)>=6},key=len,reverse=True)

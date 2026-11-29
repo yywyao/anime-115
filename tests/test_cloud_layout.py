@@ -1,4 +1,5 @@
 import hashlib
+import urllib.request
 import json
 import concurrent.futures
 import threading
@@ -89,6 +90,63 @@ class SeriesLayout(Harness):
         self.assertEqual(first_root,second_root)
         self.app.library.tick(2)
         self.assertEqual(len(list((self.app.library.root/'anime'/'动画').glob('*.mp4'))),2)
+
+    def test_cloud_strm_range_revoke_and_same_id_after_root_migration(self):
+        tid=self.queue();self.finish(tid);self.app.layout.tick()
+        self.assertEqual(self.request('POST',f'/api/transfers/{tid}/strm',{})[0],409)
+        self.assertEqual(self.request('POST','/api/settings/media',{'strm_origin':self.base})[0],200)
+        file=self.store.one("SELECT id FROM transfer_files WHERE transfer_id=? AND name LIKE '%S02E01%'",(tid,))
+        selection={'file_ids':[file['id']]}
+        status,result,_=self.request('POST',f'/api/transfers/{tid}/strm',selection)
+        self.assertEqual(status,201,result)
+        item=result['items'][0]
+        paths=[path for path in self.app.library.root.rglob('*.strm') if path.is_file()]
+        self.assertEqual(len(paths),1)
+        self.assertEqual(paths[0].read_text(encoding='utf-8').strip(),self.base+item['url'])
+        self.assertEqual(self.store.all('SELECT * FROM library_tasks'),[])
+        self.assertEqual(list(self.app.library.root.rglob('*.mp4')),[])
+        client=urllib.request.build_opener()
+        code,content,headers=self.request('GET',item['url'],headers={'Range':'bytes=2-5'},client=client,binary=True)
+        self.assertEqual((code,content),(206,PAYLOAD[2:6]))
+        self.assertEqual(headers['Content-Range'],f'bytes 2-5/{len(PAYLOAD)}')
+        self.app.workflow.configure_directory('动画仓库')
+        self.app.library.migrate_root()
+        repeated=self.request('POST',f'/api/transfers/{tid}/strm',selection)[1]['items'][0]
+        self.assertEqual(repeated,item)
+        self.assertEqual(self.request('GET',item['url'],client=client,binary=True)[1],PAYLOAD)
+        self.assertEqual(self.request('POST','/api/strm/'+item['id']+'/revoke',{})[0],200)
+        self.assertEqual(self.request('GET',item['url'],client=client)[0],404)
+        self.assertEqual(self.state.submit_count,1)
+
+    def test_shared_season_directory_is_owned_on_cloud_and_vps(self):
+        self.store.set_setting('naming_template',json.dumps({'mode':'default','directory_mode':'season'}))
+        first=self.queue(vps=True);self.finish(first);self.app.layout.tick();self.app.library.tick()
+        second=self.queue('b');self.finish(second,2);self.app.layout.tick()
+        a,b=self.app.layout.row(first),self.app.layout.row(second)
+        self.assertEqual((a['status'],b['status']),('PUBLISHED','PUBLISHED'))
+        self.assertEqual(a['target_path'],'动画/Season 02')
+        self.assertNotEqual(a['target_cid'],a['series_cid'])
+        self.assertEqual(a['target_cid'],b['target_cid'])
+        self.assertEqual(self.state.folders[a['target_cid']]['parent'],a['series_cid'])
+        item=self.store.one('SELECT target_path FROM library_items')
+        self.assertEqual(Path(item['target_path']).relative_to(self.app.library.root).parts[:3],('anime','动画','Season 02'))
+        _,inventory=self.app.inventory.snapshot(self.user,'236',refresh=True)
+        self.assertEqual(self.app.inventory.owned(inventory,'cloud'),{1,2})
+        self.assertEqual(self.app.inventory.owned(inventory,'vps'),{1})
+
+    def test_custom_filename_without_episode_numbers_keeps_verified_inventory(self):
+        self.work['year']=2026
+        config={'mode':'custom','template':'{series_zh} [原版].{ext}',
+                'directory_mode':'custom','directory_template':'{year} - {season_number}'}
+        self.assertEqual(self.request('POST','/api/settings/naming',config)[0],200)
+        tid=self.queue(vps=True);self.finish(tid);self.app.layout.tick();self.app.library.tick()
+        layout=self.app.layout.row(tid)
+        self.assertEqual(layout['target_path'],'动画/2026 - S02')
+        item=self.store.one('SELECT target_path FROM library_items')
+        self.assertEqual(Path(item['target_path']).relative_to(self.app.library.root).parts,('anime','动画','2026 - S02','动画 [原版].mp4'))
+        _,inventory=self.app.inventory.snapshot(self.user,'236',refresh=True)
+        self.assertEqual(self.app.inventory.owned(inventory,'cloud'),{1})
+        self.assertEqual(self.app.inventory.owned(inventory,'vps'),{1})
 
     def test_timeout_after_move_reconciles_same_file_id_after_restart(self):
         tid=self.queue(vps=True);self.finish(tid)

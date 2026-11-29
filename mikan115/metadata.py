@@ -174,6 +174,7 @@ class Metadata:
                     for p in (data.get('credits') or {}).get(group,[])[:40]] for group in ['cast','crew']},
                 'genres':[g['name'] for g in data.get('genres',[]) if g.get('name')],
                 'seasons':[],'episodes':[],
+                'series_status':data.get('status') if kind=='tv' else None,
                 'known_seasons':[s['season_number'] for s in data.get('seasons') or [] if type(s.get('season_number')) is int]}
         series_title=result['title'] or result['title_original']
         if season is None or kind=='movie':
@@ -203,6 +204,7 @@ class Metadata:
                             'air_date':details.get('air_date'),'episode_count':len(details.get('episodes') or []),
                             'poster_url':self.image(details.get('poster_path')),'provider':'TMDB'}]
         result['defaultSeason']=selected
+        result['season_episode_count']=known[selected].get('episode_count')
         result['tmdbTitle']=self.display_title(series_title,selected,details.get('name'))
         result['poster_url']=self.image(details.get('poster_path'))
         result['overview']=details.get('overview') or ''
