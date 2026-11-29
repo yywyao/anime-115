@@ -17,24 +17,28 @@
       "size": 11932
     },
     "mikan115/catalog.py": {
-      "sha": "31d3ce90b84b00d238d8d8c51ec415ff415d9962",
-      "size": 53348
+      "sha": "e22af9da1c693d1667f0906bbf29a9f39442e979",
+      "size": 53651
     },
     "mikan115/catalog_sync.py": {
       "sha": "08cef804516225845a6f893212753f3efa8a1367",
       "size": 15487
     },
     "mikan115/cloud_layout.py": {
-      "sha": "8596458797bdce67ce4a460a5a12cbad8e981c60",
-      "size": 18853
+      "sha": "9214f6f34fc8e0f773f30f1534a24f9c3337b649",
+      "size": 27061
     },
     "mikan115/config.py": {
       "sha": "5849f7877b6478c5c0c88e8510ce9cb79f639a0b",
       "size": 2522
     },
     "mikan115/diagnostics.py": {
-      "sha": "aead7b782abc0a4339625698b3097512a1512550",
-      "size": 8432
+      "sha": "a89df5c4d6664c754de5dee9c7ddf9e2d6e72bbf",
+      "size": 9228
+    },
+    "mikan115/episode_alignment.py": {
+      "sha": "a784afbbff0e80c6f236886c23573ad9532720ab",
+      "size": 5008
     },
     "mikan115/errors.py": {
       "sha": "d26159bf584fe65890e7d508bed6ce3653f23a01",
@@ -48,21 +52,25 @@
       "sha": "d91195aac19686fd49ed0c3ae5640d78fc49a23b",
       "size": 11824
     },
+    "mikan115/follow_calendar.py": {
+      "sha": "3a643a5fe1d49a58a4b5a00f071ad0563fcc421b",
+      "size": 5654
+    },
     "mikan115/following.py": {
-      "sha": "124dae77b9b3897caf57f1ae0c313aa0a4b0bb15",
-      "size": 38215
+      "sha": "a6f3532be2fa665fa2ff523ccd2c9bbc6340d3fe",
+      "size": 59540
     },
     "mikan115/http_client.py": {
       "sha": "e20c71a79376f8483a892040b4697e9ceb3b63ea",
       "size": 2699
     },
     "mikan115/inventory.py": {
-      "sha": "18fd4156b3ea40343a78bd37c20bf1765ddc9058",
-      "size": 9606
+      "sha": "41bed14674cc4a5ad658ccc6c0a4fd4a9e468f9f",
+      "size": 10937
     },
     "mikan115/library.py": {
-      "sha": "159e7dcffdac2fb7dd5b82a5368510753a751a96",
-      "size": 31955
+      "sha": "5e7f2abf4ad27b982659e3a198a0fffc509eeb45",
+      "size": 38082
     },
     "mikan115/library_paths.py": {
       "sha": "3fd0683ca542e52fceb07ca631b80516625c9615",
@@ -72,17 +80,29 @@
       "sha": "8e5ccb9d9854d3bc3a93d35da697d1555029cecf",
       "size": 9966
     },
+    "mikan115/media.py": {
+      "sha": "9dab1061f090fcf0ffa4b8deb7e51aeed8686539",
+      "size": 31553
+    },
     "mikan115/metadata.py": {
-      "sha": "3ac4bf661d4505fa524ed3df2680596e9caecc35",
-      "size": 13447
+      "sha": "64bfb3f5b99a0651b4935f079791e3c5f3633502",
+      "size": 13599
     },
     "mikan115/mikan_parser.py": {
       "sha": "6fc387b4d796b07f588bdcae0636b837f258f0db",
       "size": 12167
     },
+    "mikan115/naming_templates.py": {
+      "sha": "02eeff1145db6ed6f388855b6a6644dfc0fcc614",
+      "size": 8718
+    },
+    "mikan115/notifications.py": {
+      "sha": "405a8b0fd16c8e383810dfa5ff56bb1754608bdf",
+      "size": 16834
+    },
     "mikan115/organizer.py": {
-      "sha": "1e10f52e1459e68f910287841421ff239b257afc",
-      "size": 19833
+      "sha": "a52200a5c1e7edfc802e6651ed5123673951c75f",
+      "size": 22941
     },
     "mikan115/pan115.py": {
       "sha": "c54844e39cd7a39d8435302f1641ae76080b5913",
@@ -97,8 +117,8 @@
       "size": 5798
     },
     "mikan115/releases.py": {
-      "sha": "9c6edefd137165dbac2b71f7f402807cf8fb3e90",
-      "size": 8647
+      "sha": "4497cdcb375e5170fa25a797fae5b48597044005",
+      "size": 11014
     },
     "mikan115/rss.py": {
       "sha": "60fed9afa67e2ad2c9c8cca0849a88997afb0622",
@@ -109,20 +129,20 @@
       "size": 1975
     },
     "mikan115/server.py": {
-      "sha": "2aca8e39290e63b82204b03b307e42e9c7ea7e09",
-      "size": 33214
+      "sha": "5c39bebfa93716999ccdc285911f0c67af017927",
+      "size": 47732
     },
     "mikan115/sonarr.py": {
       "sha": "af4a42f88e2d68b07fc58f4138efeb585a0eda18",
       "size": 6068
     },
     "mikan115/store.py": {
-      "sha": "9d190d2d894d5d61fb6f1a5a2cd3564bcc110869",
-      "size": 11632
+      "sha": "39e3d2a422c57ae5b5b90eaf9779ff761ae6ba6d",
+      "size": 13748
     },
     "mikan115/supervisor.py": {
-      "sha": "2d0adaa729585da7ff7efcdf7a9abad926cf59e4",
-      "size": 9286
+      "sha": "253fa91eda1ea25e2f97bdc45144135179990aa7",
+      "size": 9644
     },
     "mikan115/torrent.py": {
       "sha": "2e91e5817ac7125a6789472fd6959fa37896a560",
@@ -133,12 +153,12 @@
       "size": 3904
     },
     "mikan115/updater.py": {
-      "sha": "175e6b69c8c29754d510b33be653814366604461",
-      "size": 17487
+      "sha": "801c28f4d669cc8f458623b25df4f92c50b9bdae",
+      "size": 18567
     },
     "mikan115/workflow.py": {
-      "sha": "c4560f2a61d966256ef77863a9049fc7f892b8d8",
-      "size": 33504
+      "sha": "645bdf7d51be6fac69c1c82f24503943c3f98a8f",
+      "size": 33604
     },
     "requirements.txt": {
       "sha": "3d77201177d448b3aadf36527b64b33cac6763ad",
@@ -193,8 +213,8 @@
       "size": 221313
     },
     "static/mikan115-ui.js": {
-      "sha": "cea0f2cfa9eebe73c44d16e55047f2441be7aa2c",
-      "size": 104135
+      "sha": "a991cb78c0f67ad6d24c291e3736b0c4cb863d43",
+      "size": 138013
     },
     "static/mikan115.css": {
       "sha": "2d2c2bdd4b8d1655f331510fe1f20d3778b5e892",
@@ -239,5 +259,5 @@
   },
   "protocol": 1,
   "repository": "yywyao/anime-115",
-  "version": "0632eb82caaf7676595305727ff8c0d30a3d5f42"
+  "version": "fe0882c869b8f3c2ce2b7f67c112346f9c8406ef"
 }
