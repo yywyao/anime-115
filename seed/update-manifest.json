@@ -1,8 +1,8 @@
 {
   "files": {
     "mikan115/__init__.py": {
-      "sha": "0e37473aeeaa8204d2d38fd70f5e6cc9d843003a",
-      "size": 87
+      "sha": "dde794502cadd5aa1a35a1e259980001a17f1f52",
+      "size": 92
     },
     "mikan115/alist.py": {
       "sha": "0ce9ddc38247a30465231082e7f963e4a8569433",
@@ -141,7 +141,7 @@
       "size": 1975
     },
     "mikan115/server.py": {
-      "sha": "ad42113369f78f4d27361de406558649a70927d7",
+      "sha": "020d9331d6dae1d48e7117c67ebb64ccaf6c23b0",
       "size": 50198
     },
     "mikan115/sonarr.py": {
@@ -273,11 +273,11 @@
       "size": 205
     },
     "templates/index.html": {
-      "sha": "6cb43bfcf3c1024ea3ff656803096947c477c7b3",
-      "size": 1215
+      "sha": "82f2c1bdd48fb6d59f5d9adb09e806e5275bc574",
+      "size": 1211
     }
   },
   "protocol": 1,
   "repository": "yywyao/anime-115",
-  "version": "0faa2177fe002ddf8a08aab481f38d39560f36cc"
+  "version": "d447e8588d2d2b2019ecd222bbc9d55b8c779c1f"
 }
