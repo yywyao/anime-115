@@ -1,40 +1,32 @@
+// Search layout adapted from Seanime v3.10.5 app/(main)/search/page.tsx
+// and _components/advanced-search-options.tsx (GPL-3.0), 2026-11-30.
 import { SeaLink } from '@/components/shared/sea-link'
 import { SeaImage } from '@/components/shared/sea-image'
 import { PageWrapper } from '@/components/shared/page-wrapper'
+import { AppLayoutGrid, AppLayoutStack } from '@/components/ui/app-layout'
 import { PageHeader } from '@/components/ui/page-header'
-import { Button } from '@/components/ui/button'
-import { Badge } from '@/components/ui/badge'
-import { HorizontalDraggableScroll } from '@/components/ui/horizontal-draggable-scroll'
+import { Button, IconButton } from '@/components/ui/button'
+import { Select } from '@/components/ui/select'
 import { TextInput } from '@/components/ui/text-input'
 import { useQuery } from '@tanstack/react-query'
-import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { FormEvent } from 'react'
-import { BiArrowBack, BiGridAlt, BiListUl, BiSearch } from 'react-icons/bi'
+import { BiGridAlt, BiListUl, BiSearch, BiTrash } from 'react-icons/bi'
+import { FaRegStar, FaSortAmountDown } from 'react-icons/fa'
+import { LuCompass } from 'react-icons/lu'
+import { TbSwords } from 'react-icons/tb'
 import { api } from './api.js'
-import { displayTitle, EmptyState, Modal, Notice, Skeleton } from './ui.jsx'
+import { displayTitle, EmptyState, Notice, Skeleton } from './ui.jsx'
 import { MediaEntryCardContainer, MediaEntryCardOverlay, MediaEntryCardTitleSection } from './media/media-entry-card-components'
-import { MediaPageHeader } from './media/media-page-header-components'
 
 type Work = {
-  id?: number | string; canonical_id?: string; mikan_id?: number | string; work_id?: string
+  id?: number | string; canonical_id?: string; mikan_id?: number | string
   title?: string; homeTitle?: string; tmdbTitle?: string; year?: number
-  overviewZh?: string; air_date?: string; first_air_date?: string
   homePoster?: string; homePosterFallback?: string; mikan_poster_url?: string; poster_url?: string; image?: string
   genres?: Array<string | { name: string }>; ratings?: Record<string, number>; rating_sources?: Record<string, number>
-  metadata_pending?: boolean
-  detail_artwork?: { backdrops?: string[]; logos?: string[]; logo_language?: string }
-  credits?: { cast?: Credit[]; crew?: Credit[] }
 }
-type Credit = { id?: number; name: string; profile_url?: string; character?: string; job?: string }
-type SeasonData = { refreshing?: boolean; bangumis?: Work[]; days?: Array<{ day: number; items: Work[] }> }
-type Member = { id: number; username: string; is_admin: boolean }
 type Go = (path: string, options?: { replace?: boolean }) => void
 
-const Resources = lazy(() => import('./business/resources.jsx').then(module => ({ default: module.ResourceModal })))
-
-const seasons = ['冬', '春', '夏', '秋']
-const week = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
-const seasonNow = () => { const date = new Date(); return { year: date.getFullYear(), season: seasons[Math.floor(date.getMonth() / 3)] } }
 const identity = (work: Work) => String(work.id || work.canonical_id || work.mikan_id || '')
 const unique = (items: Work[]) => [...new Map(items.filter(identity).map(item => [identity(item), item])).values()]
 const labels = (work: Work) => (work.genres || []).map(genre => typeof genre === 'string' ? genre : genre.name).filter(Boolean)
@@ -72,91 +64,9 @@ function Entry({ work, compact = false, scores = false, eager = false }: {
 }
 
 function MediaGrid({ items, compact = false, scores = false }: { items: Work[]; compact?: boolean; scores?: boolean }) {
-  return <div className={compact ? 'grid grid-cols-1 md:grid-cols-2 gap-3' : 'grid grid-cols-3 sm:grid-cols-4 xl:grid-cols-6 2xl:grid-cols-8 gap-3 md:gap-4'} data-media-entry-grid>
+  return <div className={compact ? 'grid grid-cols-1 md:grid-cols-2 gap-3' : 'grid grid-cols-2 min-[768px]:grid-cols-3 min-[1080px]:grid-cols-4 min-[1320px]:grid-cols-5 min-[1750px]:grid-cols-6 min-[1850px]:grid-cols-7 min-[2000px]:grid-cols-8 gap-4'} data-media-card-grid>
     {items.map((work, index) => <Entry work={work} key={identity(work)} compact={compact} scores={scores} eager={index < 4} />)}
   </div>
-}
-
-function Rail({ title, items, path }: { title: string; items: Work[]; path: string }) {
-  if (!items.length) return null
-  return <section className="space-y-3" data-home-item>
-    <div className="flex items-center justify-between">
-      <h2 className="text-xl font-bold">{title}</h2>
-      <SeaLink href={path} className="text-sm text-[--muted] hover:text-[--foreground]" aria-label={'查看' + title}>查看全部</SeaLink>
-    </div>
-    <HorizontalDraggableScroll className="gap-3">
-      {items.slice(0, 16).map((work, index) => <div className="w-[7rem] md:w-[10rem] xl:w-[12rem] flex-none" key={identity(work)}>
-        <Entry work={work} eager={index < 4} />
-      </div>)}
-    </HorizontalDraggableScroll>
-  </section>
-}
-
-function useSeason(selection: { year: number; season: string }) {
-  return useQuery({
-    queryKey: ['catalogue', 'season', selection.year, selection.season],
-    queryFn: ({ signal }) => api('/season?' + new URLSearchParams({ year: String(selection.year), season: selection.season }), { signal }) as Promise<SeasonData>,
-    refetchInterval: query => query.state.data?.refreshing ? 1500 : false,
-  })
-}
-
-export function HomeScreen({ user }: { user: Member | null }) {
-  const season = useSeason(seasonNow())
-  const subscriptions = useQuery({
-    queryKey: ['home-subscriptions', user?.id],
-    queryFn: ({ signal }) => api('/subscriptions', { signal }),
-    enabled: Boolean(user),
-  })
-  const recent = useQuery({
-    queryKey: ['home-recent', user?.id],
-    queryFn: ({ signal }) => api('/transfers?page=1&ready=1', { signal }),
-    enabled: Boolean(user),
-  })
-  const items = unique(season.data?.bangumis || season.data?.days?.flatMap(item => item.items) || [])
-  const current = new Map(items.map(work => [identity(work), work]))
-  const today = unique(season.data?.days?.find(day => Number(day.day) === new Date().getDay())?.items || [])
-  const following = unique((subscriptions.data?.subscriptions || []).filter((row: { enabled?: boolean; work_id?: string }) => row.enabled && row.work_id)
-    .map((row: { work_id: string; work?: Work; title?: string }) => current.get(row.work_id) || { ...row.work, id: row.work_id, title: row.work?.title || row.title }))
-  const latest = unique((recent.data?.tasks || []).filter((row: { work_id?: string; state?: string }) => row.work_id && row.state === 'FILES_READY')
-    .map((row: { work_id: string; title?: string }) => current.get(row.work_id) || { id: row.work_id, title: row.title }))
-  return <PageWrapper className="space-y-6" data-home-screen>
-    <PageHeader title="首页" />
-    {season.error && <div className="space-y-2"><Notice error={season.error.message} /><Button onClick={() => season.refetch()}>重试</Button></div>}
-    <Rail title="正在追番" items={following} path="/following" />
-    <Rail title="今日更新" items={today} path="/calendar" />
-    <Rail title="最近入库" items={latest} path="/library" />
-    {season.isPending ? <Skeleton poster /> : <Rail title="本季新番" items={items} path="/discover" />}
-    {!season.isPending && !season.error && !items.length && <EmptyState title="暂无本季作品"><SeaLink href="/discover">浏览季度</SeaLink></EmptyState>}
-  </PageWrapper>
-}
-
-export function Discover() {
-  const [selection, setSelection] = useState(seasonNow)
-  const [day, setDay] = useState<number | null>(null)
-  const config = useQuery({ queryKey: ['catalogue', 'seasons'], queryFn: ({ signal }) => api('/seasons', { signal }) })
-  const source = useSeason(selection)
-  const years: number[] = config.data?.years || Array.from({ length: 15 }, (_, index) => seasonNow().year - index)
-  const items = unique(day === null ? source.data?.bangumis || source.data?.days?.flatMap(group => group.items) || [] :
-    source.data?.days?.find(group => Number(group.day) === day)?.items || [])
-  return <PageWrapper className="space-y-5">
-    <PageHeader title="发现" />
-    <div className="flex flex-wrap items-center gap-2">
-      <select aria-label="年份" value={selection.year} onChange={event => { setDay(null); setSelection({ ...selection, year: Number(event.target.value) }) }}>
-        {years.map(year => <option key={year} value={year}>{year} 年</option>)}
-      </select>
-      <select aria-label="季度" value={selection.season} onChange={event => { setDay(null); setSelection({ ...selection, season: event.target.value }) }}>
-        {seasons.map(season => <option key={season} value={season}>{season}季</option>)}
-      </select>
-      <div role="group" aria-label="更新日" className="flex flex-wrap gap-1">
-        {[null, 1, 2, 3, 4, 5, 6, 0].map(value => <Button type="button" key={value ?? 'all'} size="sm"
-          aria-pressed={day === value} intent={day === value ? 'primary' : 'gray-basic'}
-          onClick={() => setDay(value)}>{value === null ? '全部' : week[value]}</Button>)}
-      </div>
-    </div>
-    {source.isPending ? <Skeleton poster /> : source.error ?
-      <><Notice error={source.error.message} /><Button onClick={() => source.refetch()}>重试</Button></> :
-      items.length ? <MediaGrid items={items} /> : <EmptyState title="暂无作品" />}
-  </PageWrapper>
 }
 
 function average(work: Work) {
@@ -188,88 +98,56 @@ export function Search({ go, query }: { go: Go; query: string }) {
     go(value ? '/search?q=' + encodeURIComponent(value) : '/search', { replace: true })
     setDebounced(value)
   }
-  return <PageWrapper className="space-y-5">
-    <PageHeader title="搜索" />
-    <form className="flex items-center gap-2 max-w-xl" onSubmit={submit}>
-      <TextInput type="search" aria-label="搜索动漫" placeholder="搜索动漫" leftIcon={<BiSearch />} value={text} onChange={event => setText(event.target.value)} />
-      <Button type="submit">搜索</Button>
-      {text && <Button type="button" intent="gray-basic" onClick={() => { setText(''); setDebounced(''); go('/search', { replace: true }) }}>清空</Button>}
-    </form>
-    {search.error && <Notice error={search.error.message} />}
-    {debounced && search.isPending && <Skeleton poster />}
-    {search.data && <>
-      <div className="flex items-center flex-wrap gap-2">
-        <select aria-label="评分" value={minimum} onChange={event => setMinimum(Number(event.target.value))}><option value={0}>全部评分</option>
-          {[9,8,7,6,5].map(score => <option value={score} key={score}>{score} 分以上</option>)}</select>
-        <select aria-label="分类" value={genre} onChange={event => setGenre(event.target.value)}><option value="">全部分类</option>
-          {[...new Set(results.flatMap(labels))].sort().map(label => <option key={label}>{label}</option>)}</select>
-        <select aria-label="排序" value={sort} onChange={event => setSort(event.target.value)}><option value="score">按评分</option><option value="year">按年份</option></select>
-        <Button intent={compact ? 'gray-basic' : 'gray'} aria-label="海报" onClick={() => setCompact(false)}><BiGridAlt /></Button>
-        <Button intent={compact ? 'gray' : 'gray-basic'} aria-label="列表" onClick={() => setCompact(true)}><BiListUl /></Button>
+  function reset() {
+    setText('')
+    setDebounced('')
+    setGenre('')
+    setSort('score')
+    setMinimum(0)
+    go('/search', { replace: true })
+  }
+  return <PageWrapper data-search-page-container className="space-y-6 px-4 md:p-8 pt-0 pb-10">
+    <div className="flex items-center gap-3">
+      <SeaLink href="/discover"><Button leftIcon={<LuCompass className="text-xl" />} rounded intent="gray-outline" size="md">发现动漫</Button></SeaLink>
+    </div>
+    <div data-search-page-title className="text-center xl:text-left">
+      <div data-advanced-search-page-title-container><h2 data-advanced-search-page-title className="line-clamp-2">{debounced || '搜索'}</h2></div>
+    </div>
+    <AppLayoutGrid cols={6} spacing="lg">
+      <AppLayoutStack data-advanced-search-options-container className="px-4 xl:px-0 space-y-3">
+        <div data-advanced-search-options-header className="flex flex-col md:flex-row xl:flex-col gap-4 lg:gap-3">
+          <form role="search" onSubmit={submit} className="w-full">
+            <TextInput type="search" aria-label="搜索动漫" placeholder="搜索动漫" leftAddon={<BiSearch />} value={text} onChange={event => setText(event.target.value)} />
+          </form>
+          <Select className="w-full" aria-label="排序" value={sort} onValueChange={setSort} leftAddon={<FaSortAmountDown />}
+            options={[{ value: 'score', label: '按评分' }, { value: 'year', label: '按年份' }]} />
+        </div>
+        <div data-advanced-search-options-content className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-1 gap-4 lg:gap-3 items-end xl:items-start">
+          <Select aria-label="分类" value={genre} onValueChange={setGenre} className="w-full" placeholder="全部分类" leftAddon={<TbSwords />}
+            options={[...new Set(results.flatMap(labels))].sort().map(label => ({ label, value: label }))} />
+          <Select aria-label="评分" value={String(minimum)} onValueChange={value => setMinimum(Number(value))} className="w-full" leftAddon={<FaRegStar />}
+            options={[{ value: '0', label: '全部评分' }, ...[9, 8, 7, 6, 5].map(score => ({ value: String(score), label: score + ' 分以上' }))]} />
+        </div>
+        <div className="flex gap-2">
+          <IconButton intent={compact ? 'gray-basic' : 'gray'} aria-label="海报" aria-pressed={!compact} onClick={() => setCompact(false)} icon={<BiGridAlt />} />
+          <IconButton intent={compact ? 'gray' : 'gray-basic'} aria-label="列表" aria-pressed={compact} onClick={() => setCompact(true)} icon={<BiListUl />} />
+          <IconButton intent="gray-basic" aria-label="清空" disabled={!text && !genre && !minimum && sort === 'score'} onClick={reset} icon={<BiTrash />} />
+        </div>
+      </AppLayoutStack>
+      <div data-search-page-list className="col-span-5 min-w-0">
+        {search.error && <Notice error={search.error.message} />}
+        {debounced && search.isPending && <Skeleton poster />}
+        {debounced && search.data && (filtered.length ? <MediaGrid items={filtered} compact={compact} scores /> : !search.data.refreshing && <EmptyState title="未找到作品" />)}
       </div>
-      {filtered.length ? <MediaGrid items={filtered} compact={compact} scores /> : !search.data.refreshing && <EmptyState title="未找到作品" />}
-    </>}
+    </AppLayoutGrid>
   </PageWrapper>
-}
-
-export function Detail({ id, go }: { id: string; go: Go }) {
-  const detail = useQuery({
-    queryKey: ['catalogue', 'work', id], enabled: Boolean(id),
-    queryFn: ({ signal }) => api('/catalog/work/' + encodeURIComponent(id), { signal }) as Promise<Work>,
-    refetchInterval: query => query.state.data?.metadata_pending ? 1500 : false,
-  })
-  const [failed, setFailed] = useState<string[]>([])
-  const [overviewOpen, setOverviewOpen] = useState(false)
-  const [resourcesOpen, setResourcesOpen] = useState(false)
-  useEffect(() => { setFailed([]); setResourcesOpen(false); setOverviewOpen(false) }, [id])
-  if (detail.isPending && id) return <Skeleton />
-  const work = detail.data
-  if (!work) return <EmptyState title={detail.error?.message || '作品不存在'} icon="error" />
-  const title = display(work)
-  const backdrop = work.detail_artwork?.backdrops?.map(artwork).find(path => path && !failed.includes(path))
-  const logo = work.detail_artwork?.logo_language === 'ja' ? work.detail_artwork.logos?.map(artwork).find(path => path && !failed.includes(path)) : undefined
-  const overview = (work.overviewZh || '').replace(/<br\s*\/?\s*>/gi, '\n').replace(/<[^>]*>/g, '').trim()
-  const date = work.air_date || work.first_air_date || work.year
-  const people = [...(work.credits?.cast || []), ...(work.credits?.crew || [])].filter(person => person.name).slice(0, 24)
-  return <div className="space-y-6">
-    <MediaPageHeader backgroundImage={backdrop} onError={() => backdrop && setFailed(images => [...images, backdrop])}>
-      <Button intent="gray-basic" aria-label="返回" className="self-start mb-auto" onClick={() => go('/home')}><BiArrowBack /></Button>
-      <div className="flex flex-col lg:flex-row lg:items-end gap-8" data-media-page-header-entry-details>
-        <div className="space-y-3 max-w-3xl">
-          <h1><span className="sr-only">{title}</span>
-            {logo && <img alt="" src={logo} onError={() => setFailed(images => [...images, logo])} className="object-contain object-left h-auto max-h-36 max-w-[min(26rem,100%)]" />}
-          </h1>
-          <div className="flex flex-wrap items-center gap-2">{date && <span>{date}</span>}
-            {labels(work).map(label => <Badge key={label}>{label}</Badge>)}
-          </div>
-          {overview && <button type="button" className="line-clamp-3 text-left text-[--foreground] hover:underline" aria-label="查看完整简介" onClick={() => setOverviewOpen(true)}>{overview}</button>}
-        </div>
-        <div className="space-y-3 shrink-0">
-          <Button intent="gray-outline" onClick={() => setResourcesOpen(true)}>转存至 115</Button>
-          <Scores work={work} />
-        </div>
-      </div>
-    </MediaPageHeader>
-    {people.length > 0 && <section className="space-y-3"><h2 className="text-lg font-semibold">演职员</h2>
-      <div className="grid grid-cols-3 sm:grid-cols-5 lg:grid-cols-8 gap-2">{people.map((person, index) =>
-        <button type="button" key={String(person.id || person.name) + index} disabled={!person.id}
-          onClick={() => go('/person/' + person.id)} className="text-left rounded-[--radius] bg-[--paper] p-2">
-          {artwork(person.profile_url) && <SeaImage src={artwork(person.profile_url)} alt="" className="aspect-[6/8] w-full object-cover rounded" />}
-          <strong className="line-clamp-1">{person.name}</strong>
-        </button>)}</div>
-    </section>}
-    {overviewOpen && <Modal title={title} close={() => setOverviewOpen(false)}><p className="whitespace-pre-line">{overview}</p></Modal>}
-    {resourcesOpen && <Suspense fallback={<Skeleton />}>
-      <Resources work={work} close={() => setResourcesOpen(false)} />
-    </Suspense>}
-  </div>
 }
 
 export function Person({ id, go }: { id: string; go: Go }) {
   const person = useQuery({ queryKey: ['catalogue', 'person', id], enabled: Boolean(id),
     queryFn: ({ signal }) => api('/tmdb/person/' + encodeURIComponent(id), { signal }),
   })
-  return <PageWrapper className="space-y-3">
+  return <PageWrapper className="p-4 sm:p-8 space-y-3">
     <Button intent="gray-basic" onClick={() => go('/search')}>返回搜索</Button>
     {person.isPending && id ? <Skeleton /> : person.data?.result?.name ?
       <><PageHeader title={person.data.result.name} />{artwork(person.data.result.profile_url) && <SeaImage src={person.data.result.profile_url} alt="" className="w-36 rounded-[--radius]" />}

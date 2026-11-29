@@ -1,5 +1,5 @@
 """One-time import from the isolated reference, never from a live installation."""
-import argparse,ast,hashlib,json,pathlib,re,shutil,sqlite3
+import argparse,ast,json,pathlib,re,sqlite3
 
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 PARSER_NAMES={'parse_episode_info','parse_mikan_table_rows','parse_season_and_clean_title',
@@ -99,23 +99,11 @@ def main():
     main_file=a.main_file or a.reference/'opt/media-server/mikan-manager/mikan_manager.py'
     make_parsers(main_file)
     if a.parsers_only:return
-    reference=a.reference.resolve();original=reference/'opt/media-server/mikan-manager'
+    reference=a.reference.resolve()
     if reference==ROOT or reference.is_relative_to(ROOT):raise RuntimeError('Reference must be outside the active application')
     if not (reference.parent/'SOURCE-AND-ISOLATION.json').exists():raise RuntimeError('Isolation marker is missing')
-    (ROOT/'frontend').mkdir(exist_ok=True);(ROOT/'static/assets').mkdir(parents=True,exist_ok=True);(ROOT/'templates').mkdir(exist_ok=True)
-    baseline=original/'static/assets/index-request-season-groups-20261007.js'
-    digest=hashlib.sha256(baseline.read_bytes()).hexdigest()
-    if digest!='9bff4ebc86ff7ef42c19a3e3b6c70e98d58801b840e654b6abe152ae20090778':raise RuntimeError('Frontend baseline changed')
-    for name in ['index-B7Y-TVlk.css','admin-viewport-fixes.css','detail-interaction-fixes.css']:
-        shutil.copyfile(original/'static/assets'/name,ROOT/'static/assets'/name)
-    if (original/'static/provider-logos').exists():shutil.copytree(original/'static/provider-logos',ROOT/'static/provider-logos',dirs_exist_ok=True)
-    html=(original/'templates/index.html').read_text(encoding='utf-8')
-    html=re.sub(r'<script\b[^>]*>[\s\S]*?</script>','',html,flags=re.I)
-    html=re.sub(r'<link\b[^>]*(?:/static/|rss-subscribe-enhancement)[^>]*>','',html,flags=re.I)
-    html=html.replace('</head>','<link rel="stylesheet" href="/static/mikan115.css">\n<script type="module" src="/assets/mikan115-app.js"></script>\n</head>')
-    (ROOT/'templates/index.html').write_text(html,encoding='utf-8')
     count=import_catalog(reference/'legacy-data/mikan.db')
-    (ROOT/'SOURCE.json').write_text(json.dumps({'project':'mikan-115','source_snapshot':'2026-10-08T16:15:00Z','source_archive_unchanged':True,'original_frontend_sha256':digest,'public_catalog_rows':count,'copied_private_accounts':False,'copied_legacy_credentials':False,'live_115_login_performed':False,'frontend_original_development_sources_found':False},indent=2),encoding='utf-8')
+    (ROOT/'SOURCE.json').write_text(json.dumps({'project':'mikan-115','source_snapshot':'2026-10-08T16:15:00Z','source_archive_unchanged':True,'public_catalog_rows':count,'copied_private_accounts':False,'copied_legacy_credentials':False,'live_115_login_performed':False},indent=2),encoding='utf-8')
     print('REFERENCE_IMPORT_COMPLETE',flush=True)
 
 if __name__=='__main__':main()

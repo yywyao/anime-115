@@ -46,7 +46,7 @@ const HorizontalDraggableScrollAnatomy = defineStyleAnatomy({
  * HorizontalDraggableScroll
  * -----------------------------------------------------------------------------------------------*/
 
-export type HorizontalDraggableScrollProps = ComponentAnatomy<typeof HorizontalDraggableScrollAnatomy> & {
+export type HorizontalDraggableScrollProps = ComponentAnatomy<typeof HorizontalDraggableScrollAnatomy> & React.HTMLAttributes<HTMLDivElement> & {
     className?: string
     children?: React.ReactNode
     /**
@@ -158,7 +158,7 @@ export const HorizontalDraggableScroll = React.forwardRef<HTMLDivElement, Horizo
     }, [])
 
     return (
-        <div ref={forwadedRef} className={cn(HorizontalDraggableScrollAnatomy.root(), className)}>
+        <div ref={forwadedRef} className={cn(HorizontalDraggableScrollAnatomy.root(), className)} {...rest}>
             <div
                 onClick={slideLeft}
                 className={cn(HorizontalDraggableScrollAnatomy.chevronOverlay({ side: "left" }), chevronOverlayClass)}

@@ -29,13 +29,30 @@ class FrontendAndCatalog(unittest.TestCase):
             foreign='https://image.tmdb.org/t/p/w500/poster.jpg?height=400'
             self.assertEqual(catalog.decorate({'image':foreign})['image'],foreign)
 
-    def test_active_bundle_has_new_routes_and_no_legacy_account_or_approval_ui(self):
-        root=Path(__file__).resolve().parents[1]
-        s=(root/'static/assets/mikan115-app.js').read_text(encoding='utf-8')
-        self.assertNotIn('emby',s.lower());self.assertNotIn('审批',s);self.assertNotIn('求片',s)
-        self.assertIn('window.Mikan115',s);self.assertIn('/auth/login',s);self.assertIn('/static/mikan115-ui.js',s)
-        report=json.loads((root/'frontend/ADAPTER-REPORT.json').read_text())
-        self.assertEqual(report['legacy_request_modal_removed'],1);self.assertEqual(report['detail_transfer_action'],1)
+    def test_browse_reuses_public_material_without_exposing_whole_work_records(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);store=Store(root/'state');catalog=Catalog(store,Config(root=root,data=root/'state'))
+            current=catalog.current();year,season=current['year'],current['season']
+            store.cache_set(f'schedule:v2:{year}:{season}',{**current,'bangumis':[],'days':[],'source':'live'},60)
+            work={'id':'catalog~89','title':'第二季','year':year,'release_season':season,
+                  'air_date':f'{year}-04-12','status':'RELEASING','overview':'这里是经过确认的中文简介',
+                  'provider_ids':{'tmdb':'441'},'tmdb_mapping':{'type':'tv','season':2},
+                  'tmdb_id':441,'tmdb_season':2,'genres':['动画'],
+                  'poster_url':'https://image.tmdb.org/t/p/w500/cover.jpg',
+                  'backdrop_url':'https://image.tmdb.org/t/p/original/horizontal.jpg'}
+            catalog.save_works([work,{**work,'id':'catalog~90','tmdb_link_conflict':True,'overview':'Japanese description only'}])
+            store.cache_set('tmdb:artwork:v1:tv:441',{'backdrops':['https://image.tmdb.org/t/p/w1280/blocked.jpg'],
+                            'excluded_backdrops':['https://image.tmdb.org/t/p/w1280/blocked.jpg']},60)
+            result=catalog.browse_season()
+            items={row['id']:row for row in result['works']}
+            verified=items['catalog~89']
+            self.assertEqual(verified['backdrop_url'],'https://image.tmdb.org/t/p/w1280/horizontal.jpg')
+            self.assertEqual(verified['overviewZh'],work['overview'])
+            self.assertEqual(verified['homePoster'],work['poster_url'])
+            self.assertNotIn('provider_ids',verified)
+            self.assertEqual(items['catalog~90']['backdrop_url'],'')
+            self.assertEqual(items['catalog~90']['overviewZh'],'')
+            catalog.close()
 
     def test_seed_fallback_does_not_guess_unknown_weekday(self):
         with tempfile.TemporaryDirectory() as d:

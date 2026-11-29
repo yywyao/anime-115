@@ -149,7 +149,8 @@ export const StaticTabs = React.forwardRef<HTMLElement, StaticTabsProps>((props,
                     )}
                 </SeaLink>
             ) : (
-                <div
+                <button
+                    type="button"
                     key={tab.name}
                     className={cn(
                         StaticTabsAnatomy.trigger(),
@@ -158,7 +159,7 @@ export const StaticTabs = React.forwardRef<HTMLElement, StaticTabsProps>((props,
                         triggerClass,
                         isAnimated && "relative z-0",
                     )}
-                    aria-current={tab.isCurrent ? "page" : undefined}
+                    aria-pressed={tab.isCurrent}
                     data-current={tab.isCurrent}
                     onClick={tab.onClick}
                 >
@@ -198,7 +199,7 @@ export const StaticTabs = React.forwardRef<HTMLElement, StaticTabsProps>((props,
                             {tab.addon}
                         </>
                     )}
-                </div>
+                </button>
             ))}
         </nav>
     )

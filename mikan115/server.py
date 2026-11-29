@@ -336,6 +336,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send_json({'authenticated':bool(s),'user':s['user'] if s else None,'csrf_token':s['csrf'] if s else None})
             if path in ('/api/seasons','/api/config'):return self.send_json(self.app.catalog.seasons() if path.endswith('seasons') else {'download_provider':'115','approval_required':False,'local_accounts':True,'cloud_folder_scope':'dedicated'})
             if path in ('/api/mikan/weekdays','/api/season'):
+                if path=='/api/season' and q.get('presentation')=='1':
+                    return self.send_json(self.app.catalog.browse_season(q.get('year'),q.get('season')))
                 return self.send_json(self.app.catalog.schedule(q.get('year'),q.get('season')))
             if path=='/api/homepage':
                 data=self.app.catalog.schedule();items=[x for g in data['days'] for x in g['items']]
@@ -348,6 +350,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     data=self.app.catalog.resources(ident);return self.send_json({'subgroups':data['groups'],'subgroupsCount':len(data['groups']),'source_required':data['source_required']})
                 return self.send_json(self.app.catalog.work(ident))
             if path.startswith('/api/catalog/work/'):return self.send_json(self.app.catalog.work(path[len('/api/catalog/work/'):]))
+            if path=='/api/catalog/inventory':
+                user=self.session();ident=str(q.get('work_id') or '').strip()
+                if not ident:raise AppError('WORK_REQUIRED','缺少作品编号',400)
+                _,snapshot=self.app.inventory.snapshot(user,ident,cached_only=True)
+                return self.send_json({'work_id':ident,'verified':bool(snapshot['cloud_verified']),
+                                       'expected_episodes':snapshot['expected_episodes'],'aired_episodes':snapshot['aired_episodes'],
+                                       'owned':{destination:sorted(self.app.inventory.owned(snapshot,destination)) for destination in ('cloud','vps','strm')},
+                                       'pending':snapshot['pending']})
             if path.startswith('/api/catalog/series/'):return self.send_json(self.app.catalog.work('series:'+path.rsplit('/',1)[1]))
             if path=='/api/resources':
                 self.session();return self.send_json(self.app.catalog.resources(q.get('work_id',''),q.get('bangumi_id'),q.get('subgroup_id')))

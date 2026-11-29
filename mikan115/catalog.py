@@ -353,6 +353,48 @@ class Catalog:
                 'bangumis':[overlay(item) for item in data.get('bangumis',[])],
                 'unknownItems':[overlay(item) for item in data.get('unknownItems',[])]}
 
+    def browse_season(self,year=None,season=None):
+        schedule=self.schedule(year,season)
+        rows=self.seed_rows('WHERE year=? AND season=?',(schedule['year'],schedule['season']),250)
+        works={row['id']:row for row in rows}
+        entries={row['id']:row for row in schedule.get('bangumis',[]) if row.get('id')}
+        bids={self.public_overview.valid_id((row.get('provider_ids') or {}).get('bangumi')) for row in rows}
+        posters=self.public_overview.cached_posters(bids)
+        result=[]
+        for ident in dict.fromkeys([*entries,*works]):
+            work=works.get(ident,{})
+            entry=entries.get(ident,{})
+            data={**entry,**work}
+            if work:
+                data.update(self.home_presentation(work,posters))
+            scope=self.tmdb_scope(work)
+            backdrop=''
+            overview=self.local_overview(work)
+            if scope and not work.get('tmdb_link_conflict'):
+                kind,number,season_number,episode_number=scope
+                public=self.public_tmdb_data(kind,number)
+                artwork=self.store.cache_get(f'tmdb:artwork:v1:{kind}:{number}',stale=True) or {}
+                blocked=set(artwork.get('excluded_backdrops') or [])
+                options=[*(artwork.get('backdrops') or []),work.get('backdrop_url'),public.get('backdrop_url')]
+                backdrop=next((url for value in options if (url:=self.metadata.artwork_url(value,'w1280')) and url not in blocked),'')
+                season_row=next((row for row in public.get('seasons') or [] if row.get('season_number')==season_number),{})
+                if not overview and episode_number is None:
+                    overview=self.local_overview(season_row)
+                    if not overview and (kind=='movie' or season_number==1):
+                        overview=self.local_overview(public)
+            if not overview:
+                bid=self.public_overview.valid_id((work.get('provider_ids') or {}).get('bangumi'))
+                if bid:overview=chinese(self.public_overview.cached(bid),overview=True)
+            result.append({
+                'id':ident,'title':data.get('homeTitle') or data.get('title'),
+                'homePoster':data.get('homePoster'),'homePosterFallback':data.get('homePosterFallback'),
+                'poster_url':data.get('poster_url'),'image':data.get('image'),
+                'backdrop_url':backdrop,'overviewZh':overview,'ratings':data.get('ratings'),
+                'status':data.get('status'),'genres':data.get('genres'),'air_date':data.get('air_date'),
+                'air_weekday':data.get('air_weekday'),'year':schedule['year'],'release_season':schedule['season'],
+            })
+        return {'works':result,'refreshing':schedule.get('refreshing',False),'source':schedule['source']}
+
     def presentation_data(self):
         with self._lock:
             if self._home_names is None:
@@ -463,7 +505,7 @@ class Catalog:
 
     def present_detail(self,work):
         out=self.detail_artwork(self.enrich(work))
-        out['homeTitle']=self.home_title(out)
+        out.update(self.home_presentation(out))
         overview=chinese(out.get('overview_zh'),overview=True) or self.local_overview(work) or self.local_overview(out)
         scope=self.tmdb_scope(work)
         if not overview and scope:

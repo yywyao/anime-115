@@ -1,5 +1,5 @@
 """Package only portable code, public catalog metadata and deployment templates."""
-import argparse,hashlib,json,pathlib,tarfile,time
+import argparse,hashlib,json,pathlib,re,tarfile,time
 
 root=pathlib.Path(__file__).resolve().parents[1]
 p=argparse.ArgumentParser();p.add_argument('--output',type=pathlib.Path,required=True);a=p.parse_args()
@@ -20,15 +20,22 @@ for f in sorted(root.rglob('*')):
 required=['AGENTS.md','README.md','docs/usage.md','.env.example','run.py','tools/start.py','mikan115/server.py','mikan115/metadata.py',
           'mikan115/episode_alignment.py','mikan115/notifications.py','mikan115/follow_calendar.py','mikan115/naming_templates.py',
           'mikan115/strm_library.py','mikan115/reconcile.py','mikan115/resource_limits.py','mikan115/media_probe.py','mikan115/subtitles.py',
-          'frontend/follow-calendar.jsx','frontend/notification-settings.jsx','frontend/naming-settings.jsx','frontend/rules-preferences.jsx',
-          'frontend/reconcile-settings.jsx','frontend/resource-limits-settings.jsx',
-          'mikan115/diagnostics.py','mikan115/media.py','tests/test_media.py','frontend/support-settings.jsx','frontend/media-settings.jsx','mikan115/magnet_import.py','frontend/magnet-import.jsx','mikan115/inventory.py','mikan115/feed_sources.py','mikan115/tracking_catalog.py','mikan115/updater.py','mikan115/supervisor.py','frontend/update-settings.jsx','frontend/follow-dialog.jsx','frontend/collection-plan.js','mikan115/library_paths.py','mikan115/library.py','mikan115/batch.py','mikan115/cloud_layout.py','mikan115/mikan_parser.py','frontend/components.jsx','frontend/service-settings.jsx',
-          'frontend/connection-settings.jsx','frontend/resources.jsx','frontend/release-selection.js',
-          'frontend/review.css','templates/index.html','static/mikan115-ui.js','static/assets/mikan115-app.js',
+          'mikan115/diagnostics.py','mikan115/media.py','tests/test_media.py','mikan115/magnet_import.py',
+          'mikan115/inventory.py','mikan115/feed_sources.py','mikan115/tracking_catalog.py','mikan115/updater.py',
+          'mikan115/supervisor.py','mikan115/library_paths.py','mikan115/library.py','mikan115/batch.py',
+          'mikan115/cloud_layout.py','mikan115/mikan_parser.py','templates/index.html',
+          'seanime-web/LICENSE','seanime-web/NOTICE.md','seanime-web/Embla-MIT.txt','seanime-web/DEPENDENCY-NOTICES.txt',
+          'seanime-web/package-lock.json','seanime-web/src/main.tsx',
           'seed/catalog.sqlite','seed/tmdb-logo-scopes.json','static/provider-logos/tmdb-official.svg',
           'static/provider-logos/bangumi-official.png','static/provider-logos/mal-official.svg','compose.yaml','requirements.txt']
+html=(root/'templates/index.html').read_text(encoding='utf-8')
+entries=re.findall(r'(?:src|href)="/(static/seanime/[A-Za-z0-9_./-]+)"',html)
+if not any(path.endswith('.js') for path in entries) or not any(path.endswith('.css') for path in entries):
+    raise SystemExit('Missing frontend build entries')
+required.extend(entries)
+packaged={f.relative_to(root).as_posix() for f in files}
 for path in required:
-    if not (root/path).is_file():raise SystemExit('Required portable file missing: '+path)
+    if path not in packaged:raise SystemExit('Required portable file missing: '+path)
 manifest={'version':1,'created_at':time.time(),'real_115_login_performed':False,
           'includes_runtime_credentials':False,'files':[{'path':str(f.relative_to(root)).replace('\\','/'),'bytes':f.stat().st_size,'sha256':hashlib.sha256(f.read_bytes()).hexdigest()} for f in files]}
 with tarfile.open(output,'w:gz') as t:

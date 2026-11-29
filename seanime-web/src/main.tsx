@@ -33,7 +33,7 @@ if (location.hash.startsWith('#/')) {
 
 const router = createRouter({ routeTree, scrollRestoration: true })
 const root = document.getElementById('root')
-if (root) createRoot(root).render(<ThemeProvider attribute="class" defaultTheme="system" enableSystem storageKey="anime115.theme" scriptProps={{ type: 'application/json' }}>
+if (root) createRoot(root).render(<ThemeProvider attribute="class" defaultTheme="dark" enableSystem storageKey="anime115.theme" scriptProps={{ type: 'application/json' }}>
   <QueryClientProvider client={queryClient}>
     <AuthProvider><RouterProvider router={router} /></AuthProvider>
   </QueryClientProvider>

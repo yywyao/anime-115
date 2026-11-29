@@ -1,4 +1,5 @@
 from pathlib import Path
+from urllib.request import build_opener
 from mikan115 import releases
 from mikan115.errors import AppError
 from tests.mock_services import PAYLOAD
@@ -38,6 +39,19 @@ class InventoryActions(Harness):
         self.assertEqual([r['episodes'] for r in plan['groups'][0]['resources']],[[41]])
         self.assertEqual([r['episodes'] for r in plan['items']],[[41]])
         self.assertEqual(self.store.all('SELECT * FROM library_tasks'),[])
+
+    def test_detail_inventory_is_private_and_uses_the_read_only_verified_cache(self):
+        self.own42()
+        self.app.batch.action(self.user,self.body())
+        self.catalog.local_work=lambda ident:dict(self.work) if ident=='236' else None
+        route='/api/catalog/inventory?work_id=236'
+        self.assertEqual(self.request('GET',route,client=build_opener())[0],401)
+        self.app.workflow.scope=lambda *args,**kwargs:self.fail('read-only inventory must not access 115')
+        status,payload,_=self.request('GET',route)
+        self.assertEqual(status,200)
+        self.assertTrue(payload['verified'])
+        self.assertEqual(payload['owned'],{'cloud':[42],'vps':[],'strm':[]})
+        self.assertEqual(set(payload),{'work_id','verified','owned','expected_episodes','aired_episodes','pending'})
 
     def test_first_collection_missing_can_find_releases_before_local_library_exists(self):
         plan=self.app.batch.action(self.user,self.body())

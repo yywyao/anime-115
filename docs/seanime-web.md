@@ -1,6 +1,6 @@
 # Seanime 移植前端
 
-本地移植分支使用 Seanime v3.10.5 的应用布局、侧栏、主题、基础组件和媒体视图源码。上游提交与修改记录见 [前端来源声明](../seanime-web/NOTICE.md)。[Seanime v3.10.5](https://github.com/5rahim/seanime/releases/tag/v3.10.5)
+Anime115 使用 Seanime v3.10.5 的 Discover、首页结构、详情标题区、侧栏、主题及交互组件。目录和媒体数据由 Anime115 提供。[前端来源声明](../seanime-web/NOTICE.md) · [Seanime v3.10.5](https://github.com/5rahim/seanime/releases/tag/v3.10.5)
 
 ## 构建与运行
 
@@ -15,6 +15,8 @@ python run.py
 
 构建将 HTML 入口写入 `templates/index.html`，并将静态资源写入 `static/seanime`。Python 服务按原路径提供页面和 API。Node.js 用于前端构建。
 
+旧版更新器要求清单包含 `static/mikan115-ui.js` 和 `static/assets/mikan115-app.js`。这两个文件只保留兼容性注释。旧版页面、业务脚本和样式可随原版本快照回滚。
+
 ## 许可
 
-Seanime 的衍生前端保留 GPL-3.0 文本、来源和修改说明。随构建使用的 Inter 字体保留 OFL 许可。Anime115 原有代码和素材的分发授权仍在核对。本分支用于本地验证，原主分支及其发布入口保持可用。
+Seanime 衍生前端保留 GPL-3.0 文本、来源和修改说明。Inter 字体采用 OFL，Embla 采用 MIT。Anime115 原有代码和素材的分发授权仍在核对。[许可证与署名](../seanime-web/NOTICE.md)

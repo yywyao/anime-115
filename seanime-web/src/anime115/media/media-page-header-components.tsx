@@ -4,41 +4,45 @@ import { SeaImage } from '@/components/shared/sea-image'
 import { motion, useReducedMotion } from 'motion/react'
 import type { ReactNode } from 'react'
 
-export function MediaPageHeader({ children, backgroundImage, onError }: {
-  children: ReactNode; backgroundImage?: string; onError?: () => void
+export function MediaPageHeader({ children, backgroundImage, coverImage, onError }: {
+  children?: ReactNode; backgroundImage?: string; coverImage?: string; onError?: () => void
 }) {
   const reduced = useReducedMotion()
+  const banner = backgroundImage || coverImage
   return (
     <motion.div
       initial={reduced ? false : { opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       transition={{ duration: 0.18, ease: 'easeOut' }}
-      className="__meta-page-header relative group/media-page-header isolate overflow-hidden min-h-[20rem] lg:min-h-[30rem]"
+      className="__meta-page-header relative group/media-page-header"
       data-media-page-header
     >
-      <div data-media-page-header-banner className="absolute inset-0 w-full scroll-locked-offset flex-none object-cover object-center bg-[--background]">
-        {backgroundImage && <>
-          <div data-media-page-header-banner-top-gradient
-            className="w-full absolute z-[2] top-0 h-[8rem] opacity-40 bg-gradient-to-b from-[--background] to-transparent" />
+      {children}
+      <div data-media-page-header-banner className="fixed top-0 left-0 z-[3] h-[20rem] lg:h-[30rem] 2xl:h-[30rem] w-full scroll-locked-offset bg-[--background] pointer-events-none">
+        {banner && <>
+          <div data-media-page-header-banner-top-gradient className="absolute top-0 z-[2] h-32 w-full bg-gradient-to-b from-[--background] to-transparent opacity-40" />
           <motion.div data-media-page-header-banner-image-container
-            className="absolute top-0 left-0 scroll-locked-offset w-full h-full overflow-hidden"
+            className="absolute inset-0 h-full w-full overflow-hidden"
             initial={false} animate={{ scale: 1 }} transition={{ duration: 0.2, ease: 'easeOut' }}>
-            <SeaImage data-media-page-header-banner-image src={backgroundImage} alt="" fill priority sizes="100vw"
-              className="object-cover object-center scroll-locked-offset z-[1]"
+            <SeaImage data-media-page-header-banner-image src={banner} alt="" fill priority sizes="100vw"
+              className="z-[1] object-cover object-center"
               onError={onError}
               onLoad={event => {
                 if (event.currentTarget.naturalWidth <= event.currentTarget.naturalHeight) onError?.()
               }}
             />
-            <div data-media-page-header-banner-left-gradient
-              className="hidden lg:block max-w-[60rem] lg:max-w-[100rem] xl:max-w-[90%] lg:group-hover/media-page-header:max-w-[110rem] xl:group-hover/media-page-header:max-w-[95%] w-full z-[2] h-full absolute left-0 bg-gradient-to-r from-[--background] transition-all to-transparent opacity-95 lg:group-hover/media-page-header:opacity-100 duration-500 ease-out" />
+            <div data-media-page-header-banner-left-gradient className="absolute left-0 z-[2] hidden h-full w-full max-w-[60rem] bg-gradient-to-r from-[--background] to-transparent opacity-95 transition-all duration-500 ease-out lg:block lg:max-w-[100rem] xl:max-w-[90%] lg:group-hover/media-page-header:max-w-[110rem] xl:group-hover/media-page-header:max-w-[95%]" />
+            <div data-media-page-header-banner-right-gradient className="absolute left-0 z-[2] hidden h-full w-full max-w-[60rem] bg-gradient-to-r from-[--background] from-25% to-transparent opacity-50 transition-all duration-500 ease-out lg:block xl:max-w-[80rem] lg:group-hover/media-page-header:max-w-[70rem] xl:group-hover/media-page-header:max-w-[90rem]" />
           </motion.div>
-          <div data-media-page-header-banner-bottom-gradient
-            className="w-full z-[3] absolute bottom-0 h-[70%] bg-gradient-to-t from-[--background] from-0% via-[--background]/80 via-30% to-transparent to-100%" />
+          <div data-media-page-header-banner-bottom-gradient className="absolute bottom-0 z-[3] h-[70%] w-full bg-gradient-to-t from-[--background] from-0% via-[--background]/80 via-30% to-transparent to-100%" />
         </>}
+        <div className="absolute inset-0 z-[2] block bg-[--background]/70 lg:hidden" />
       </div>
-      <div className="relative z-[4] min-h-[20rem] lg:min-h-[30rem] flex flex-col justify-end p-4 lg:p-8">{children}</div>
     </motion.div>
   )
+}
+
+export function MediaPageHeaderDetailsContainer({ children }: { children?: ReactNode }) {
+  return <div className="relative z-[4]"><div data-media-page-header-details-container className="relative z-[4]"><div data-media-page-header-details-inner-container className="relative space-y-8 p-6 sm:p-8 lg:pt-16 lg:pb-5"><motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.18 }} className="space-y-4" data-media-page-header-details-motion-container>{children}</motion.div></div></div></div>
 }

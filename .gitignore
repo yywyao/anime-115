@@ -36,7 +36,6 @@ __pycache__/
 *.egg-info/
 .venv/
 venv/
-frontend/node_modules/
 seanime-web/node_modules/
 seanime-web/dist/
 .pytest_cache/
