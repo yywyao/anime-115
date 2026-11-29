@@ -24,6 +24,7 @@ def work_scope(catalog,work):
 class Inventory:
     def __init__(self,store,catalog,workflow,library):
         self.store,self.catalog,self.workflow,self.library=store,catalog,workflow,library
+        self.reconcile=None
 
     def context(self,ident,*,cached_only=False):
         getter=getattr(self.catalog,'local_work',self.catalog.work) if cached_only else self.catalog.work
@@ -113,10 +114,12 @@ class Inventory:
         else:
             cloud=cached.get('files',[])
         local=[];pending_cloud=set();pending_vps=set();pending_tasks=[];task_map={t['id']:(t,m) for t,m in tasks}
+        task_episodes={}
         for task,meta in tasks:
             rule=releases.rules(meta.get('rules') or {})
             release=meta.get('release') or releases.parse(task['title'])
             eps={e for e in releases.normalized_episodes(release,rule) if 0<e<=9999}
+            if task['state'] not in {'FAILED','CANCELED'}:task_episodes[task['id']]=eps
             if task['state'] not in {'FILES_READY','FAILED','CANCELED'}:pending_cloud.update(eps)
             elif task['state']=='FILES_READY' and not any(f['transfer_id']==task['id'] for f in cloud):
                 layout=self.workflow.layout.row(task['id']) if self.workflow.layout else None
@@ -147,12 +150,24 @@ class Inventory:
         data={'cloud':cloud,'vps':local,'pending':{'cloud':sorted(pending_cloud),'vps':sorted(pending_vps)},
               'pending_tasks':pending_tasks,
               'expected_episodes':expected,'aired_episodes':aired,'cloud_verified':verified,'error':error,'scope_key':context['scope_key']}
+        strm=getattr(self,'strm',None)
+        data['strm']=strm.inventory(user,cloud) if strm else []
+        data['pending']['strm']=strm.pending(user,task_episodes) if strm else []
+        imported=self.reconcile.confirmed(user,context) if self.reconcile and hasattr(self.reconcile,'confirmed') else []
+        data['imported']=imported
         if cached_only:data['cloud_last_verified']=cached.get('verified_at')
         data['digest']=hashlib.sha256(json.dumps(data,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
         return context,data
 
     @staticmethod
-    def owned(snapshot,destination):return {ep for file in snapshot[destination] for ep in file['episodes']}
+    def owned(snapshot,destination):
+        owned={ep for file in snapshot.get(destination,[]) for ep in file.get('episodes',[])}
+        # Imported media has no transfer ID by design. It contributes to
+        # episode inventory but never becomes a reusable transfer candidate.
+        for file in snapshot.get('imported',[]):
+            if file.get('scope')==destination:
+                owned.update(ep[1] if isinstance(ep,list) and len(ep)==2 else ep for ep in file.get('episodes',[]))
+        return owned
 
     @staticmethod
     def reusable(snapshot,episodes,rule):

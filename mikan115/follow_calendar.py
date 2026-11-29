@@ -75,7 +75,7 @@ class FollowCalendar:
         work=context.get('work',{})
         day,instant=schedule(work,zone)
         rules=releases.rules(json.loads(row['rules_json']))
-        destination='vps' if rules.get('download_to_vps') else 'cloud'
+        destination=releases.storage_target(rules)
         latest=None
         entries=self.store.all("""SELECT payload FROM subscription_releases WHERE subscription_id=?
             AND status NOT IN ('FILTERED','ERROR') ORDER BY first_seen DESC LIMIT 64""",(row['id'],))
@@ -104,6 +104,7 @@ class FollowCalendar:
         elif stock.get('pending_tasks'):state='organizing'
         elif pending.get('cloud'):state='transferring'
         elif destination=='vps' and pending.get('vps'):state='downloading'
+        elif destination=='strm' and pending.get('strm'):state='linking'
         elif owned and missing==[]:state='ready'
         else:state='waiting'
         return {'id':row['id'],'work':{'id':ident,'title':work.get('homeTitle') or row['title'],'mikan_id':context.get('mikan_id')},

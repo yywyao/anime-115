@@ -148,7 +148,7 @@ class RSS:
         return item
 
     def inventory_reason(self,user,item,sub,rule,memo=None):
-        destination='vps' if rule['download_to_vps'] else 'cloud'
+        destination=releases.storage_target(rule)
         ident=item.get('work_id') or sub.get('work_id') or item.get('bangumi_id')
         if not ident or not self.inventory:return '',None,None
         key=(user['id'],ident)
@@ -166,12 +166,9 @@ class RSS:
         if episodes&owned:
             current=item['release']
             files=[file for file in snapshot[destination] if episodes.intersection(file['episodes'])]
-            fields=('group_id','version','resolution','codec','subtitle_mode')
-            can_upgrade=(rule['revision_upgrade'] and current.get('group_id') and
-                         current.get('revision',1)>1 and episodes<=owned and
+            can_upgrade=(episodes<=owned and
                          not episodes.intersection(snapshot['pending'][destination]) and files and
-                         all(all(current.get(field)==file['release'].get(field) and current.get(field) not in (None,'','unknown')
-                                 for field in fields) and current['revision']>file['release'].get('revision',1) for file in files))
+                         all(releases.upgrade_allowed(current,file.get('release') or {},rule) for file in files))
             if not can_upgrade:return '已有剧集',context,snapshot
             item['upgrade']=True
         # Persisted claims in Workflow make the final atomic decision. Pending
@@ -524,9 +521,14 @@ class RSS:
             elif body['lifecycle']=='following':values['enabled']=1
         if body.get('remove') is True:values.update(enabled=0,removed=1)
         if values:
-            with self.store.transaction() as c:
+            with self.workflow.connection_lock,self.store.transaction() as c:
+                revision=c.execute('SELECT revision FROM subscriptions WHERE id=?',(sid,)).fetchone()['revision']
                 c.execute('UPDATE subscriptions SET '+','.join(k+'=?' for k in values)+',revision=revision+1 WHERE id=?',(*values.values(),sid))
                 if 'rules' in body:c.execute("UPDATE subscription_releases SET status='WAITING',reason='' WHERE subscription_id=? AND status IN ('FILTERED','DUPLICATE')",(sid,))
+                elif not values.get('removed'):
+                    c.execute('UPDATE following_downloads SET revision=?,next_retry=0 WHERE subscription_id=? AND revision=? AND submitted=0',(revision+1,sid,revision))
+                    if getattr(self,'strm',None):
+                        c.execute("UPDATE strm_queue SET revision=?,next_retry=0,error='' WHERE subscription_id=? AND revision=? AND state='WAITING'",(revision+1,sid,revision))
         if values.get('enabled')==0 or values.get('lifecycle') in {'paused','review','completed','archived'}:self._block_aggregate(current)
         elif values.get('enabled')==1 or values.get('lifecycle')=='following':self._unblock_aggregate(current)
         return {'id':sid,'enabled':bool(values.get('enabled',self.store.one('SELECT enabled FROM subscriptions WHERE id=?',(sid,))['enabled'])),'lifecycle':values.get('lifecycle',current.get('lifecycle','following'))}
@@ -561,8 +563,13 @@ class RSS:
 
     @staticmethod
     def claim_keys(item,rule):
-        suffix=':vps' if rule['download_to_vps'] else ''
-        if item.get('upgrade'):suffix+=':rev'+str(item['release']['revision'])
+        destination=releases.storage_target(rule)
+        suffix=':'+destination if destination!='cloud' else ''
+        if item.get('upgrade'):
+            suffix+=':rev'+str(item['release']['revision'])
+            if rule.get('quality_target') or rule.get('quality_min_score'):
+                quality=tuple(item['release'].get(key,'unknown') for key in ('resolution','codec','profile','subtitle_mode','version'))
+                suffix+=':'+':'.join(quality)
         return [key+suffix for key in releases.episode_keys(item,rule)]
 
     def history(self,user,sid):
@@ -580,7 +587,7 @@ class RSS:
         if self.store.cache_get(key):return False
         context,stock=self.inventory.snapshot(user,sub['work_id'])
         memo[user['id'],sub['work_id']]=(context,stock)
-        destination='vps' if rule['download_to_vps'] else 'cloud'
+        destination=releases.storage_target(rule)
         if not stock['cloud_verified']:return False
         self.store.cache_set(key,True,1800)
         aired=set(stock['aired_episodes']);expected=set(stock['expected_episodes'])
@@ -659,7 +666,12 @@ class RSS:
                     self.decision(sub['id'],item['key'],'PENDING')
                     try:
                         episodes=releases.normalized_episodes(item['release'],rule)
-                        reuse=self.inventory.reusable(snapshot,episodes,rule) if snapshot and rule['download_to_vps'] and not item.get('upgrade') else None
+                        destination=releases.storage_target(rule)
+                        strm=getattr(self,'strm',None)
+                        if destination=='strm':
+                            if not strm:raise AppError('STRM_DISABLED','STRM 未启用',409)
+                            strm.require_enabled()
+                        reuse=self.inventory.reusable(snapshot,episodes,rule) if snapshot and destination!='cloud' and not item.get('upgrade') else None
                         if snapshot and not snapshot['cloud_verified']:raise AppError('INVENTORY_UNAVAILABLE',snapshot['error'] or '库存未确认',409)
                         source=next((s for s in self.sources(sub) if s.key==item.get('source_key')),None)
                         magnet=self.workflow.authorize(user,reuse['transfer_id'])['magnet'] if reuse else item['magnet'] or torrent_magnet(self.feeds.torrent(source,item['torrent']),item['title'])
@@ -668,14 +680,16 @@ class RSS:
                                   'action':'upgrade' if item.get('upgrade') else 'complete'}
                         if context:
                             metadata['scope_key']=context['scope_key']
-                            metadata['acquisition']={'scope_key':context['scope_key'],'episodes':episodes,'destination':'vps' if rule['download_to_vps'] else 'cloud',
+                            metadata['acquisition']={'scope_key':context['scope_key'],'episodes':episodes,'destination':destination,
                                 'dedupe':rule['dedupe'],'version':item['release']['version'],'upgrade':bool(item.get('upgrade')),'verified_tasks':list({f['transfer_id'] for f in snapshot['cloud']}|set(snapshot.get('pending_tasks',[])))}
                         job=self.workflow.create(user,magnet,item['title'],work_id,subscription_id=sub['id'],subscription_revision=sub['revision'],naming=metadata)
                         if job is None:return
                         with self.store.transaction() as c:
                             c.execute('INSERT OR REPLACE INTO subscription_items VALUES(?,?,?)',(sub['id'],item['key'],job['id']))
                             c.execute('UPDATE subscription_claims SET transfer_id=? WHERE user_id=? AND subscription_id=? AND item_key=?',(job['id'],user['id'],sub['id'],item['key']))
-                            if rule['download_to_vps']:
+                            if destination=='strm':
+                                strm.put(c,user,job['id'],episodes,following=(sub['id'],sub['revision']))
+                            if destination=='vps':
                                 old=c.execute('SELECT episodes_json FROM following_downloads WHERE subscription_id=? AND transfer_id=?',(sub['id'],job['id'])).fetchone()
                                 combined=sorted(set(episodes)|set(json.loads(old['episodes_json']) if old else []))
                                 c.execute('INSERT INTO following_downloads(subscription_id,transfer_id,revision,episodes_json) VALUES(?,?,?,?) ON CONFLICT(subscription_id,transfer_id) DO UPDATE SET episodes_json=excluded.episodes_json,submitted=0,revision=excluded.revision',

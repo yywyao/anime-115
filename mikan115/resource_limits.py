@@ -1,0 +1,274 @@
+"""Local VPS resource limits and traffic accounting.
+
+The limits only govern work written to the local VPS.  Cloud transfer jobs
+never call this module.  Configuration is kept in the existing settings table
+and the usage/gate records are durable so a restart cannot lose a pause.
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import contextlib
+import json
+import shutil
+import time
+from pathlib import Path
+
+
+DEFAULTS = {
+    "enabled": True,
+    "monthly_limit_bytes": 0,
+    "reset_day": 1,
+    "disk_floor_bytes": 0,
+    "bandwidth_limit_bps": 0,
+    "max_concurrency": 1,
+    "window_start": 0,
+    "window_end": 0,
+    "window_days": [],
+    "ffprobe_enabled": False,
+}
+_INT_FIELDS = {
+    "monthly_limit_bytes": (0, 1 << 50),
+    "reset_day": (1, 28),
+    "disk_floor_bytes": (0, 1 << 50),
+    "bandwidth_limit_bps": (0, 1 << 40),
+    "max_concurrency": (1, 8),
+    "window_start": (0, 1439),
+    "window_end": (0, 1439),
+}
+_KINDS = {"vps_download", "strm_proxy"}
+
+
+class ResourceLimits:
+    """Persisted policy, gate state and separate VPS/STRM byte counters."""
+
+    def __init__(self, store):
+        self.store = store
+        with store.transaction() as db:
+            db.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS resource_gate (
+                    id INTEGER PRIMARY KEY CHECK(id=1), paused INTEGER NOT NULL DEFAULT 0,
+                    reason TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS traffic_usage (
+                    period TEXT NOT NULL, kind TEXT NOT NULL, bytes INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL, PRIMARY KEY(period, kind)
+                );
+                CREATE TABLE IF NOT EXISTS traffic_reservations (
+                    task_id TEXT PRIMARY KEY, period TEXT NOT NULL, bytes INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL
+                );
+                """
+            )
+            db.execute("INSERT OR IGNORE INTO resource_gate(id) VALUES(1)")
+        if not store.setting("resource_limits"):
+            store.set_setting("resource_limits", json.dumps(DEFAULTS, separators=(",", ":")))
+
+    @staticmethod
+    def _clean(value):
+        config = dict(DEFAULTS)
+        if isinstance(value, dict):
+            for key in config:
+                if key not in value:
+                    continue
+                if key in _INT_FIELDS:
+                    raw = value[key]
+                    if isinstance(raw, bool):
+                        raise ValueError(key)
+                    low, high = _INT_FIELDS[key]
+                    raw = int(raw)
+                    if not low <= raw <= high:
+                        raise ValueError(key)
+                    config[key] = raw
+                elif key in {"enabled", "ffprobe_enabled"}:
+                    if type(value[key]) is not bool:
+                        raise ValueError(key)
+                    config[key] = value[key]
+                elif key == "window_days":
+                    if not isinstance(value[key], list) or any(
+                        isinstance(day, bool) or not isinstance(day, int) or not 0 <= day <= 6
+                        for day in value[key]
+                    ):
+                        raise ValueError(key)
+                    config[key] = sorted(set(value[key]))
+        return config
+
+    def config(self):
+        try:
+            raw = json.loads(self.store.setting("resource_limits", "{}"))
+        except (TypeError, ValueError):
+            raw = {}
+        return self._clean(raw)
+
+    def configure(self, values):
+        if not isinstance(values, dict):
+            raise ValueError("resource_limits")
+        allowed = set(DEFAULTS)
+        unknown = set(values) - allowed
+        if unknown:
+            raise ValueError("unknown resource limit")
+        config = self._clean({**self.config(), **values})
+        self.store.set_setting("resource_limits", json.dumps(config, separators=(",", ":")))
+        return self.status()
+
+    @staticmethod
+    def _period(now, reset_day):
+        now = now.astimezone(_dt.timezone.utc)
+        if now.day < reset_day:
+            month = now.month - 1
+            year = now.year
+            if month == 0:
+                year, month = year - 1, 12
+        else:
+            year, month = now.year, now.month
+        return f"{year:04d}-{month:02d}-{reset_day:02d}"
+
+    def period(self, now=None):
+        now = now or _dt.datetime.now(_dt.timezone.utc)
+        return self._period(now, self.config()["reset_day"])
+
+    def usage(self, now=None):
+        period = self.period(now)
+        rows = self.store.all("SELECT kind,bytes FROM traffic_usage WHERE period=?", (period,))
+        values = {row["kind"]: int(row["bytes"]) for row in rows if row["kind"] in _KINDS}
+        values.setdefault("vps_download", 0)
+        values.setdefault("strm_proxy", 0)
+        values["total"] = values["vps_download"] + values["strm_proxy"]
+        values["period"] = period
+        return values
+
+    def record(self, kind, amount, now=None, task_id=None):
+        if kind not in _KINDS:
+            raise ValueError("traffic kind")
+        try:
+            amount = int(amount)
+        except (TypeError, ValueError):
+            raise ValueError("traffic bytes") from None
+        if amount < 0:
+            raise ValueError("traffic bytes")
+        if not amount:
+            return self.usage(now)
+        stamp = time.time()
+        with self.store.transaction() as db:
+            period = self.period(now)
+            db.execute(
+                "INSERT INTO traffic_usage(period,kind,bytes,updated_at) VALUES(?,?,?,?) "
+                "ON CONFLICT(period,kind) DO UPDATE SET bytes=bytes+excluded.bytes,updated_at=excluded.updated_at",
+                (period, kind, amount, stamp),
+            )
+            if task_id and kind == "vps_download":
+                db.execute("UPDATE traffic_reservations SET bytes=MAX(0,bytes-?),updated_at=? WHERE task_id=? AND period=?", (amount, stamp, str(task_id), period))
+        return self.usage(now)
+
+    def gate(self):
+        row = self.store.one("SELECT paused,reason,updated_at FROM resource_gate WHERE id=1")
+        return {"paused": bool(row and row["paused"]), "reason": str(row["reason"] if row else ""),
+                "updated_at": float(row["updated_at"] if row else 0)}
+
+    def pause(self, reason=""):
+        reason = str(reason or "VPS 已暂停")[:240]
+        with self.store.transaction() as db:
+            db.execute("UPDATE resource_gate SET paused=1,reason=?,updated_at=? WHERE id=1", (reason, time.time()))
+        return self.gate()
+
+    def resume(self):
+        with self.store.transaction() as db:
+            db.execute("UPDATE resource_gate SET paused=0,reason='',updated_at=? WHERE id=1", (time.time(),))
+        return self.gate()
+
+    @staticmethod
+    def _in_window(now, config):
+        start, end = config["window_start"], config["window_end"]
+        days = config["window_days"]
+        if start == end:
+            return not days or now.weekday() in days
+        minute = now.hour * 60 + now.minute
+        if start < end:
+            return (not days or now.weekday() in days) and start <= minute < end
+        # A window crossing midnight belongs to the day on which it starts;
+        # e.g. Monday 23:00–01:00 also includes Tuesday 00:30.
+        previous_day = (now.weekday() - 1) % 7
+        return ((not days or now.weekday() in days) and minute >= start) or (
+            minute < end and (not days or previous_day in days)
+        )
+
+    def reserve(self, task_id, amount, *, now=None, connection=None, free_bytes=None):
+        """Atomically reserve quota and a concurrency slot for one VPS task."""
+        task_id = str(task_id)
+        amount = max(0, int(amount or 0))
+        now = now or _dt.datetime.now(_dt.timezone.utc)
+        config = self.config();period = self._period(now, config["reset_day"]);stamp = time.time()
+        with (contextlib.nullcontext(connection) if connection is not None else self.store.transaction()) as db:
+            active=set()
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='library_tasks'").fetchone():
+                active={row['id'] for row in db.execute("SELECT id FROM library_tasks WHERE status='DOWNLOADING' AND lease_until>? AND id!=?",(stamp,task_id))}
+                db.execute("""DELETE FROM traffic_reservations WHERE task_id!=? AND NOT EXISTS
+                    (SELECT 1 FROM library_tasks t WHERE t.id=traffic_reservations.task_id AND t.status='DOWNLOADING' AND t.lease_until>?)""",(task_id,stamp))
+            reservations=list(db.execute('SELECT task_id,period,bytes FROM traffic_reservations WHERE task_id!=?',(task_id,)))
+            if len(active|{row['task_id'] for row in reservations})>=config['max_concurrency']:
+                return False,'已达到并发限制'
+            if free_bytes is not None and free_bytes<config['disk_floor_bytes']+amount+sum(row['bytes'] for row in reservations):
+                return False,'磁盘空间不足'
+            used_row = db.execute("SELECT bytes FROM traffic_usage WHERE period=? AND kind='vps_download'", (period,)).fetchone()
+            used = int(used_row["bytes"]) if used_row else 0
+            held=sum(row['bytes'] for row in reservations if row['period']==period or row['task_id'] in active)
+            if config["monthly_limit_bytes"] and used + held + amount > config["monthly_limit_bytes"]:
+                return False, "已达到流量配额"
+            db.execute("INSERT INTO traffic_reservations(task_id,period,bytes,updated_at) VALUES(?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET period=excluded.period,bytes=excluded.bytes,updated_at=excluded.updated_at", (task_id, period, amount, stamp))
+        return True, ""
+
+    def release(self, task_id):
+        with self.store.transaction() as db:
+            db.execute("DELETE FROM traffic_reservations WHERE task_id=?", (str(task_id),))
+
+    def check(self, root, expected_bytes=0, *, now=None, include_concurrency=True):
+        now = now or _dt.datetime.now(_dt.timezone.utc)
+        config = self.config()
+        gate = self.gate()
+        reasons = []
+        if gate["paused"]:
+            reasons.append(gate["reason"] or "VPS 已暂停")
+        if not config["enabled"]:
+            reasons.append("VPS 下载已暂停")
+        local = now.astimezone(_dt.timezone.utc)
+        if not self._in_window(local, config):
+            reasons.append("当前不在下载时段")
+        root = Path(root)
+        # A task directory is created only when its first file is written.
+        # Check the nearest existing authorized ancestor instead of pausing a
+        # fresh task just because its final directory does not exist yet.
+        disk_root = root
+        while not disk_root.exists() and disk_root != disk_root.parent:
+            disk_root = disk_root.parent
+        try:
+            free = int(shutil.disk_usage(disk_root).free)
+        except OSError:
+            free = None
+        floor = config["disk_floor_bytes"]
+        if free is None:
+            reasons.append("无法检查磁盘空间")
+        elif free < floor + max(0, int(expected_bytes or 0)):
+            reasons.append("磁盘空间不足")
+        used = self.usage(now)["vps_download"]
+        quota = config["monthly_limit_bytes"]
+        remaining = None if not quota else max(0, quota - used)
+        if quota and used + max(0, int(expected_bytes or 0)) > quota:
+            reasons.append("已达到流量配额")
+        try:
+            active = int(self.store.one("SELECT COUNT(*) AS count FROM library_tasks WHERE status='DOWNLOADING' AND lease_until>?", (time.time(),))["count"])
+        except Exception:
+            # ResourceLimits is also used by settings/status before the
+            # library schema is created during first boot.
+            active = 0
+        if include_concurrency and active >= config["max_concurrency"]:
+            reasons.append("已达到并发限制")
+        return {"allowed": not reasons, "reasons": reasons, "free_bytes": free,
+                "remaining_bytes": remaining, "active": active, "window": not any(x == "当前不在下载时段" for x in reasons)}
+
+    def status(self, root=None):
+        config = self.config()
+        result = {"config": config, "usage": self.usage(), "gate": self.gate(),
+                  "period": self.period()}
+        if root is not None:
+            result["check"] = self.check(root)
+        return result

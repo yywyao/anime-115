@@ -42,6 +42,7 @@ class Batch:
         return normalize_magnet(torrent_magnet(self.catalog.fetch(source.path, binary=True), item['title']))
 
     def queue(self, user, bid, items, rule,*,destination='cloud',action='complete',context=None,snapshot=None):
+        if destination=='strm':self.strm.require_enabled()
         work=self.catalog.work(bid)
         scope=self.catalog.tmdb_scope(work)
         if scope and scope[0]=='tv' and scope[2] is not None:
@@ -50,7 +51,7 @@ class Batch:
         if self.inventory and context is None:context,snapshot=self.inventory.snapshot(user,bid)
         prepared = []
         for item in items:
-            reusable=self.inventory.reusable(snapshot,releases.normalized_episodes(item['release'],rule),rule) if self.inventory and destination=='vps' and action!='upgrade' else None
+            reusable=self.inventory.reusable(snapshot,releases.normalized_episodes(item['release'],rule),rule) if self.inventory and destination!='cloud' and action!='upgrade' else None
             if reusable:
                 existing=self.workflow.authorize(user,reusable['transfer_id'])
                 prepared.append((existing['magnet'],{**item,'reusable':reusable}));continue
@@ -79,6 +80,8 @@ class Batch:
                     existing=self.workflow.authorize(user,reusable['transfer_id']);magnet=existing['magnet']
                 task = self.workflow.create(user, magnet, item['title'], bid, enqueue_only=True, naming=metadata)
                 tasks[task['id']] = task
+                if destination=='strm':
+                    downloads.append(self.strm.request(user,task['id'],releases.normalized_episodes(release,rule)))
                 if destination=='vps':
                     if reusable:
                         eps=set(releases.normalized_episodes(release,rule))
@@ -126,9 +129,9 @@ class Batch:
         bid=self.source_id(body.get('mikan_id'));action=body.get('action')
         destination=body.get('destination','cloud')
         if action not in {'missing','complete','upgrade'}:raise AppError('INVALID_LIBRARY_ACTION','请选择收集方式')
-        if destination not in {'cloud','vps'}:raise AppError('INVALID_DESTINATION','请选择保存位置')
+        if destination not in releases.STORAGE_TARGETS:raise AppError('INVALID_DESTINATION','请选择保存位置')
         rule=releases.rules(body.get('rules'));rule['allow_batches']=True
-        if action=='upgrade' and not any(rule[k] for k in ('group_ids','versions','resolutions')):
+        if action=='upgrade' and not any(rule[k] for k in ('group_ids','versions','resolutions','codecs','subtitle_modes')) and not rule.get('quality_min_score') and not rule.get('quality_target'):
             raise AppError('UPGRADE_PREFERENCE_REQUIRED','请选择字幕组、分辨率或字幕')
         selected=(set(self.release_ids(body['release_ids'])) if body['release_ids'] else set()) if 'release_ids' in body else None
         context,snapshot=self.inventory.snapshot(user,bid,refresh=body.get('refresh') is True or 'digest' in body)
@@ -147,10 +150,17 @@ class Batch:
             if not episodes or any(e<=0 or e>9999 for e in episodes):reason=reason or '集号未确认';unknown+=not bool(episodes)
             if not reason and action!='upgrade' and episodes&(owned|pending):reason='已有剧集' if episodes&owned else '正在处理'
             if not reason and targets is not None and not episodes&targets:reason='无需处理'
-            if not reason and action=='upgrade' and item['key'] in owned_hashes:reason='已有相同版本'
+            if not reason and action=='upgrade':
+                if episodes&pending:reason='正在处理'
+                elif not episodes<=owned:reason='无需升级'
+                elif rule.get('quality_min_score') or rule.get('quality_target'):
+                    matching=[file for file in snapshot[destination] if episodes.intersection(file['episodes'])]
+                    upgrade_rule={**rule,'revision_upgrade':True}
+                    if not matching or not all(releases.upgrade_allowed(item['release'],file.get('release') or {},upgrade_rule) for file in matching):reason='质量未提升'
+                elif item['key'] in owned_hashes:reason='已有相同版本'
             if reason:
                 excluded[reason]=excluded.get(reason,0)+1;continue
-            item={**item,'episodes':episodes};eligible.append(item)
+            item={**item,'episodes':episodes,'upgrade':action=='upgrade'};eligible.append(item)
             release=item['release'];gid=release['group_id']
             group=groups.setdefault(gid,{'subgroupId':gid,'subgroupName':release['group'] or '未标注字幕组','resources':[]})
             group['resources'].append({**item['resource'],'release':release,'episodes':sorted(episodes)})
@@ -173,4 +183,5 @@ class Batch:
                 'scope_key':context['scope_key'],'owned_episodes':sorted(owned),'pending_episodes':sorted(pending),
                 'missing_episodes':sorted(known-owned-pending),'available_episodes':sorted({e for item in eligible for e in item['episodes']}),
                 'selected_episodes':sorted({e for item in chosen for e in item['episodes']}),
-                'inventory_verified':snapshot['cloud_verified'],'inventory_error':snapshot['error'],'excluded':excluded,'unknown_resources':unknown}
+                'inventory_verified':snapshot['cloud_verified'],'inventory_error':snapshot['error'],'excluded':excluded,'unknown_resources':unknown,
+                'strm_enabled':bool(self.workflow.store.setting('strm_origin',''))}

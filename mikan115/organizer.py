@@ -4,9 +4,9 @@ from .errors import AppError
 from . import releases
 from . import naming_templates
 from . import episode_alignment
+from . import subtitles
 
 MEDIA={'.mkv','.mp4','.avi','.m4v','.ts','.webm','.mov'}
-SUBS={'.ass','.ssa','.srt','.sub','.idx','.vtt'}
 def clean(text,limit=100):
     text=unicodedata.normalize('NFKC',str(text));text=re.sub(r'[<>:"/\\|?*\x00-\x1f]','_',text).strip(' .')
     return text[:limit].strip(' .') or '未命名'
@@ -98,9 +98,14 @@ class Organizer:
         if not getattr(self.catalog,'metadata',None) or not self.catalog.metadata.status()['tmdb_configured']:
             self.store.log('info','naming','NAMING_PUBLIC_METADATA',tid,source='public')
         rows=self.store.all('SELECT * FROM transfer_files WHERE transfer_id=? ORDER BY path',(tid,));media=[f for f in rows if posixpath.splitext(f['name'])[1].casefold() in MEDIA]
-        plans=[];skipped=[];bases={};observed=set();episode_records={}
+        plans=[];skipped=[];videos={};observed=set();episode_records={}
+        originals={row['file_id']:row for row in self.store.all("SELECT file_id,old_path,new_path FROM rename_operations WHERE transfer_id=? AND status='DONE'",(tid,))}
         for f in media:
             name=posixpath.basename(f['name']);parsed=releases.parse(name)
+            candidates=[f['path']];old=originals.get(f['id'])
+            if old and name==posixpath.basename(old['new_path']):
+                candidates.append(posixpath.join(posixpath.dirname(f['path']),posixpath.basename(old['old_path'])))
+            videos[f['id']]=(candidates,None)
             prior=self.store.one('SELECT season,episodes FROM transfer_episode_numbers WHERE file_id=?',(f['id'],))
             if prior and not parsed['episodes']:
                 parsed.update(season=prior['season'],episodes=json.loads(prior['episodes']),explicit_season=True)
@@ -155,15 +160,14 @@ class Organizer:
                 base=clean(base,180)
             extension=posixpath.splitext(name)[1] if template_config['mode']=='original' else posixpath.splitext(name)[1].lower()
             new=posixpath.join(posixpath.dirname(f['path']),base+extension)
-            bases[posixpath.splitext(f['path'])[0]]=posixpath.splitext(new)[0]
+            videos[f['id']]=(candidates,new)
             if new!=f['path']:plans.append({'file_id':f['id'],'old_path':f['path'],'new_path':new,'old_name':f['name'],'new_name':new[len(task['task_path'])+1:],'size':f['size']})
+        sidecars=subtitles.rename_targets(videos,{f['id']:f['path'] for f in rows}) if template_config['mode']!='original' else {}
         for f in rows:
-            stem,ext=posixpath.splitext(f['path'])
-            if ext.casefold() not in SUBS:continue
-            matches=[(old,new) for old,new in bases.items() if stem==old or (stem.startswith(old+'.') and '/' not in stem[len(old):])]
-            if len(matches)!=1:continue
-            old,new=matches[0];target=new+stem[len(old):]+ext
+            target=sidecars.get(f['id'],f['path'])
             if target!=f['path']:plans.append({'file_id':f['id'],'old_path':f['path'],'new_path':target,'old_name':f['name'],'new_name':target[len(task['task_path'])+1:],'size':f['size']})
+            elif template_config['mode']!='original' and f['id'] not in sidecars and posixpath.splitext(f['name'])[1].lower() in subtitles.EXTENSIONS:
+                skipped.append({'name':f['name'],'reason':'字幕未匹配视频'})
         targets=set();existing={unicodedata.normalize('NFKC',f['path']).casefold():f['id'] for f in rows}
         for p in plans:
             key=unicodedata.normalize('NFKC',p['new_path']).casefold()
@@ -186,10 +190,13 @@ class Organizer:
             plan=self.preview(user,tid,override)
             if plan['coverage']['missing']:raise AppError('BATCH_EPISODES_MISSING','合集缺少已标注的集数，请核对文件清单',409)
             if digest!=plan['digest'] and not (pending and not plan['files']):raise AppError('RENAME_PLAN_CHANGED','文件或规则已变化，请重新预览',409)
+            layout=self.workflow.layout.row(tid) if self.workflow.layout else None
             for p in plan['_plans']:
-                self.workflow.scope(task)
                 relative=p['old_path'][len(task['task_path'])+1:]
-                _,pan=self.workflow.scope(task);parent,item=pan.locate_file(task['task_cid'],relative)
+                _,pan=self.workflow.scope(task)
+                if layout and layout['status']=='PUBLISHED':
+                    self.workflow.layout.check_file(task,pan,{'id':p['file_id'],'path':p['old_path'],'size':p['size']},layout)
+                parent,item=pan.locate_file(task['task_cid'],relative)
                 remote_id=str(item['fid'])
                 with self.store.transaction() as db:
                     db.execute('INSERT OR REPLACE INTO rename_operations VALUES(?,?,?,?,?,?,?,?,?)',(tid,p['file_id'],p['old_path'],p['new_path'],p['size'],'PREPARED',time.time(),remote_id,parent))
@@ -247,7 +254,7 @@ class Organizer:
                 if self.store.one('SELECT count(*) n FROM transfer_owners WHERE transfer_id=?',(row['transfer_id'],))['n']>1:raise AppError('SHARED_TASK','共享任务需管理员手动改名',409)
                 plan=self.preview(owner,row['transfer_id'])
                 if plan['coverage']['missing']:raise AppError('BATCH_EPISODES_MISSING','合集缺少已标注的集数，请核对文件清单',409)
-                if any(p['reason']!='附加内容' for p in plan['skipped']):raise AppError('NAME_UNCONFIRMED','部分文件集号未确认，请预览改名后核对',409)
+                if any(p['reason'] not in {'附加内容','字幕未匹配视频'} for p in plan['skipped']):raise AppError('NAME_UNCONFIRMED','部分文件集号未确认，请预览改名后核对',409)
                 if not plan['files']:
                     media=self.store.all('SELECT name FROM transfer_files WHERE transfer_id=?',(row['transfer_id'],))
                     if not any(posixpath.splitext(f['name'])[1].casefold() in MEDIA for f in media):raise AppError('NAME_UNCONFIRMED','未找到可改名的视频文件',409)

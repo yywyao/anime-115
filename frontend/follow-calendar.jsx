@@ -4,7 +4,7 @@ import {episodeRanges} from './collection-plan.js';
 
 const days=['周日','周一','周二','周三','周四','周五','周六','时间待定'];
 const statuses={waiting:'等待资源',transferring:'转存中',organizing:'待整理',downloading:'待下载',
- ready:'已入库',error:'异常',paused:'已暂停',review:'待复核',completed:'已完结',archived:'已归档'};
+ ready:'已入库',linking:'待生成 STRM',error:'异常',paused:'已暂停',review:'待复核',completed:'已完结',archived:'已归档'};
 
 export function FollowCalendar(){
  const {useState,useEffect}=window.Mikan115Runtime.React;
@@ -50,7 +50,7 @@ export function FollowCalendar(){
       <strong>{row.work.title}</strong> <span className="m115-pill">{statuses[row.state]}</span>
       {row.air_time&&<p>播出 <time dateTime={row.air_time}>{row.air_time.slice(11,16)}</time></p>}
       {row.latest&&<p>最新发布 第 {row.latest.episode} 集{row.latest.published_at&&<> · <time dateTime={row.latest.published_at}>{row.latest.published_at.slice(0,16).replace('T',' ')}</time></>}</p>}
-      {row.owned!==null&&<p>{row.destination==='vps'?'VPS':'115'} 已入库 {row.owned.length} 集{!row.verified?' · 待核对':''}</p>}
+      {row.owned!==null&&<p>{{cloud:'115',vps:'VPS',strm:'STRM'}[row.destination]} 已入库 {row.owned.length} 集{!row.verified?' · 待核对':''}</p>}
       {!!row.missing?.length&&<p>缺集 {episodeRanges(row.missing)}</p>}
       <div className="m115-actions">{row.enabled&&<button className="secondary-button" disabled={!!busy} onClick={()=>action(row)}>检查更新</button>}
        {!!row.missing?.length&&row.work.mikan_id&&<button className="secondary-button" onClick={()=>setWork({...row.work,destination:row.destination})}>补缺集</button>}</div>

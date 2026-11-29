@@ -97,3 +97,10 @@ class InventoryActions(Harness):
         self.app.workflow.poll(tid,True);self.app.organizer.tick();self.app.layout.tick()
         self.assertEqual(len(self.store.all('SELECT * FROM cloud_outputs')),2)
         self.assertIn('版本',self.store.one('SELECT name FROM transfer_files WHERE transfer_id=?',(tid,))['name'])
+
+    def test_quality_upgrade_plan_rejects_same_quality_revision_one(self):
+        self.own42()
+        body={**self.body(action='upgrade'),'rules':{'resolutions':['1080p'],'quality_target':{'resolution':'1080p'}}}
+        plan=self.app.batch.action(self.user,body)
+        self.assertEqual(plan['selected_episodes'],[])
+        self.assertIn('质量未提升',plan['excluded'])

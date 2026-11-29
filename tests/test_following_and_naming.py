@@ -201,6 +201,20 @@ class Naming(Harness):
         file=next(f for f in result['task']['files'] if f['name'].endswith('.mp4'))
         status,raw,_=self.request('GET',file['download_url'],binary=True);self.assertEqual(status,200);self.assertEqual(hashlib.sha256(raw).digest(),hashlib.sha256(PAYLOAD).digest())
         self.assertTrue(all(m['password'] for m in self.state.metas.values()));self.assertEqual(self.state.rename_count,2)
+
+    def test_preview_recovers_subtitle_from_original_video_name_after_video_was_renamed(self):
+        job=self.ready();task=self.store.one('SELECT * FROM transfers WHERE id=?',(job['id'],))
+        video_plan=self.app.organizer.preview(self.user,job['id'])
+        self.app.organizer.apply(self.user,job['id'],video_plan['digest'])
+        original='episode-01.chs.ass'
+        self.state.files[task['task_cid']].append({'name':original,'size':12,'fid':'90001'})
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO transfer_files(id,transfer_id,path,name,size) VALUES(?,?,?,?,?)',('s'*32,job['id'],task['task_path']+'/'+original,original,12))
+        plan=self.app.organizer.preview(self.user,job['id'])
+        expected=video_plan['files'][0]['new_name'].rsplit('.',1)[0]+'.ass'
+        self.assertEqual([item['new_name'] for item in plan['files']],[expected])
+        self.app.organizer.apply(self.user,job['id'],plan['digest'])
+        self.assertEqual(self.app.organizer.preview(self.user,job['id'])['files'],[])
     def test_collision_and_tampered_path_do_not_rename(self):
         job=self.ready();plan=self.app.organizer.preview(self.user,job['id']);task=self.store.one('SELECT * FROM transfers WHERE id=?',(job['id'],))
         target=plan['files'][0]['new_name'];self.state.files[task['task_cid']].append({'name':target,'size':1,'fid':'90002'})

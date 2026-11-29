@@ -96,7 +96,7 @@ Sonarr 暂不可用时，可依据已确认的作品、季号及资源集号完�
 
 ## 媒体服务与通知
 
-支持可选的媒体库刷新、NFO、手动 STRM 生成以及站内、Telegram 和 Webhook 通知。配置、权限及播放限制见 [自动化指南](automation.md)。
+支持媒体库刷新、NFO、STRM 入库、媒体对账、VPS 下载限制以及站内、Telegram 和 Webhook 通知。配置、权限及播放限制见 [自动化指南](automation.md)。
 
 ## 部署配置
 

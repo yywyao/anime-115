@@ -8,9 +8,23 @@ RESOLUTIONS=('2160p','1080p','720p','480p','unknown')
 CODECS=('h264','h265','av1','vp9','unknown')
 SUBTITLE_MODES=('external','soft','hard','unknown')
 SOURCE_PROFILES=('bluray','web','broadcast','unknown')
+QUALITY_RANKS={
+    'resolution': {'2160p':4,'1080p':3,'720p':2,'480p':1,'unknown':0},
+    'codec': {'av1':4,'h265':3,'h264':2,'vp9':2,'unknown':0},
+    'profile': {'bluray':3,'web':2,'broadcast':1,'unknown':0},
+    'subtitle_mode': {'soft':3,'external':2,'hard':1,'unknown':0},
+}
 DEFAULT_RULES={'group_ids':[],'versions':[],'resolutions':[],'include':[],'exclude':[],'dedupe':'episode','wait_minutes':0,'allow_batches':False,'min_episode':None,'max_episode':None,'rename':True,'season':None,'episode_offset':0,'episode_title':False,'download_to_vps':False,
                'group_priority':[],'version_priority':[],'resolution_priority':[],'codec_priority':[],'subtitle_priority':[],
-               'source_priority':[],'codecs':[],'subtitle_modes':[],'auto_fill':False,'revision_upgrade':False,'auto_archive':False}
+               'source_priority':[],'codecs':[],'subtitle_modes':[],'auto_fill':False,'revision_upgrade':False,'auto_archive':False,
+               'quality_min_score':0,'quality_target':{},'quality_weights':{},'storage_target':None}
+
+
+STORAGE_TARGETS=('cloud','vps','strm')
+
+
+def storage_target(rule):
+    return rule.get('storage_target') or ('vps' if rule.get('download_to_vps') else 'cloud')
 
 def parse(title,group_id='',group_name=''):
     title=unicodedata.normalize('NFKC',str(title or ''))[:500].replace('–','-').replace('—','-');lower=title.casefold()
@@ -33,7 +47,7 @@ def parse(title,group_id='',group_name=''):
         (r'(?<![a-z0-9])vp9(?![a-z0-9])','vp9')) if has(pattern)),'unknown')
     profile=next((name for pattern,name in (
         (r'\b(?:blu[ ._-]?ray|bdrip|bdr|bdremux|bd)(?![a-z0-9])','bluray'),
-        (r'\bweb[ ._-]?(?:dl|rip)\b','web'),(r'\b(?:hdtv|tv[ ._-]?rip)\b','broadcast')) if has(pattern)),'unknown')
+        (r'\bweb(?:[ ._-]?(?:dl|rip))?\b','web'),(r'\b(?:hdtv|tv[ ._-]?rip)\b','broadcast')) if has(pattern)),'unknown')
     season=None;episodes=[];explicit=False
     match=re.search(r'\bS(\d{1,2})[ ._-]*E(\d{1,4})(?:(\s*[-~至]\s*)E?(\d{1,4})(?![A-Za-z0-9])|[ ._]*E(\d{1,4}))?',title,re.I)
     if match:
@@ -42,12 +56,35 @@ def parse(title,group_id='',group_name=''):
             end=int(match[4])
             if start<=end<=start+500:episodes=list(range(start,end+1))
         else:episodes=sorted({start,int(match[5] or start)})
+        # Some release names enumerate a collected file as S01E01E02E03.
+        # Keep the explicit season and every bounded episode number.
+        if not match[4]:
+            prefix=re.match(r'(?i)\bS\d{1,2}(?:(?:[ ._-]*E)\d{1,4})+',title[match.start():])
+            if prefix:
+                values=[int(v) for v in re.findall(r'(?i)E(\d{1,4})',prefix[0])]
+                range_match=re.search(r'(?i)E(\d{1,4})\s*-\s*E?(\d{1,4})',prefix[0])
+                if range_match:
+                    begin,end=int(range_match[1]),int(range_match[2])
+                    if begin<=end<=begin+500:values.extend(range(begin,end+1))
+                tail=re.match(r'(?i)'+re.escape(prefix[0])+r'\s*-\s*E?(\d{1,4})',title[match.start():])
+                if tail and values:
+                    end=int(tail[1])
+                    if values[-1]<=end<=values[-1]+500:values.extend(range(values[-1]+1,end+1))
+                if len(values)>len(episodes) and max(values)<=9999:episodes=sorted(set(values))
     else:
         match=re.search(r'(?:第\s*|\b(?:episode|ep|e)[ ._-]*)(\d{1,4})(?:\s*[-~至]\s*(\d{1,4}))?\s*(?:集|话|話|\b)',title,re.I)
         if not match:match=re.search(r'(?:\s-\s*|[\[【])(\d{1,3})(?:\s*[-~至]\s*(\d{1,3}))?(?=v\d|[\]】\s_.(]|$)',title,re.I)
         if match:
             start=int(match[1]);end=int(match[2]) if match[2] else start
             if start<=end<=start+500:episodes=list(range(start,end+1))
+    # Bracketed comma/plus collections occur in addition to ordinary ranges.
+    # Restrict parsing to a bracketed token so dates and titles are not treated
+    # as episodes. Unknown or out-of-range values remain unparsed.
+    if not episodes:
+        multi=re.search(r'[\[【(（]\s*(\d{1,4}(?:\s*[,/&+、]\s*\d{1,4})+)\s*[\]】)）]',title)
+        if multi:
+            values=[int(v) for v in re.findall(r'\d{1,4}',multi[1])]
+            if values and max(values)<=9999:episodes=sorted(set(values))
     full=re.search(r'全\s*(\d{1,3})\s*[集话話]',title)
     if season is None:
         marked=re.search(r'第\s*([零〇一二三四五六七八九十\d]{1,3})\s*季|\bseason[ ._-]*(\d{1,2})\b|\b(\d{1,2})(?:st|nd|rd|th)[ ._-]+season\b|\bS(\d{1,2})(?=[ ._\-\]\s]|$)',title,re.I)
@@ -73,6 +110,8 @@ def rules(value=None):
     if value is None:value={}
     if not isinstance(value,dict) or set(value)-set(DEFAULT_RULES):raise AppError('INVALID_RULES','追新规则无效')
     out={**DEFAULT_RULES,**value}
+    if out['storage_target'] is not None and out['storage_target'] not in STORAGE_TARGETS:
+        raise AppError('INVALID_DESTINATION','请选择保存位置')
     vocab={'versions':VERSIONS,'version_priority':VERSIONS,'resolutions':RESOLUTIONS,'resolution_priority':RESOLUTIONS,
            'codecs':CODECS,'codec_priority':CODECS,'subtitle_modes':SUBTITLE_MODES,'subtitle_priority':SUBTITLE_MODES,
            'source_priority':SOURCE_PROFILES}
@@ -91,7 +130,77 @@ def rules(value=None):
     if out['min_episode'] is not None and out['max_episode'] is not None and out['min_episode']>out['max_episode']:raise AppError('INVALID_RULES','起始集数不能大于结束集数')
     for key in ['allow_batches','rename','episode_title','download_to_vps','auto_fill','revision_upgrade','auto_archive']:
         if not isinstance(out[key],bool):raise AppError('INVALID_RULES','规则开关无效')
+    score=out.get('quality_min_score',0)
+    if isinstance(score,bool) or not isinstance(score,int) or not 0<=score<=1400:raise AppError('INVALID_RULES','质量分数无效')
+    target=out.get('quality_target') or {}
+    if not isinstance(target,dict) or set(target)-{'resolution','codec','profile','subtitle_mode','version'}:
+        raise AppError('INVALID_RULES','质量目标无效')
+    target_vocab={'resolution':RESOLUTIONS,'codec':CODECS,'profile':SOURCE_PROFILES,
+                  'subtitle_mode':SUBTITLE_MODES,'version':VERSIONS}
+    for key,tokens in target_vocab.items():
+        if key in target and target[key] not in tokens:raise AppError('INVALID_RULES','质量目标无效')
+    out['quality_target']={key:value for key,value in target.items() if value!='unknown'}
+    weights=out.get('quality_weights') or {}
+    if not isinstance(weights,dict) or set(weights)-set(QUALITY_RANKS):raise AppError('INVALID_RULES','质量权重无效')
+    for key,value in weights.items():
+        if isinstance(value,bool) or not isinstance(value,int) or not 0<=value<=100:raise AppError('INVALID_RULES','质量权重无效')
+    out['quality_weights']=dict(weights)
     return out
+
+
+def quality_score(release,weights=None):
+    """Return a deterministic score for known release attributes.
+
+    This is only a sorting signal.  Unknown attributes contribute zero and are
+    never silently replaced with a guessed value.
+    """
+    release=release or {};weights={**{'resolution':100,'codec':10,'profile':5,'subtitle_mode':1},**(weights or {})}
+    return sum(QUALITY_RANKS[field].get(release.get(field,'unknown'),0)*weights[field] for field in QUALITY_RANKS)
+
+
+def quality_target_match(release,target):
+    """Check a configured minimum quality target without fuzzy identity logic."""
+    if not target:return True
+    release=release or {}
+    for field,expected in target.items():
+        actual=release.get(field,'unknown')
+        if actual=='unknown':return False
+        if field in QUALITY_RANKS:
+            if QUALITY_RANKS[field].get(actual,0)<QUALITY_RANKS[field].get(expected,0):return False
+        elif field=='version' and actual!=expected:return False
+    return True
+
+
+def quality_reason(release,rule):
+    target=rule.get('quality_target') or {}
+    if target and not quality_target_match(release,target):return '资源质量未达到目标'
+    minimum=rule.get('quality_min_score',0)
+    if minimum and quality_score(release,rule.get('quality_weights'))<minimum:return '资源质量分数不足'
+    return ''
+
+
+def upgrade_allowed(current,existing,rule):
+    """Return whether a queued item may supersede an owned release.
+
+    The work/season/episode identity is checked by the caller.  Here we keep
+    the provider group stable and require either a higher revision with the
+    same quality attributes or a configured quality target that the old file
+    did not satisfy.  This prevents rule edits from creating duplicate jobs.
+    """
+    if not rule.get('revision_upgrade'):return False
+    current=current or {};existing=existing or {}
+    if not current.get('group_id') or current.get('group_id')!=existing.get('group_id'):return False
+    fields=('version','resolution','codec','subtitle_mode')
+    known=lambda obj:all(obj.get(field) not in (None,'','unknown') for field in fields)
+    target=rule.get('quality_target') or {}
+    if target and quality_target_match(current,target) and not quality_target_match(existing,target):
+        return True
+    minimum=rule.get('quality_min_score',0)
+    if minimum and quality_score(current,rule.get('quality_weights'))>=minimum and quality_score(existing,rule.get('quality_weights'))<minimum:
+        return True
+    if not known(current):return False
+    return (current.get('revision',1)>existing.get('revision',1) and
+            all(current.get(field)==existing.get(field) for field in fields))
 
 def admit(item,rule):
     r=item['release'];title=unicodedata.normalize('NFKC',item['title']).casefold()
@@ -100,6 +209,8 @@ def admit(item,rule):
     if rule['resolutions'] and r['resolution'] not in rule['resolutions']:return '分辨率不符'
     if rule.get('codecs') and r.get('codec','unknown') not in rule['codecs']:return '视频编码不符'
     if rule.get('subtitle_modes') and r.get('subtitle_mode','unknown') not in rule['subtitle_modes']:return '字幕类型不符'
+    quality_error=quality_reason(r,rule)
+    if quality_error:return quality_error
     if any(unicodedata.normalize('NFKC',v).casefold() not in title for v in rule['include']):return '缺少必含词'
     if any(unicodedata.normalize('NFKC',v).casefold() in title for v in rule['exclude']):return '命中排除词'
     if r['batch'] and not rule['allow_batches']:return '合集未启用'
@@ -116,12 +227,17 @@ def priority(item,rule):
     r=item['release']
     def rank(values,v):return values.index(v) if v in values else len(values)
     versions=rule.get('version_priority') or rule['versions']
+    dimensions=rule.get('quality_weights')
+    score=-quality_score(r,dimensions)
+    resolution=rule.get('resolution_priority') or rule['resolutions']
     return (rank(rule.get('group_priority') or rule['group_ids'],r['group_id']),
             rank(versions,r['version']) if versions else int(r['version']=='unknown'),
             rank(rule.get('subtitle_priority') or [],r.get('subtitle_mode')),
-            rank(rule.get('resolution_priority') or rule['resolutions'] or ['1080p','2160p','720p','480p','unknown'],r['resolution']),
+            rank(resolution,r['resolution']),
             rank(rule.get('codec_priority') or [],r.get('codec')),
             rank(rule.get('source_priority') or [],r.get('profile')),
+            score if dimensions else rank(['1080p','2160p','720p','480p','unknown'],r['resolution']),
+            score,
             -r['revision'],item['key'])
 
 def episode_keys(item,rule):

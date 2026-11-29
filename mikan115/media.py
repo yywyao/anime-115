@@ -196,14 +196,27 @@ class MediaServerManager:
         config = self._config(row)
         provider, url = config["provider"], config["url"]
         if action == "system":
-            path = "/identity" if provider == "plex" else "/System/Info"
-            return self.http.json("GET", url + path, headers=self._headers(config))
+            if provider == 'plex':
+                return self._provider_call(row,'libraries')
+            data=self.http.json('GET',url+'/System/Info',headers=self._headers(config))
+            if not isinstance(data.get('Id'),str) or not data['Id']:
+                raise ProviderError('INVALID_MEDIA_RESPONSE','媒体服务响应无效')
+            return data
         if action == "libraries":
             path = "/library/sections" if provider == "plex" else "/Library/VirtualFolders"
-            return self.http.json("GET", url + path, headers=self._headers(config), allow_list=provider != "plex")
+            data=self.http.json('GET',url+path,headers=self._headers(config),allow_list=provider!='plex')
+            if provider=='plex':
+                container=data.get('MediaContainer')
+                if not isinstance(container,dict):raise ProviderError('INVALID_MEDIA_RESPONSE','媒体服务响应无效')
+                data=container.get('Directory',[])
+            if not isinstance(data,list) or any(not isinstance(value,dict) for value in data):
+                raise ProviderError('INVALID_MEDIA_RESPONSE','媒体服务响应无效')
+            return data
         if action == "refresh":
             if provider == "plex":
-                for library_id in self._library_ids(row):
+                libraries=self._library_ids(row)
+                if not libraries:raise AppError('MEDIA_LIBRARY_REQUIRED','请选择媒体库',409)
+                for library_id in libraries:
                     self.http.open("POST", f"{url}/library/sections/{urllib.parse.quote(str(library_id), safe='')}/refresh", headers=self._headers(config)).close()
                 return {"accepted": True}
             payload = {"Updates": [{"Path": path,"UpdateType":"Created"} for path in (body or [])]}
@@ -215,22 +228,15 @@ class MediaServerManager:
         configured = json.loads(row["libraries_json"] or "[]")
         if configured:
             return configured
-        try:
-            rows = self._provider_call(row, "libraries")
-            if row["provider"] == "plex":
-                return [x.get("key") for x in (rows.get("MediaContainer",rows).get("Directory") or []) if x.get("key")]
-            return [x.get("Id") for x in (rows or []) if x.get("Id")]
-        except AppError:
-            return []
+        rows=self._provider_call(row,'libraries')
+        key='key' if row['provider']=='plex' else 'Id'
+        return [value[key] for value in rows if value.get(key)]
 
     def libraries(self, server_id):
         row = self._row(server_id)
         if not row:
             raise AppError("MEDIA_SERVER_NOT_FOUND", "媒体服务不存在", 404)
-        data = self._provider_call(row, "libraries")
-        if row["provider"] == "plex":
-            return data.get("MediaContainer",data).get("Directory") or []
-        return data or []
+        return self._provider_call(row,'libraries')
 
     def check(self, server_id):
         row = self._row(server_id)
@@ -351,9 +357,9 @@ class NfoWriter:
     def __init__(self, root):
         self.root = Path(root).resolve()
 
-    def write(self, video_path, metadata, episode=None, *, series_path=None, overwrite=False):
+    def write(self, video_path, metadata, episode=None, *, series_path=None, overwrite=False, strm=False):
         video = _safe_relative(Path(video_path), self.root)
-        if not video.is_file() or video.suffix.lower() not in _VIDEO_EXTENSIONS:
+        if not video.is_file() or video.suffix.lower() not in (_VIDEO_EXTENSIONS|{'.strm'} if strm else _VIDEO_EXTENSIONS):
             raise AppError("MEDIA_FILE_NOT_READY", "媒体文件尚未完成入库", 409)
         if not isinstance(metadata, dict):
             raise AppError("INVALID_MEDIA_METADATA", "媒体元数据无效")

@@ -39,6 +39,9 @@ from .follow_calendar import FollowCalendar
 from .episode_alignment import evaluate as evaluate_numbering
 from . import naming_templates
 from .media import MediaServerManager, NfoWriter, StrmManager, _url as media_url
+from .media_probe import MediaProbe
+from .strm_library import StrmLibrary
+from .reconcile import MediaReconciler
 
 
 class Application:
@@ -53,15 +56,23 @@ class Application:
         self.rss.episode_aligner=self.align_episode
         self.sonarr=Sonarr(self.store,config=config);self.organizer=Organizer(self.store,self.workflow,self.catalog,self.sonarr)
         self.library=Library(self.store,self.workflow,catalog=self.catalog)
+        self.limits=self.library.limits
+        self.media_probe=MediaProbe(self.store,self.library.root)
         self.media=MediaServerManager(self.store,self.library.root)
         self.nfo=NfoWriter(self.library.root)
         self.strm=StrmManager(self.store,self.library.root,endpoint='/api/strm')
         self.library.media=self.media
         self.library.nfo=self.nfo
+        self.strm_library=StrmLibrary(self.store,self.workflow,self.library,self.strm,self.media)
         self.inventory=Inventory(self.store,self.catalog,self.workflow,self.library)
+        self.reconciler=MediaReconciler(self.store,self.library,self.workflow,self.catalog,self.strm_library)
+        self.inventory.reconcile=self.reconciler
+        self.inventory.strm=self.strm_library
         self.calendar=FollowCalendar(self.store,self.inventory)
         self.batch=Batch(self.catalog,self.workflow,self.library,self.inventory)
         self.rss.inventory=self.inventory
+        self.rss.strm=self.strm_library
+        self.batch.strm=self.strm_library
         self.workflow.inventory=self.inventory
         self.tracking_catalog=TrackingCatalog(self.catalog,self.metadata)
         self.updates=Updates(self.store,config)
@@ -70,7 +81,7 @@ class Application:
         self.magnet_import=MagnetImport(self.workflow,self.inventory,self.library,self.catalog)
         if self.auth.setup_required() and not config.setup_token and not self.store.setting('setup_token'):
             self.store.set_setting('setup_token',secrets.token_urlsafe(32))
-        self.stop_event=threading.Event();self.worker=None;self.library_worker=None;self.notification_worker=None;self.media_worker=None
+        self.stop_event=threading.Event();self.worker=None;self.library_worker=None;self.notification_worker=None;self.media_worker=None;self.reconcile_worker=None
 
     def align_episode(self,item,sub,rule):
         if item.get('binding_error') or not item.get('scope_key'):
@@ -98,22 +109,39 @@ class Application:
                 self.stop_event.wait(max(1,self.config.worker_interval))
         self.worker=threading.Thread(target=run,name='mikan115-worker',daemon=True);self.worker.start()
         def run_library():
+            running=[]
             while not self.stop_event.is_set():
-                try:self.rss.enqueue_downloads(self.library);self.library.tick()
+                try:
+                    running=[worker for worker in running if worker.is_alive()]
+                    if self.store.setting('update_maintenance')!='1':
+                        self.rss.enqueue_downloads(self.library);self.library.tick(0)
+                        for _ in range(self.limits.config()['max_concurrency']-len(running)):
+                            if self.stop_event.is_set() or self.store.setting('update_maintenance')=='1':break
+                            row=self.library._claim()
+                            if not row:break
+                            worker=threading.Thread(target=self.library._process,args=(row,),name='mikan115-download',daemon=True)
+                            worker.start();running.append(worker)
                 except Exception as error:
                     self.store.log('error','library','WORKER_FAILED',code=getattr(error,'code','UNEXPECTED_ERROR'))
                     print('Library worker failed; durable task state retained.',flush=True)
                 self.stop_event.wait(max(1,self.config.worker_interval))
+            for worker in running:worker.join(timeout=1)
         self.library_worker=threading.Thread(target=run_library,name='mikan115-library',daemon=True);self.library_worker.start()
         def run_media():
             while not self.stop_event.is_set():
                 try:
                     if self.store.setting('update_maintenance')!='1':
-                        self.library.tick_media();self.media.tick()
+                        self.strm_library.tick();self.strm_library.postprocess();self.strm_library.check_due();self.library.tick_media();self.media.tick()
                 except Exception:
                     self.store.log('warning','library','WORKER_FAILED',code='MEDIA_WORKER_FAILED')
                 self.stop_event.wait(5)
         self.media_worker=threading.Thread(target=run_media,name='mikan115-media',daemon=True);self.media_worker.start()
+        def run_reconcile():
+            while not self.stop_event.wait(30):
+                try:
+                    if self.store.setting('update_maintenance')!='1':self.reconciler.tick()
+                except Exception:self.store.log('warning','library','WORKER_FAILED',code='RECONCILE_WORKER_FAILED')
+        self.reconcile_worker=threading.Thread(target=run_reconcile,name='mikan115-reconcile',daemon=True);self.reconcile_worker.start()
         def run_notifications():
             import time
             next_check=0
@@ -135,6 +163,7 @@ class Application:
         if self.library_worker:self.library_worker.join(timeout=2)
         if self.notification_worker:self.notification_worker.join(timeout=2)
         if self.media_worker:self.media_worker.join(timeout=2)
+        if self.reconcile_worker:self.reconcile_worker.join(timeout=2)
         self.rss.close()
         self.updates.close()
         if hasattr(self.catalog,'close'):self.catalog.close()
@@ -277,6 +306,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if m:return self.send_download(self.session(),m[1],m[2])
             m=re.fullmatch(r'/api/tasks/([a-f0-9]{32})/vps-download',path)
             if m:return self.send_json(self.app.library.task(self.session(),m[1]))
+            m=re.fullmatch(r'/api/tasks/([a-f0-9]{32})/probe',path)
+            if m:
+                user=self.session();self.app.library._authorize(user,self.app.library._task_row(m[1]))
+                return self.send_json(self.app.media_probe.results(m[1]))
             if path=='/api/subscriptions':return self.send_json({'subscriptions':self.app.rss.list(self.session(),q.get('scope')=='all'),'settings':self.app.rss.settings()})
             if path=='/api/subscriptions/calendar':
                 return self.send_json(self.app.calendar.list(self.session(),q.get('page','1')))
@@ -322,12 +355,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path=='/api/settings/media':
                 self.session(admin=True);return self.send_json({**self.app.media.status(),'nfo_enabled':self.app.store.setting('nfo_enabled','0')=='1',
                     'strm_origin':self.app.store.setting('strm_origin','')})
+            if path in ('/api/settings/resource-limits','/api/settings/traffic'):
+                self.session(admin=True);return self.send_json(self.app.limits.status(self.app.library.root))
+            if path=='/api/settings/reconcile':
+                self.session(admin=True);return self.send_json(self.app.reconciler.latest())
+            m=re.fullmatch(r'/api/settings/reconcile/runs/([A-Fa-f0-9]{16,64})',path)
+            if m:
+                self.session(admin=True);return self.send_json(self.app.reconciler.run(m[1]))
             if path=='/api/strm':
                 user=self.session()
-                transfer=q.get('transfer_id','')
-                return self.send_json({'enabled':bool(self.app.store.setting('strm_origin')),
-                    'items':[{'id':r['id'],'name':Path(r['target_path']).name,'transfer_id':r['transfer_id'],'status':r['status']}
-                             for r in self.app.strm.inventory(user['id'],transfer) if r['status'] in {'ACTIVE','REVOKED'}]})
+                if q.get('availability')=='1':return self.send_json({'enabled':bool(self.app.store.setting('strm_origin'))})
+                return self.send_json(self.app.strm_library.status(user,q.get('transfer_id','')))
             m=re.fullmatch(r'/api/settings/media/([^/]+)/libraries',path)
             if m:
                 self.session(admin=True);return self.send_json({'libraries':self.app.media.libraries(m[1])})
@@ -430,6 +468,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         if value:db.execute("INSERT OR REPLACE INTO settings VALUES('strm_bound_origin',?)",(value,))
                     return self.send_json({'strm_origin':value})
                 return self.send_json(self.app.media.configure(data.get('id'),data))
+            if path=='/api/settings/resource-limits':
+                self.session(admin=True,csrf=True)
+                if 'paused' in data:
+                    if set(data)!={'paused'} or type(data['paused']) is not bool:
+                        raise AppError('INVALID_RESOURCE_LIMITS','限制设置无效',400)
+                    return self.send_json(self.app.limits.resume() if not data['paused'] else self.app.limits.pause())
+                try:
+                    return self.send_json(self.app.limits.configure(data))
+                except (TypeError,ValueError):
+                    raise AppError('INVALID_RESOURCE_LIMITS','限制设置无效',400) from None
+            m=re.fullmatch(r'/api/tasks/([a-f0-9]{32})/probe',path)
+            if m:
+                user=self.session(csrf=True);row=self.app.library._task_row(m[1]);self.app.library._authorize(user,row)
+                if not self.app.limits.config()['ffprobe_enabled']:
+                    raise AppError('FFPROBE_DISABLED','请先启用媒体检测',409)
+                file_ids=data.get('file_ids')
+                if file_ids is not None and (not isinstance(file_ids,list) or len(file_ids)>50):
+                    raise AppError('MEDIA_PROBE_FILE_INVALID','所选媒体文件无效',400)
+                return self.send_json(self.app.media_probe.probe_task(m[1],file_ids))
+            if path=='/api/settings/reconcile/scan':
+                self.session(admin=True,csrf=True)
+                if set(data)-{'scope','root_name','series_key','cloud_dirs'}:raise AppError('INVALID_SCAN_FIELDS','扫描设置无效')
+                return self.send_json(self.app.reconciler.scan(str(data.get('scope') or 'local'),root_name=data.get('root_name',''),series_key=data.get('series_key',''),cloud_dirs=data.get('cloud_dirs') or ()),202)
+            m=re.fullmatch(r'/api/settings/reconcile/plans/([A-Fa-f0-9]{16,64})/confirm',path)
+            if m:
+                self.session(admin=True,csrf=True)
+                if set(data)-{'entry_ids','work_id','season'}:raise AppError('INVALID_RECONCILE_FIELDS','确认数据无效')
+                return self.send_json(self.app.reconciler.confirm(m[1],data.get('entry_ids',[]),work_id=data.get('work_id',''),season=data.get('season')))
             m=re.fullmatch(r'/api/settings/media/([^/]+)/(check|retry)',path)
             if m:
                 self.session(admin=True)
@@ -481,8 +547,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send_json({'tasks':tasks,'failed':failed},202)
             m=re.fullmatch(r'/api/transfers/([a-f0-9]{32})/strm',path)
             if m:
-                with self.app.workflow.connection_lock:
-                    return self.send_json(self.create_cloud_strm(user,m[1],data),201)
+                return self.send_json(self.app.strm_library.create(user,m[1],data),201)
+            if path=='/api/strm/queue':
+                if set(data)!={'task_ids'}:raise AppError('INVALID_STRM_REQUEST','请选择转存任务')
+                return self.send_json(self.app.strm_library.requests(user,data['task_ids']),202)
+            m=re.fullmatch(r'/api/strm/([a-f0-9]{32})/(check|repair)',path)
+            if m:return self.send_json(self.app.strm_library.inspect(user,m[1],repair=m[2]=='repair'))
             m=re.fullmatch(r'/api/strm/([a-f0-9]{32})/revoke',path)
             if m:
                 with self.app.workflow.connection_lock:return self.send_json(self.app.strm.revoke(m[1],user['id']))
@@ -555,47 +625,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except AppError as e:self.send_json({'error':e.message,'message':e.message,'code':e.code},e.status)
         except (BrokenPipeError,ConnectionError):self.close_connection=True
         except Exception:self.send_json({'error':'服务暂时无法处理请求','code':'INTERNAL_ERROR'},500)
-
-    def create_cloud_strm(self,user,transfer_id,data):
-        if not isinstance(data,dict) or set(data)-{'file_ids'}:
-            raise AppError('INVALID_STRM_REQUEST','STRM 请求无效')
-        task=self.app.workflow.authorize(user,transfer_id)
-        if task['state']!='FILES_READY':raise AppError('FILES_NOT_READY','转存完成后可生成 STRM',409)
-        origin=self.app.store.setting('strm_origin','')
-        if not origin:raise AppError('STRM_DISABLED','请在设置中填写 STRM 播放地址',409)
-        if self.app.store.setting('update_maintenance')=='1':raise AppError('UPDATE_IN_PROGRESS','更新中，请稍后再试',503)
-        _,pan=self.app.workflow.scope(task)
-        rows=self.app.store.all('SELECT * FROM transfer_files WHERE transfer_id=? ORDER BY name',(transfer_id,))
-        requested=data.get('file_ids')
-        if requested is not None and (not isinstance(requested,list) or not 1<=len(requested)<=100
-                or any(not isinstance(fid,str) or not re.fullmatch('[a-f0-9]{32}',fid) for fid in requested)):
-            raise AppError('INVALID_STRM_REQUEST','请选择有效文件')
-        wanted={str(value) for value in requested} if requested is not None else None
-        layout=self.app.layout.row(transfer_id) if self.app.layout else None
-        if not layout or layout['status']!='PUBLISHED' or not layout.get('series_name'):
-            raise AppError('STRM_LAYOUT_NOT_READY','请先完成云端整理后生成 STRM',409)
-        relative=self.app.library._safe_name(layout.get('target_path') or layout['series_name'])
-        base=self.app.library.root/'.strm'/relative
-        rows=[item for item in rows if (wanted is None or item['id'] in wanted)
-              and Path(item['name']).suffix.lower() in {'.mkv','.mp4','.avi','.mov','.webm','.ts','.m2ts','.flv','.wmv'}]
-        if wanted is not None and wanted!={item['id'] for item in rows}:
-            raise AppError('INVALID_STRM_REQUEST','所选视频已变化，请刷新')
-        if len(rows)>100:raise AppError('INVALID_STRM_REQUEST','一次最多选择 100 个视频')
-        result=[]
-        for item in rows:
-            target=base/Path(item['name']).name
-            self.app.layout.check_file(task,pan,item,layout)
-            result.append(self.app.strm.create_cloud(transfer_id,item['id'],user['id'],target,item['name'],item['size'],base_url=origin))
-        if not result:raise AppError('STRM_FILES_NOT_FOUND','没有可生成 STRM 的视频文件',409)
-        from .notifications import emit
-        for item in result:
-            emit(self.app.store,'strm_ready',item['id'])
-        try:
-            records=self.app.strm.inventory(user['id'],transfer_id)
-            self.app.media.enqueue_paths('strm:'+transfer_id,[r['target_path'] for r in records if r['status']=='ACTIVE'])
-        except (AppError,OSError):
-            self.app.store.log('warning','library','TASK_ERROR',transfer_id,code='MEDIA_QUEUE_FAILED')
-        return {'transfer_id':transfer_id,'items':result,'mode':'cloud'}
 
     def send_strm(self,token):
         if not self.app.store.setting('strm_origin',''):raise AppError('STRM_DISABLED','STRM 已停用',404)
@@ -671,6 +700,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if completed:
                     with self.app.store.transaction() as c:c.execute('UPDATE transfer_files SET downloads=downloads+1 WHERE id=?',(fid,))
                 self.app.store.event(tid,'DOWNLOAD_STREAM_FINISHED' if completed else 'DOWNLOAD_STREAM_INTERRUPTED',f'Alist 下载流已发送 {total} 字节')
+            if self.command!='HEAD' and inline and total:
+                try:self.app.limits.record('strm_proxy',total)
+                except Exception:self.app.store.log('warning','media','TRAFFIC_ACCOUNTING_FAILED',tid,code='TRAFFIC_ACCOUNTING_FAILED')
 
 
 def main():

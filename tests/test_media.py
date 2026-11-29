@@ -1,6 +1,8 @@
 import io
 import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -74,6 +76,55 @@ class MediaFeatures(unittest.TestCase):
         self.assertEqual(manager.status('home')['pending_refreshes'], 1)
         manager.tick()
         self.assertEqual(manager.status('home')['pending_refreshes'], 0)
+
+    def test_media_providers_use_authenticated_http_and_accept_empty_refresh(self):
+        calls=[]
+        class MediaAPI(BaseHTTPRequestHandler):
+            def log_message(self,*args):pass
+
+            def do_GET(self):self.respond()
+
+            def do_POST(self):self.respond()
+
+            def respond(self):
+                provider,_,path=self.path.lstrip('/').partition('/')
+                headers={'plex':'X-Plex-Token','emby':'X-Emby-Token','jellyfin':'X-Emby-Token'}
+                if self.headers.get(headers.get(provider,''))!='fixture-media-key':
+                    self.send_error(401);return
+                raw=self.rfile.read(int(self.headers.get('Content-Length',0)))
+                body=json.loads(raw) if raw else None
+                calls.append((provider,self.command,path,body))
+                records={('plex','library/sections'):{'MediaContainer':{'Directory':[{'key':'1','title':'Anime'}]}},
+                         ('emby','System/Info'):{'Id':'emby-fixture'},('jellyfin','System/Info'):{'Id':'jellyfin-fixture'},
+                         ('emby','Library/VirtualFolders'):[{'ItemId':'1','Name':'Anime'}],
+                         ('jellyfin','Library/VirtualFolders'):[{'ItemId':'1','Name':'Anime'}]}
+                if self.command=='GET' and (provider,path) in records:
+                    raw=json.dumps(records[provider,path]).encode()
+                elif self.command=='POST' and path in {'library/sections/1/refresh','Library/Media/Updated','Items/1/Refresh?Recursive=true'}:
+                    self.send_response(204);self.end_headers();return
+                else:self.send_error(404);return
+                self.send_response(200);self.send_header('Content-Type','application/json')
+                self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
+
+        server=ThreadingHTTPServer(('127.0.0.1',0),MediaAPI)
+        worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start()
+        self.addCleanup(server.server_close);self.addCleanup(server.shutdown)
+        manager=MediaServerManager(self.store,self.library)
+        video=self.library/'episode.mkv';video.write_bytes(b'fixture')
+        for provider in ('emby','jellyfin','plex'):
+            with self.subTest(provider=provider):
+                url=f'http://127.0.0.1:{server.server_port}/{provider}'
+                manager.configure(provider,{'provider':provider,'url':url,'token':'fixture-media-key',
+                                             'libraries':['1'],'path_map':{'.':'/media'}})
+                self.assertTrue(manager.check(provider)['ready'])
+                self.assertEqual(len(manager.libraries(provider)),1)
+                self.assertTrue(manager.refresh(provider,[video])['accepted'])
+                self.assertTrue(manager.refresh_selected(provider)['accepted'])
+        self.assertIn(('plex','POST','library/sections/1/refresh',None),calls)
+        for provider in ('emby','jellyfin'):
+            self.assertIn((provider,'POST','Library/Media/Updated',{'Updates':[{'Path':'/media/episode.mkv','UpdateType':'Created'}]}),calls)
+        manager.configure('plex',{'token':'fixture-invalid-key'})
+        with self.assertRaises(AppError):manager.check('plex')
 
     def test_nfo_contains_only_explicit_metadata_and_is_scoped(self):
         video = self.library / 'Series' / 'Series - S01E01.mkv'

@@ -1,4 +1,5 @@
 import json
+import datetime
 from pathlib import Path
 import tempfile
 import unittest
@@ -10,7 +11,7 @@ from mikan115.store import Store
 
 class Catalog:
     def tmdb_scope(self,work):
-        return 'tv','77',2,work.get('anchor')
+        return 'tv','77',work.get('season',2),work.get('anchor')
 
 
 class EpisodeAlignmentTests(unittest.TestCase):
@@ -55,3 +56,33 @@ class EpisodeAlignmentTests(unittest.TestCase):
         self.assertEqual(result['state'],'review')
         special='[Fixture] Demo OVA [1].mp4'
         self.assertEqual(evaluate(self.store,self.catalog,self.work,{'title':special,'release':releases.parse(special,'7')},self.rule)['state'],'review')
+
+    def test_explicit_catalog_offset_confirms_large_collection(self):
+        work={**self.work,'episodes':[{'season_number':2,'episode_number':number,'air_date':'2026-10-01'}
+                                      for number in range(1,21)],'episode_offsets':{'1':12}}
+        title='[Fixture] Demo S01E01E02E03E04.mp4'
+        item={'title':title,'release':releases.parse(title,'7')}
+        result=evaluate(self.store,self.catalog,work,item,self.rule)
+        self.assertEqual(result['state'],'confirmed')
+        self.assertEqual(result['offset'],12)
+        item['release']['alignment']=result
+        self.assertEqual(releases.normalized_episodes(item['release'],self.rule),[13,14,15,16])
+
+    def test_new_series_continuous_numbering_requires_complete_catalog_and_air_date(self):
+        self.catalog.public_tmdb_data=lambda *args:{'seasons':[{'season_number':1,'episode_count':24},
+                                                               {'season_number':2,'episode_count':12}]}
+        stamp=datetime.datetime(2026,10,2,tzinfo=datetime.timezone.utc).timestamp()
+        title='[Fixture] Demo [27-29].mp4'
+        item={'title':title,'release':releases.parse(title,'7'),'published_at':stamp}
+        result=evaluate(self.store,self.catalog,self.work,item,self.rule)
+        self.assertEqual(result['offset'],-24)
+        self.assertEqual(result['evidence'],'continuous_catalog')
+        self.assertEqual(evaluate(self.store,self.catalog,self.work,{**item,'published_at':None},self.rule),{})
+
+    def test_numbered_special_requires_matching_special_catalog_entry(self):
+        work={'season':0,'episodes':[{'season_number':0,'episode_number':4}]}
+        title='Demo OVA S00E04'
+        item={'title':title,'release':releases.parse(title,'7')}
+        result=evaluate(self.store,self.catalog,work,item,self.rule)
+        self.assertEqual((result['state'],result['season'],result['offset']),('confirmed',0,0))
+        self.assertEqual(evaluate(self.store,self.catalog,{**work,'episodes':[]},item,self.rule)['state'],'review')

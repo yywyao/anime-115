@@ -17,7 +17,9 @@ import unicodedata
 
 from .errors import AppError,ProviderError
 from . import releases
+from .subtitles import match_subtitles
 from .library_paths import migrate_library,storage_root_name,plan_root
+from .resource_limits import ResourceLimits
 
 
 _SCHEMA = '''
@@ -90,6 +92,7 @@ class Library:
             raise AppError('INVALID_LIBRARY_ROOT','入库目录必须位于应用数据目录内',503)
         self.root=target
         self.root.mkdir(parents=True,exist_ok=True)
+        self.limits=ResourceLimits(store)
         with self.store.transaction() as db:
             db.executescript(_SCHEMA)
             columns={row['name'] for row in db.execute('PRAGMA table_info(library_tasks)')}
@@ -254,6 +257,11 @@ class Library:
             current=self.workflow.get(user,tid)
             source_files={str(f['id']):f for f in current.get('files') or [] if f.get('id') is not None}
             if any(value not in source_files for value in ids):raise AppError('LIBRARY_FILE_CHANGED','任务文件已变化，请刷新',409)
+            if data.get('file_ids') is not None:
+                paths={key:file['name'] for key,file in source_files.items()}
+                videos={key:[name] for key,name in paths.items() if _is_video(name)}
+                chosen=set(ids)
+                ids.extend(key for key,(video,_) in match_subtitles(videos,paths).items() if video in chosen and key not in chosen)
             existing=self.store.one('SELECT * FROM library_tasks WHERE transfer_id=? ORDER BY created_at DESC LIMIT 1',(str(tid),))
             if existing:return self._extend_existing(user,existing,source_files,ids,owner,following)
             task_id=secrets.token_hex(16);now=time.time();root=self._destination(tid,task_id)
@@ -345,17 +353,31 @@ class Library:
 
     def _claim_locked(self,library_id=None):
         now=time.time();owner=secrets.token_hex(8)
-        with self.store.transaction() as db:
-            if library_id:
-                row=db.execute('SELECT * FROM library_tasks WHERE id=?',(library_id,)).fetchone()
-            else:
-                row=db.execute("SELECT * FROM library_tasks WHERE (status='QUEUED' OR (status='DOWNLOADING' AND lease_until<?)) AND (lease_until<?) ORDER BY created_at LIMIT 1",(now,now)).fetchone()
-            if not row:return None
-            row=dict(row)
-            if row['status'] not in {'QUEUED','DOWNLOADING'} or row['lease_until']>now:return None
-            updated=db.execute("UPDATE library_tasks SET status='DOWNLOADING',lease_until=?,lease_owner=?,updated_at=? WHERE id=? AND (status='QUEUED' OR (lease_until<?))",(now+180,owner,now,row['id'],now))
-            if updated.rowcount!=1:return None
-        row['status']='DOWNLOADING';row['lease_owner']=owner;return row
+        if library_id:
+            candidates=self.store.all('SELECT * FROM library_tasks WHERE id=?',(library_id,))
+        else:
+            candidates=self.store.all("SELECT * FROM library_tasks WHERE status IN ('QUEUED','PAUSED') OR (status='DOWNLOADING' AND lease_until<?) ORDER BY created_at LIMIT 100",(now,))
+        for candidate in candidates:
+            row=dict(candidate)
+            if row['status'] not in {'QUEUED','PAUSED','DOWNLOADING'} or row['lease_until']>now:
+                continue
+            pending=self.store.one("SELECT COALESCE(SUM(size),0) AS bytes FROM library_items WHERE library_task_id=? AND status!='COMPLETE'",(row['id'],))
+            expected=int(pending['bytes'] if pending else 0)
+            check=self.limits.check(row['root_path'],expected)
+            with self.store.transaction() as db:
+                eligible=db.execute("SELECT 1 FROM library_tasks WHERE id=? AND status IN ('QUEUED','PAUSED','DOWNLOADING') AND lease_until<=?",(row['id'],now)).fetchone()
+                if not eligible:continue
+                if check['allowed']:
+                    reserved,error=self.limits.reserve(row['id'],expected,connection=db,free_bytes=check['free_bytes'])
+                else:
+                    reserved,error=False,'；'.join(check['reasons'])[:240]
+                if not reserved:
+                    db.execute('DELETE FROM traffic_reservations WHERE task_id=?',(row['id'],))
+                    db.execute("UPDATE library_tasks SET status='PAUSED',error=?,lease_until=0,lease_owner=NULL,updated_at=? WHERE id=?",(error,now,row['id']))
+                    continue
+                db.execute("UPDATE library_tasks SET status='DOWNLOADING',error='',lease_until=?,lease_owner=?,updated_at=? WHERE id=?",(now+180,owner,now,row['id']))
+            row['status']='DOWNLOADING';row['lease_owner']=owner;return row
+        return None
 
     def _finish(self,task_id,status,error=''):
         with self.store.transaction() as db:
@@ -368,6 +390,7 @@ class Library:
                     if nfo or db.execute('SELECT 1 FROM media_servers WHERE enabled=1 LIMIT 1').fetchone():
                         db.execute("""INSERT INTO library_postprocess(task_id,due_at) VALUES(?,?) ON CONFLICT(task_id) DO UPDATE SET
                             attempts=0,due_at=excluded.due_at,state='PENDING'""",(task_id,time.time()))
+        self.limits.release(task_id)
 
     def _download_item(self,row,item):
         target=Path(item['target_path']).resolve()
@@ -376,7 +399,7 @@ class Library:
         if target.exists():
             if target.is_file() and target.stat().st_size==int(item['size']):return
             raise AppError('LIBRARY_FILE_CONFLICT','本地文件已存在且大小不一致',409)
-        stream=None;temp=None;written=0;last_renew=time.time()
+        stream=None;temp=None;written=0;last_renew=time.time();started=time.monotonic()
         try:
             owner=json.loads(row['metadata'])
             file_info,stream=self.workflow.download({'id':row['owner_user_id'],'is_admin':bool(owner.get('owner_is_admin'))},row['transfer_id'],item['file_id'])
@@ -387,11 +410,18 @@ class Library:
             temp=target.parent/('.part-'+secrets.token_hex(12))
             with open(temp,'xb') as output:
                 while True:
-                    try:chunk=stream.read(1024*1024)
+                    rate=self.limits.config()['bandwidth_limit_bps']
+                    chunk_size=min(1024*1024,max(1,int(rate)//2)) if rate else 1024*1024
+                    try:chunk=stream.read(chunk_size)
                     except (OSError,http.client.HTTPException):
                         raise ProviderError('LIBRARY_STREAM_INTERRUPTED','下载连接中断，稍后重试') from None
                     if not chunk:break
                     written+=len(chunk);output.write(chunk)
+                    rate=self.limits.config()['bandwidth_limit_bps']
+                    if rate:
+                        expected_elapsed=written/float(rate)
+                        delay=expected_elapsed-(time.monotonic()-started)
+                        if delay>0:time.sleep(min(delay,5))
                     if time.time()-last_renew>=30:
                         with self.store.transaction() as db:db.execute('UPDATE library_tasks SET lease_until=?,updated_at=? WHERE id=? AND lease_owner=?',(time.time()+180,time.time(),row['id'],row['lease_owner']))
                         last_renew=time.time()
@@ -405,6 +435,9 @@ class Library:
         finally:
             if stream is not None:stream.close()
             if temp is not None and temp.exists():temp.unlink()
+            if written:
+                try:self.limits.record('vps_download',written,task_id=row.get('id'))
+                except Exception:self.store.log('warning','library','TRAFFIC_ACCOUNTING_FAILED',row.get('transfer_id',''),code='TRAFFIC_ACCOUNTING_FAILED')
 
     def _process(self,row):
         library_id=row['id']
@@ -423,6 +456,7 @@ class Library:
             self.store.log('error','library','TASK_ERROR',row['transfer_id'],code=error.code)
             if error.code in _TRANSIENT and row['retry_count']<6:
                 now=time.time();due=now+min(1800,30*2**row['retry_count'])
+                self.limits.release(library_id)
                 with self.store.transaction() as db:
                     db.execute("""UPDATE library_tasks SET status='QUEUED',retry_count=retry_count+1,
                         lease_until=?,lease_owner=NULL,error=?,updated_at=? WHERE id=? AND lease_owner=?""",
@@ -459,7 +493,7 @@ class Library:
                     db.execute("UPDATE library_postprocess SET attempts=attempts+1,due_at=? WHERE task_id=?",
                                (time.time()+min(3600,60*2**min(row['attempts'],6)),row['task_id']))
 
-    def write_nfo(self,row,items):
+    def write_nfo(self,row,items,*,series_path=None,strm=False):
         from .organizer import series_title
         work=self.catalog.work(row['work_id'])
         scope=self.catalog.tmdb_scope(work)
@@ -469,7 +503,7 @@ class Library:
         metadata={'title_zh':title,'original_title':work.get('title_original'),'tmdb_id':scope[1],
                   'year':work.get('year'),'media_type':scope[0]}
         layout=self.workflow.layout.row(row['transfer_id']) if self.workflow.layout else None
-        series_path=self.root/storage_root_name(self.store)/layout['series_name'] if layout else Path(row['root_path'])
+        if series_path is None:series_path=self.root/storage_root_name(self.store)/layout['series_name'] if layout else Path(row['root_path'])
         for item in items:
             numbers=self.episodes_for(item['file_id'],item['name'],scope[2])
             episode=None
@@ -479,7 +513,7 @@ class Library:
                             and episode.get('episode_number')==number),{})
                 episode={'season':season,'episode':number,'title':known.get('title'),'air_date':known.get('air_date')}
             if scope[0]=='movie' or episode:
-                self.nfo.write(item['target_path'],metadata,episode,series_path=series_path)
+                self.nfo.write(item['target_path'],metadata,episode,series_path=series_path,strm=strm)
 
     def run(self,library_id):
         self.migrate_root()

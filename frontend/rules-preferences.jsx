@@ -28,6 +28,18 @@ function OrderedChoice({label,options,value,onChange}){
 
 export function RulesPreferences({value,onChange,groups=[],allGroups=[]}){
  const set=(key,next)=>onChange({...value,[key]:next});
+ const target=value.quality_target||{};
+ const weights=value.quality_weights||{};
+ const setTarget=(key,next)=>{
+  const nextTarget={...target};
+  if(!next)delete nextTarget[key]; else nextTarget[key]=next;
+  set('quality_target',nextTarget);
+ };
+ const setWeight=(key,next)=>{
+  const nextWeights={...weights};
+  if(next==='')delete nextWeights[key]; else nextWeights[key]=Math.max(0,Math.min(100,Number(next)||0));
+  set('quality_weights',nextWeights);
+ };
  const groupNames=Object.fromEntries([...allGroups,...groups].map(x=>[String(x.id),x.name]));
  return <div className="m115-rules">
   {[['codecs','允许的视频编码',codecs],['subtitle_modes','允许的字幕类型',modes]].map(([key,label,options])=>
@@ -46,8 +58,28 @@ export function RulesPreferences({value,onChange,groups=[],allGroups=[]}){
      <OrderedChoice key={key} label={label} options={options} value={value[key]} onChange={next=>set(key,next)}/>)}
    </div>
   </details>
+  <details>
+   <summary>质量</summary>
+   <div className="m115-rule-grid m115-quality-target">
+    <label>最低分<input type="number" min="0" max="1400" step="1" value={value.quality_min_score||0}
+      onChange={e=>set('quality_min_score',Math.max(0,Math.min(1400,Number(e.target.value)||0)))}/></label>
+    <label>分辨率<select value={target.resolution||''} onChange={e=>setTarget('resolution',e.target.value)}>
+     <option value="">不限</option><option value="2160p">2160p</option><option value="1080p">1080p</option><option value="720p">720p</option><option value="480p">480p</option>
+    </select></label>
+    <label>编码<select value={target.codec||''} onChange={e=>setTarget('codec',e.target.value)}>
+     <option value="">不限</option>{Object.entries(codecs).filter(([id])=>id!=='unknown').map(([id,name])=><option key={id} value={id}>{name}</option>)}
+    </select></label>
+    <label>资源<select value={target.profile||''} onChange={e=>setTarget('profile',e.target.value)}>
+     <option value="">不限</option>{Object.entries(profiles).filter(([id])=>id!=='unknown').map(([id,name])=><option key={id} value={id}>{name}</option>)}
+    </select></label>
+    <label>分辨率权重<input type="number" min="0" max="100" value={weights.resolution??''} placeholder="100" onChange={e=>setWeight('resolution',e.target.value)}/></label>
+    <label>编码权重<input type="number" min="0" max="100" value={weights.codec??''} placeholder="10" onChange={e=>setWeight('codec',e.target.value)}/></label>
+    <label>资源权重<input type="number" min="0" max="100" value={weights.profile??''} placeholder="5" onChange={e=>setWeight('profile',e.target.value)}/></label>
+    <label>字幕类型权重<input type="number" min="0" max="100" value={weights.subtitle_mode??''} placeholder="1" onChange={e=>setWeight('subtitle_mode',e.target.value)}/></label>
+   </div>
+  </details>
   <label className="m115-checkbox"><input type="checkbox" checked={!!value.auto_fill} onChange={e=>set('auto_fill',e.target.checked)}/>定期补缺集</label>
   <label className="m115-checkbox"><input type="checkbox" checked={!!value.auto_archive} onChange={e=>set('auto_archive',e.target.checked)}/>追齐完结季度后归档</label>
-  <label className="m115-checkbox"><input type="checkbox" checked={!!value.revision_upgrade} onChange={e=>set('revision_upgrade',e.target.checked)}/>收录更高修订版</label>
+  <label className="m115-checkbox"><input type="checkbox" checked={!!value.revision_upgrade} onChange={e=>set('revision_upgrade',e.target.checked)}/>自动升级版本</label>
  </div>;
 }

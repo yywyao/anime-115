@@ -7,6 +7,7 @@ from pathlib import Path
 
 from mikan115.cloud_layout import CloudLayout
 from mikan115.errors import AppError
+from mikan115.strm_library import StrmLibrary
 from tests.mock_services import PAYLOAD
 from tests.test_workflow import Harness
 
@@ -71,6 +72,32 @@ class SeriesLayout(Harness):
         self.assertEqual(len(self.store.all('SELECT * FROM library_tasks')),1)
         self.assertEqual(self.state.folders['1']['name'],'DailyFiles')
 
+    def test_external_subtitle_tracks_follow_video_in_cloud_and_selected_vps_download(self):
+        tid=self.queue();self.app.workflow.tick()
+        task=self.store.one('SELECT * FROM transfers WHERE id=?',(tid,))
+        self.state.complete(task['alist_task_id'])
+        episode='[甲组][Series][01]';older='[甲组][Series][02][TVVer_1080p].chs&jpn.ass'
+        self.state.files[task['task_cid']][0]['name']=episode+'[WEB_1080p].mp4'
+        names=[episode+'[TVVer_1080p].chs&jpn.ass',episode+'[TVVer_1080p].cht&jpn.ass',
+               episode+'[WEB_1080p].srt',older]
+        self.state.files[task['task_cid']].extend({'name':name,'size':len(PAYLOAD),'fid':str(99000+i)} for i,name in enumerate(names))
+        self.app.workflow.poll(tid,True)
+        self.app.organizer.tick();self.app.layout.tick()
+        self.assertEqual(self.app.layout.row(tid)['status'],'PUBLISHED')
+        files=self.store.all('SELECT id,name FROM transfer_files WHERE transfer_id=?',(tid,))
+        video=next(file for file in files if file['name'].endswith('.mp4'))
+        base=Path(video['name']).stem
+        self.assertIn('S02E01',base)
+        selected={base+'.mp4',base+'.chs&jpn.ass',base+'.cht&jpn.ass',base+'.srt'}
+        self.assertEqual({file['name'] for file in files},selected|{older})
+        task=self.app.library.enqueue(self.user,tid,{'file_ids':[video['id']]})
+        self.app.library.run(task['task_id'])
+        result=self.app.library.task(self.user,tid)
+        self.assertEqual(result['status'],'complete',result)
+        target=self.app.library.root/'anime'/'动画'
+        self.assertEqual({file.name for file in target.iterdir()},selected)
+        self.assertTrue(all(file.read_bytes()==PAYLOAD for file in target.iterdir()))
+
     def test_cloud_only_does_not_download_and_exact_series_id_combines_seasons(self):
         first=self.queue();self.finish(first);self.app.layout.tick();self.app.library.tick()
         self.assertEqual(self.store.all('SELECT * FROM library_requests'),[])
@@ -116,6 +143,50 @@ class SeriesLayout(Harness):
         self.assertEqual(self.request('GET',item['url'],client=client,binary=True)[1],PAYLOAD)
         self.assertEqual(self.request('POST','/api/strm/'+item['id']+'/revoke',{})[0],200)
         self.assertEqual(self.request('GET',item['url'],client=client)[0],404)
+        self.assertEqual(self.state.submit_count,1)
+
+    def test_strm_subscription_resume_inventory_and_repair_reuse_the_cloud_task(self):
+        self.state.rss_items=[]
+        self.assertEqual(self.request('POST','/api/settings/media',{'strm_origin':self.base})[0],200)
+        self.assertEqual(self.request('POST','/api/settings/media',{'nfo_enabled':True})[0],200)
+        status,sub,_=self.request('POST','/api/subscriptions',{'bangumi_id':'236','rules':{'storage_target':'strm'}})
+        self.assertEqual(status,201,sub)
+        self.state.rss_items=[{'title':'[甲组] 动画 S02E02 [1080p][简日]','hash':'b'*40}]
+        self.app.rss.poll(sub)
+        task=self.store.one('SELECT * FROM transfers')
+        self.assertIsNotNone(task,self.store.all('SELECT * FROM subscription_releases'))
+        self.finish(task['id'],2);self.app.layout.tick()
+        worker=StrmLibrary(self.store,self.app.workflow,self.app.library,self.app.strm,self.app.media)
+        self.assertEqual(self.request('POST','/api/subscriptions/'+sub['id'],{'enabled':False})[0],200)
+        worker.tick()
+        self.assertEqual(self.app.strm.inventory(self.user['id']),[])
+        self.assertEqual(self.request('POST','/api/subscriptions/'+sub['id'],{'enabled':True})[0],200)
+        worker.tick();worker.postprocess();worker.tick()
+        item=self.app.strm.inventory(self.user['id'])[0]
+        path=Path(item['target_path']);original=path.read_bytes()
+        self.assertTrue(path.with_suffix('.nfo').is_file())
+        _,inventory=self.app.inventory.snapshot(self.user,'236',refresh=True)
+        self.assertEqual(self.app.inventory.owned(inventory,'cloud'),{2})
+        self.assertEqual(self.app.inventory.owned(inventory,'strm'),{2})
+        self.assertEqual(self.app.inventory.owned(inventory,'vps'),set())
+        self.assertEqual(self.store.all('SELECT * FROM library_tasks'),[])
+        self.assertEqual(self.request('POST',f"/api/strm/{item['id']}/check",{})[1]['health'],'OK')
+        path.unlink()
+        self.assertEqual(self.request('POST',f"/api/strm/{item['id']}/check",{})[1]['health'],'MISSING_LINK')
+        self.assertEqual(self.request('POST',f"/api/strm/{item['id']}/repair",{})[1]['health'],'OK')
+        self.assertEqual(path.read_bytes(),original)
+        path.write_bytes(b'user supplied content')
+        self.assertEqual(self.request('POST',f"/api/strm/{item['id']}/repair",{})[1]['health'],'ALTERED')
+        self.assertEqual(path.read_bytes(),b'user supplied content')
+        self.assertEqual(self.state.submit_count,1)
+
+    def test_existing_cloud_resources_generate_strm_in_batch(self):
+        tid=self.queue();self.finish(tid);self.app.layout.tick()
+        self.assertEqual(self.request('POST','/api/settings/media',{'strm_origin':self.base})[0],200)
+        self.assertEqual(self.request('POST','/api/strm/queue',{'task_ids':[tid,tid]})[1],{'queued':[tid]})
+        self.app.strm_library.tick()
+        self.assertEqual(len(self.app.strm.inventory(self.user['id'],tid)),1)
+        self.assertEqual(self.app.strm_library.queue_status(self.user,tid)[0]['state'],'DONE')
         self.assertEqual(self.state.submit_count,1)
 
     def test_shared_season_directory_is_owned_on_cloud_and_vps(self):

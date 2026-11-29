@@ -18,7 +18,7 @@ BRANCH='main'
 API='https://api.github.com/repos/'+REPOSITORY
 RAW='https://raw.githubusercontent.com/'+REPOSITORY
 REQUIRED={'run.py','requirements.txt','mikan115/server.py','mikan115/supervisor.py','static/mikan115-ui.js','static/assets/mikan115-app.js','templates/index.html','seed/catalog.sqlite'}
-AUTOMATION_STORAGE_VERSION=1
+AUTOMATION_STORAGE_VERSION=2
 
 
 def atomic_json(path,value):
@@ -110,12 +110,13 @@ class Updates:
         for table in ('aggregate_feeds','media_servers','strm_items'):
             if not active and self.store.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)):
                 active=bool(self.store.one(f'SELECT 1 FROM {table} LIMIT 1'))
-        if active:
+        required=max(int(active),self.workflow_storage_version())
+        if required:
             if root is None:return False
             try:source=ast.parse((Path(root)/'mikan115/updater.py').read_bytes())
             except (OSError,SyntaxError):return False
             compatible=any(isinstance(node,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='AUTOMATION_STORAGE_VERSION' for t in node.targets)
-                           and isinstance(node.value,ast.Constant) and node.value.value==AUTOMATION_STORAGE_VERSION for node in source.body)
+                           and isinstance(node.value,ast.Constant) and type(node.value.value) is int and node.value.value>=required for node in source.body)
             if not compatible:return False
         binding=self.store.binding(False)
         if not ((binding and binding['root_name']=='anime') or self.store.setting('cloud_directory_version')=='2' or self.store.setting('library_directory_version','').startswith('anime:')):return True
@@ -126,6 +127,24 @@ class Updates:
                    for target in node.targets if isinstance(target,ast.Name)}
         custom=self.store.setting('library_root_name') not in (None,'anime')
         return constants.get('STORAGE_ROOT_NAME')=='anime' and (not custom or constants.get('CUSTOM_ROOTS_VERSION')==1)
+
+    def workflow_storage_version(self):
+        from .resource_limits import DEFAULTS
+        configured=self.store.setting('resource_limits')
+        if configured:
+            try:
+                if any(value!=DEFAULTS.get(key) for key,value in json.loads(configured).items()):return 2
+            except (ValueError,AttributeError):return 2
+        global_rules=self.store.setting('rss_global_rules','') or ''
+        rule_keys=tuple('"'+key+'"' for key in ('storage_target','quality_min_score','quality_target','quality_weights'))
+        if any(key in global_rules for key in rule_keys):return 2
+        tables={row['name'] for row in self.store.all("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'subscriptions' in tables and any(self.store.one('SELECT 1 FROM subscriptions WHERE instr(rules_json,?)>0 LIMIT 1',(key,)) for key in rule_keys):return 2
+        if 'transfer_naming' in tables and any(self.store.one('SELECT 1 FROM transfer_naming WHERE instr(metadata,?)>0 LIMIT 1',(key,)) for key in rule_keys):return 2
+        for table in ('strm_queue','strm_postprocess','reconcile_associations','traffic_usage'):
+            if table in tables and self.store.one(f'SELECT 1 FROM {table} LIMIT 1'):return 2
+        if 'resource_gate' in tables and self.store.one('SELECT 1 FROM resource_gate WHERE paused=1'):return 2
+        return 0
 
     def previous_root(self,version):
         if version and re.fullmatch('[a-f0-9]{40}',version):return self.home/'versions'/version

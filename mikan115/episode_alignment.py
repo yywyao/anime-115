@@ -9,6 +9,39 @@ from . import releases
 EXTRAS=re.compile(r'(?i)\b(?:OVA|OAD|SP|SPECIAL|MOVIE)\b|特别篇|特別篇|剧场版|劇場版')
 
 
+def _declared_offset(work,source,season):
+    """Read only an explicit offset attached to the already linked work.
+
+    This is intentionally not inferred from a title.  Catalog adapters may
+    provide ``episode_offsets`` as ``{"1": 12}`` (or ``season_offsets``) when
+    they have verified a split/continuous numbering relationship.
+    """
+    if source is None:return None
+    for key in ('episode_offsets','season_offsets'):
+        mapping=work.get(key)
+        if not isinstance(mapping,dict):continue
+        value=mapping.get(str(source),mapping.get(source))
+        if isinstance(value,int) and not isinstance(value,bool) and -1000<=value<=1000:
+            return value
+    return None
+
+
+def _continuous_offset(catalog,ident,season,numbers,dated,published_at):
+    if season<2 or not dated or not published_at or not hasattr(catalog,'public_tmdb_data'):return None
+    seasons={row.get('season_number'):row.get('episode_count')
+             for row in catalog.public_tmdb_data('tv',ident).get('seasons',[])}
+    counts=[seasons.get(number) for number in range(1,season+1)]
+    if any(type(count) is not int or count<=0 for count in counts):return None
+    if any(number<=counts[-1] for number in numbers):return None
+    offset=-sum(counts[:-1]); mapped=[number+offset for number in numbers]
+    if any(not 1<=number<=counts[-1] or number not in dated for number in mapped):return None
+    try:
+        release_date=datetime.datetime.fromtimestamp(published_at,datetime.timezone.utc).date()
+        air_date=datetime.date.fromisoformat(dated[max(mapped)])
+    except (TypeError,ValueError,OverflowError,OSError):return None
+    return offset if 0<=(release_date-air_date).days<=2 else None
+
+
 def history(store,scope_key,group_id,source_season,target_season):
     if not scope_key or not group_id:
         return {},0
@@ -33,12 +66,10 @@ def history(store,scope_key,group_id,source_season,target_season):
 def evaluate(store,catalog,work,item,rule):
     scope=catalog.tmdb_scope(work)
     release=item['release']
-    if not scope or scope[0]!='tv' or scope[2]==0:
+    if not scope or scope[0]!='tv':
         return {}
-    if EXTRAS.search(item.get('title','')):
-        return {'state':'review','reason':'特别篇需要独立核对季集'}
     if not release.get('episodes'):
-        return {}
+        return {'state':'review','reason':'特别篇需要独立核对季集'} if EXTRAS.search(item.get('title','')) else {}
     season=scope[2]
     source=release['season']
     numbers=release['episodes']
@@ -52,6 +83,10 @@ def evaluate(store,catalog,work,item,rule):
             episodes=cached.get('episodes',[])
     dated={episode['episode_number']:episode.get('air_date') for episode in episodes
            if episode.get('season_number')==season and type(episode.get('episode_number')) is int}
+    if season==0 or EXTRAS.search(item.get('title','')):
+        if season==0 and all(number in dated for number in numbers) and (source==0 or (scope[3] and numbers==[scope[3]])):
+            return {'state':'confirmed','source_season':source,'season':0,'offset':0,'evidence':'special_catalog'}
+        return {'state':'review','reason':'特别篇需要独立核对季集'}
     evidence,anchors=history(store,key,release.get('group_id'),source,season)
     offsets={target-original for original,targets in evidence.items() for target in targets}
     if len(offsets)>1:
@@ -63,8 +98,26 @@ def evaluate(store,catalog,work,item,rule):
             if offset and all(n in dated for n in numbers) and not all(n in evidence for n in numbers):
                 return {'state':'review','reason':'原集号和偏移后集号都能匹配','season':season,'offset':offset}
             return {'state':'confirmed','source_season':source,'season':season,'offset':offset,'evidence':'history'}
+    # An exact catalog mapping is stronger than a title heuristic and also
+    # handles split seasons with three-or-more episode collections.  It is
+    # accepted only for this linked TMDB scope and only when every episode is
+    # present in the verified season catalog.
+    declared_offset=_declared_offset(work,source,season)
+    if declared_offset is not None:
+        normalized=[number+declared_offset for number in numbers]
+        if all(number in dated for number in normalized):
+            return {'state':'confirmed','source_season':source,'season':season,
+                    'offset':declared_offset,'evidence':'catalog_offset'}
+        return {'state':'review','reason':'目录偏移映射与集数不完整','season':season,
+                'offset':declared_offset}
     if source not in (None,season):
         return {'state':'review','reason':'资源季号与已关联的 TMDB 季号不一致','season':season}
+    if source is None and scope[3] is None:
+        continuous=_continuous_offset(catalog,scope[1],season,numbers,dated,item.get('published_at'))
+        if continuous is not None:
+            if offsets and offsets!={continuous}:
+                return {'state':'review','reason':'连续编号与该字幕组历史记录冲突'}
+            return {'state':'confirmed','source_season':source,'season':season,'offset':continuous,'evidence':'continuous_catalog'}
     anchor=scope[3]
     if source is None and anchor and anchor>1 and item.get('published_at') and dated:
         try:

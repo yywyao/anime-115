@@ -137,6 +137,16 @@ class UpdateSnapshots(unittest.TestCase):
         with self.assertRaises(AppError):self.updates.configure({'auto_update':'yes'})
         self.assertTrue(self.updates.configure({'auto_update':True})['auto_update'])
 
+    def test_active_vps_limits_require_matching_rollback_support(self):
+        module=self.root/'mikan115/updater.py'
+        module.write_text('AUTOMATION_STORAGE_VERSION=1\n',encoding='utf-8')
+        self.store.set_setting('naming_template','{}')
+        self.assertTrue(self.updates.layout_compatible(self.root))
+        self.store.set_setting('resource_limits','{"monthly_limit_bytes":1024}')
+        self.assertFalse(self.updates.layout_compatible(self.root))
+        module.write_text('AUTOMATION_STORAGE_VERSION=2\n',encoding='utf-8')
+        self.assertTrue(self.updates.layout_compatible(self.root))
+
     def test_anime_layout_blocks_incompatible_code_rollback_and_updates(self):
         self.store.set_setting('library_directory_version','anime:private-library')
         self.assertFalse(self.updates.layout_compatible(self.root))

@@ -240,7 +240,7 @@ class Workflow:
         variant=('hash:'+infohash if acquisition.get('upgrade') or acquisition.get('dedupe')=='hash' else
                  'version:'+str(acquisition.get('version','unknown')) if acquisition.get('dedupe')=='episode_version' else '')
         destination=acquisition.get('destination','cloud')
-        if destination not in {'cloud','vps'}:raise AppError('INVALID_DESTINATION','请选择保存位置')
+        if destination not in {'cloud','vps','strm'}:raise AppError('INVALID_DESTINATION','请选择保存位置')
         with self.connection_lock:
             b=self.store.binding();now=time.time()
             existing=self.store.one('SELECT t.*,n.metadata FROM transfers t LEFT JOIN transfer_naming n ON n.transfer_id=t.id WHERE t.account_uid=? AND t.infohash=?',(b['account_uid'],infohash))
