@@ -579,7 +579,7 @@ export const CarouselDotButtons = (props: { className?: string, flag?: any }) =>
                     aria-current={index === selectedIndex}
                     onClick={() => onDotButtonClick(index)}
                     className={cn(
-                        { "bg-white": index === selectedIndex },
+                        { "bg-[--foreground] dark:bg-white": index === selectedIndex },
                         { "size-4 [&:nth-child(odd)]:hidden": scrollSnaps.length > 30 },
                     )}
                 />

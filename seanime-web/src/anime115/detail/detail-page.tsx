@@ -95,7 +95,7 @@ export function DetailPage({ id, go, user }: Props) {
             <div className="flex flex-wrap gap-3 lg:gap-4 items-center justify-center lg:justify-start" data-media-page-header-entry-details-more-info>
               {!!episodeCount && <strong>{episodeCount} 集</strong>}
               {date && <span className="inline-flex items-center gap-2"><LuCalendar aria-hidden="true" />{date}{work.release_season && ' · ' + work.release_season + '季'}</span>}
-              {currentStatus && <span className="inline-flex items-center gap-2 text-brand-300"><LuPodcast aria-hidden="true" />{currentStatus}</span>}
+              {currentStatus && <span className="inline-flex items-center gap-2 text-brand-700 dark:text-brand-300"><LuPodcast aria-hidden="true" />{currentStatus}</span>}
             </div>
             <div className="flex flex-wrap items-center justify-center gap-3 lg:justify-start"><Scores ratings={ratings} />{genresOf(work).map(label => <span className="text-[--muted] font-semibold" key={label}>{label}</span>)}</div>
             {overview && <button type="button" className={`max-w-3xl text-left text-[--muted] hover:text-[--foreground] ${overviewOpen ? 'whitespace-pre-line' : 'line-clamp-3'}`} onClick={() => setOverviewOpen(value => !value)} aria-expanded={overviewOpen}>{overview}</button>}
@@ -105,7 +105,7 @@ export function DetailPage({ id, go, user }: Props) {
     </MediaPageHeader>
     <section className="relative z-[4] w-full px-6 pb-12 sm:px-8" aria-label="作品内容">
       <div className="flex w-full items-center justify-between flex-wrap gap-2">
-        <DropdownMenu trigger={<IconButton intent="gray" aria-label="更多操作" icon={<BiDotsVerticalRounded />} />}><DropdownMenuItem onSelect={openResources}>转存与追番</DropdownMenuItem></DropdownMenu>
+        <DropdownMenu trigger={<IconButton intent="gray-subtle" aria-label="更多操作" icon={<BiDotsVerticalRounded />} />}><DropdownMenuItem onSelect={openResources}>转存与追番</DropdownMenuItem></DropdownMenu>
         <StaticTabs className="w-auto flex-wrap justify-end" aria-label="作品资源" items={(['115', 'vps', 'strm', 'resources'] as const).map(key => ({
           name: key === '115' ? '115' : key === 'vps' ? 'VPS' : key === 'strm' ? 'STRM' : '资源',
           isCurrent: source === key,

@@ -113,10 +113,10 @@ function MediaMetadata({ media, onHoverChange, onPreview }: {
                     {media.genres.slice(0, 3).map(genre => <div key={genre} className="text-sm font-semibold px-1 text-[--foreground]">{genre}</div>)}
                 </div>
                 <div className="flex items-center max-w-lg gap-4">
-                    {media.score !== undefined && <div className="rounded-full w-fit inline-flex items-center gap-2 border border-[--border] px-3 py-1 font-bold text-brand-300" aria-label={`${provider || ""} 评分 ${media.score.toFixed(1)}`}>
+                    {media.score !== undefined && <div className="rounded-full w-fit inline-flex items-center gap-2 border border-[--border] px-3 py-1 font-bold text-brand-700 dark:text-brand-300" aria-label={`${provider || ""} 评分 ${media.score.toFixed(1)}`}>
                         <LuHeart aria-hidden="true" className="size-3" />{media.score.toFixed(1)}
                     </div>}
-                    {status && <p className="text-base text-brand-300 inline-flex items-center gap-1.5">
+                    {status && <p className="text-base text-brand-700 dark:text-brand-300 inline-flex items-center gap-1.5">
                         <RiSignalTowerLine aria-hidden="true" /> {status}
                     </p>}
                 </div>
@@ -143,7 +143,7 @@ export function DiscoverPageHeader({ items, loading = false }: { items: BrowseWo
             if (window.matchMedia("(min-width: 1024px)").matches) setIndex(previous => (previous + 1) % items.length)
         }, 12000)
         return () => window.clearInterval(timer)
-    }, [hovering, items.length, preview, reduced])
+    }, [currentIndex, hovering, items.length, preview, reduced])
     React.useEffect(() => {
         if (!mobileCarousel) return
         const update = () => {
