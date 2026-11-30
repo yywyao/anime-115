@@ -34,7 +34,7 @@ type Work = {
   production_companies?: Array<{ id?: number; name: string; logo_url?: string }>
 }
 type Credit = { id?: number; name: string; profile_url?: string; character?: string; job?: string; voice_actors?: Array<{ id?: number; name: string; profile_url?: string }> }
-type Character = { id?: number; name: string; profile_url?: string; voice_actors?: Array<{ id?: number; name: string; profile_url?: string }> }
+type Character = { id?: number; name: string; role?: string; profile_url?: string; voice_actors?: Array<{ id?: number; name: string; profile_url?: string }> }
 type Related = { id?: string; provider_id?: string; title: string; relation?: string; poster_url?: string }
 type Props = { id: string; go: (path: string, options?: { replace?: boolean }) => void; user?: { id: number } | null }
 type Inventory = { verified?: boolean; expected_episodes?: number[]; aired_episodes?: number[]; owned?: Record<string, number[]>; pending?: Record<string, number[]> }
@@ -60,6 +60,16 @@ function Cover({ work }: { work: Work }) {
   const [failed, setFailed] = useState<string[]>([])
   const cover = [work.homePoster, work.homePosterFallback, work.mikan_poster_url, work.poster_url].find(image => validImage(image) && !failed.includes(image))
   return cover ? <SeaImage data-media-page-header-entry-details-cover-image src={cover} alt="" fill priority className="object-cover object-center" onError={() => setFailed(previous => [...previous, cover])} /> : null
+}
+
+function VoiceActors({ actors }: { actors?: Character['voice_actors'] }) {
+  if (!actors?.length) return null
+  const names = actors.map(actor => actor.name).join('、')
+  if (actors.length <= 2) return <small className="block text-[--muted]">配音 {names}</small>
+  return <details className="text-xs text-[--muted]">
+    <summary className="cursor-pointer">配音 · {actors.length} 人</summary>
+    <p className="pt-1">{names}</p>
+  </details>
 }
 
 function RelatedSection({ title, items, go }: { title: string; items: Related[]; go: Props['go'] }) {
@@ -166,7 +176,8 @@ export function DetailPage({ id, go, user }: Props) {
         {work.characters.map((character, index) => <div key={String(character.id || character.name) + index} className="min-w-0">
           {validImage(character.profile_url) ? <SeaImage src={character.profile_url} alt="" className="w-full aspect-[6/8] object-cover rounded-[--radius-md]" /> : <div className="w-full aspect-[6/8] rounded-[--radius-md] bg-[--muted]/10" />}
           <span className="block line-clamp-2">{character.name}</span>
-          {!!character.voice_actors?.length && <small className="block line-clamp-2 text-[--muted]">配音：{character.voice_actors.map(actor => actor.name).join('、')}</small>}
+          {character.role && <small className="block text-[--muted]">{character.role}</small>}
+          <VoiceActors actors={character.voice_actors} />
         </div>)}
       </div></div>}
       {!!work.relations?.length && <RelatedSection title="关联作品" items={work.relations} go={go} />}

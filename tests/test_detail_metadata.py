@@ -37,5 +37,16 @@ class DetailMetadataProjection(unittest.TestCase):
         self.assertEqual(characters[0]['name'],'角色')
         self.assertEqual(characters[0]['voice_actors'][0]['name'],'配音演员')
 
+    def test_bangumi_role_order_and_voice_credit_use_public_values(self):
+        from mikan115.public_presentation import PublicOverview
+        catalog=Catalog.__new__(Catalog)
+        catalog.public_overview=PublicOverview(None)
+        roles=catalog.bangumi_characters([
+            {'id':2,'name':'配角名','relation':'配角'},
+            {'id':1,'name':'主角名','relation':'主角','actors':[{'id':10,'name':'配音名'}]},
+        ])
+        self.assertEqual([item['role'] for item in roles],['主角','配角'])
+        self.assertEqual(roles[0]['voice_actors'][0]['name'],'配音名')
+
 
 if __name__=='__main__':unittest.main()

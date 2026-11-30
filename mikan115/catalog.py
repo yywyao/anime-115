@@ -734,6 +734,7 @@ class Catalog:
 
     def bangumi_characters(self,rows):
         result=[]
+        roles={'主角':1,'配角':2,'客串':3,'闲角':4}
         for row in rows:
             if not isinstance(row,dict):continue
             name=(row.get('name_cn') or row.get('name') or '').strip()
@@ -745,8 +746,10 @@ class Catalog:
                     actor_image=(actor.get('images') or {}).get('large') or (actor.get('images') or {}).get('medium')
                     voices.append({'id':actor.get('id'),'name':actor.get('name_cn') or actor.get('name'),
                                    'profile_url':self.public_overview.image_url(actor_image)})
-            result.append({'id':row.get('id'),'name':name,
+            role=str(row.get('relation') or '')
+            result.append({'id':row.get('id'),'name':name,'role':role if role in roles else '',
                            'profile_url':self.public_overview.image_url(image),'voice_actors':voices})
+        result.sort(key=lambda item:roles.get(item['role'],5))
         return result[:24]
 
     def detail_related(self,rows,kind,namespace='tmdb'):
