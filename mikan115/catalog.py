@@ -463,14 +463,23 @@ class Catalog:
         works=list(works)
         subjects={}
         for work in works:
-            subject=self.browse_subject(work)
+            if (work.get('tmdb_mapping') or {}).get('status')=='multiple_works':continue
+            subject=self.public_overview.valid_id((work.get('provider_ids') or {}).get('bangumi'))
             if subject:subjects.setdefault(subject,[]).append(work)
         aliases={}
         for rows in subjects.values():
             scopes={scope for row in rows if (scope:=self.tmdb_scope(row))}
-            if len(rows)<2 or len(scopes)>1:continue
-            # Preserve a canonical work link, then prefer available local media data.
-            best=max(rows,key=lambda row:(not str(row['id']).startswith('mikan:'),
+            if len(rows)<2:continue
+            verified=[row for row in rows if (row.get('tmdb_mapping') or {}).get('status')=='linked'
+                      and self.tmdb_scope(row)]
+            if len(scopes)>1 or any(row.get('tmdb_link_conflict') for row in rows):
+                # A fallback TMDB ID can disagree with a corroborated seasonal mapping.
+                # Require a second exact catalogue ID across all records before choosing between them.
+                shared_ids=({str((row.get('provider_ids') or {}).get(provider) or '') for row in rows}
+                            for provider in ('anilist','mal'))
+                same_work=any(len(ids)==1 and '' not in ids for ids in shared_ids)
+                if not same_work or len({self.tmdb_scope(row) for row in verified})!=1:continue
+            best=max(verified or rows,key=lambda row:(not str(row['id']).startswith('mikan:'),
                      sum(bool(row.get(field)) for field in ('backdrop_url','overview','genres','ratings','poster_url'))))
             for row in rows:
                 aliases[row['id']]=best
@@ -712,7 +721,7 @@ class Catalog:
         if work.get('media_type')!='movie' and season in (None,1):
             title=without_first_season(title)
         elif type(season) is int and season>1 and title and not re.search(
-                r'第\s*[一二三四五六七八九十\d]+\s*[季期]|\b(?:season|s)\s*\d+|\b\d+(?:st|nd|rd|th)\s+season',title,re.I):
+                rf'第\s*[一二三四五六七八九十\d]+\s*[季期]|\b(?:season|s)\s*\d+|\b\d+(?:st|nd|rd|th)\s+season|\s{season}$',title,re.I):
             title=self.metadata.display_title(title,season)
         return title
 

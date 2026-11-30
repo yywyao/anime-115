@@ -81,6 +81,24 @@ class FrontendAndCatalog(unittest.TestCase):
             with self.assertRaises(AppError):catalog.browse_cards(['catalog~1']*51)
             catalog.close()
 
+    def test_browse_unifies_two_confirmed_catalogue_ids_but_keeps_conflicting_seasons(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);catalog=Catalog(Store(root/'state'),Config(root=root,data=root/'state'))
+            ids={'bangumi':'513878','anilist':'195539'}
+            seasonal={'id':'mikan:4120','tmdb_id':105248,'provider_ids':ids,'title':'赛博朋克：边缘行者 2',
+                      'tmdb_mapping':{'status':'linked','type':'tv','id':105248,'season':2}}
+            unverified={'id':'catalog~195539','provider_ids':{**ids,'tmdb':'326788'}}
+            other_season={**unverified,'tmdb_id':105248,'provider_ids':{**ids,'tmdb':'105248'},
+                          'tmdb_mapping':{**seasonal['tmdb_mapping'],'season':3}}
+            self.assertEqual(catalog.browse_unique([seasonal,unverified]),[seasonal])
+            conflicted={**unverified,'tmdb_link_conflict':True}
+            self.assertEqual(catalog.browse_unique([seasonal,conflicted]),[seasonal])
+            conflicting_subject={**conflicted,'provider_ids':{'bangumi':ids['bangumi']}}
+            self.assertEqual(catalog.browse_unique([seasonal,conflicting_subject]),[seasonal,conflicting_subject])
+            self.assertEqual(catalog.browse_unique([seasonal,other_season]),[seasonal,other_season])
+            self.assertEqual(catalog.home_title(seasonal),seasonal['title'])
+            catalog.close()
+
     def test_seed_fallback_does_not_guess_unknown_weekday(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d);(root/'seed').mkdir();store=Store(root/'state');config=Config(root=root,data=root/'state')
