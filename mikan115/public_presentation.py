@@ -40,12 +40,12 @@ class PublicOverview:
     @classmethod
     def detail_key(cls, bangumi_id):
         ident=cls.valid_id(bangumi_id)
-        return 'bangumi:detail:v1:'+ident if ident else ''
+        return 'bangumi:detail:v2:'+ident if ident else ''
 
     @classmethod
     def detail_retry_key(cls, bangumi_id):
         ident=cls.valid_id(bangumi_id)
-        return 'bangumi:detail-retry:v1:'+ident if ident else ''
+        return 'bangumi:detail-retry:v2:'+ident if ident else ''
 
     @classmethod
     def retry_key(cls, bangumi_id):
@@ -104,7 +104,7 @@ class PublicOverview:
         key=self.detail_key(bangumi_id)
         if not key:return {}
         value=self.store.cache_get(key,stale=stale)
-        return value if isinstance(value,dict) else {}
+        return value if isinstance(value,dict) and str(value.get('id'))==str(bangumi_id) else {}
 
     def should_refresh_detail(self, bangumi_id):
         ident=self.valid_id(bangumi_id)
@@ -144,34 +144,38 @@ class PublicOverview:
         if str(data.get('id'))!=ident or data.get('type') not in (None,2):
             raise ProviderError('BANGUMI_ID_MISMATCH','Bangumi 作品不一致，请重试')
         headers={'User-Agent':'Mikan115/1.0 (public catalog)'}
-        def optional(path,query=None):
+        previous=self.cached_detail(ident)
+        complete=True
+        def listing(url,*,allow_list=False):
+            nonlocal complete
             try:
-                url=self.endpoint+path+('?' + urllib.parse.urlencode(query) if query else '')
-                value=self.http.json('GET',url,headers=headers)
-            except Exception:return []
-            if isinstance(value,list):return value
-            return value.get('data') or [] if isinstance(value,dict) else []
-        characters=data.get('characters') or optional(ident+'/characters')
-        relations=data.get('relations') or optional(ident+'/subjects')
-        episodes=data.get('episodes') or []
-        if not episodes and isinstance(data.get('eps_count'),int) and data.get('eps_count')>0:
-            try:
-                value=self.http.json('GET',self.endpoint.replace('/subjects/','/episodes')+'?'+urllib.parse.urlencode({'subject_id':ident,'limit':200,'offset':0}),headers=headers)
-                episodes=value.get('data') or [] if isinstance(value,dict) else value if isinstance(value,list) else []
-            except Exception:episodes=[]
-        normalized=[]
-        for row in episodes:
+                value=self.http.json('GET',url,headers=headers,allow_list=allow_list)
+            except ProviderError:
+                complete=False
+                return None
+            rows=value if isinstance(value,list) else value.get('data') if isinstance(value,dict) else None
+            if isinstance(rows,list):return rows
+            complete=False
+            return None
+        subject_url=self.endpoint+ident
+        characters=data.get('characters') or listing(subject_url+'/characters',allow_list=True)
+        relations=data.get('relations') or listing(subject_url+'/subjects',allow_list=True)
+        episodes=data.get('episodes') or listing(self.endpoint.replace('/subjects/','/episodes')+'?'+
+                         urllib.parse.urlencode({'subject_id':ident,'type':0,'limit':200,'offset':0}))
+        normalized={}
+        for row in episodes or []:
             if not isinstance(row,dict):continue
-            try:number=int(row.get('sort'))
-            except (TypeError,ValueError):continue
-            if number<=0:continue
-            normalized.append({'id':row.get('id'),'episode_number':number,
-                               'title':row.get('name') or '','title_zh':row.get('name_cn') or '',
-                               'air_date':row.get('airdate'),'overview':row.get('desc') or '',
-                               'duration':row.get('duration')})
+            number=row.get('sort')
+            if type(number) not in (int,float) or not 1<=number<=9999 or number!=int(number):continue
+            normalized.setdefault(int(number),{'id':row.get('id'),'episode_number':int(number),
+                'title':row.get('name') or '','title_zh':row.get('name_cn') or '',
+                'air_date':row.get('airdate'),'overview':row.get('desc') or '',
+                'duration':row.get('duration')})
         return {'id':int(ident),'type':data.get('type'),'eps_count':data.get('eps_count'),
-                'relations':relations or data.get('relations') or [],'characters':characters or data.get('characters') or [],
-                'episodes':normalized,'infobox':data.get('infobox') or [],'complete':True}
+                'relations':relations if relations is not None else previous.get('relations',[]),
+                'characters':characters if characters is not None else previous.get('characters',[]),
+                'episodes':list(normalized.values()) if episodes is not None else previous.get('episodes',[]),
+                'infobox':data.get('infobox') or [],'complete':complete}
 
     def refresh_detail(self, bangumi_id, *, ttl=86400, retry_ttl=900):
         ident=self.valid_id(bangumi_id)
@@ -183,6 +187,7 @@ class PublicOverview:
             self.store.cache_set(self.detail_retry_key(ident),True,retry_ttl)
             return old
         self.store.cache_set(self.detail_key(ident),result,ttl)
+        if not result.get('complete'):self.store.cache_set(self.detail_retry_key(ident),True,retry_ttl)
         return result
 
     def refresh(self, bangumi_id, *, need_overview=True, need_poster=False):
@@ -197,7 +202,8 @@ class PublicOverview:
         except ProviderError:
             self.store.cache_set(self.retry_key(ident),True,self.retry_ttl)
             return {'overview':old_overview,'poster_url':old_poster} if need_poster else old_overview
-        if isinstance(result.get('detail'),dict):self.store.cache_set(self.detail_key(ident),result['detail'],self.ttl)
+        if isinstance(result.get('detail'),dict) and not self.cached_detail(ident):
+            self.store.cache_set(self.detail_key(ident),result['detail'],self.ttl)
         unavailable=False
         overview=result['overview']
         if overview:self.store.cache_set(self.cache_key(ident),overview,self.ttl)

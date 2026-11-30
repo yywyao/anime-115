@@ -664,7 +664,7 @@ class Catalog:
                     result['relations']=self.detail_related(cached.get('relations') or [],'relation',namespace='bangumi')
                 if not result['characters']:
                     result['characters']=self.bangumi_characters(cached.get('characters') or [])
-                if not cached.get('complete',True) and self.public_overview.should_refresh_detail(bangumi_id):
+                if self.public_overview.should_refresh_detail(bangumi_id):
                     result['metadata_pending']=True
                     self.queue_public_detail(bangumi_id)
             elif self.public_overview.should_refresh_detail(bangumi_id):
@@ -685,7 +685,7 @@ class Catalog:
             value={k:row.get(k) for k in ('id','season_number','episode_number','air_date','runtime','duration') if row.get(k) is not None}
             value['title_zh']=row.get('title_zh') or row.get('name') or row.get('title') or ''
             value['title']=row.get('title') or row.get('name') or ''
-            value['overviewZh']=chinese(row.get('overview_zh'),overview=True) or chinese(row.get('overview'),overview=True)
+            value['overviewZh']=chinese(row.get('overviewZh'),overview=True) or Catalog.local_overview(row)
             still=row.get('still_url') or row.get('still') or row.get('still_path')
             value['still_url']=Metadata.artwork_url(still,'w780')
             result.append(value)

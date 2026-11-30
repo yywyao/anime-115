@@ -96,6 +96,30 @@ class PublicOverviewTests(unittest.TestCase):
         self.assertEqual(client.refresh('624085'),'')
         self.assertEqual(client.cached('624085',stale=True),'')
 
+    def test_detail_accepts_public_arrays_and_retries_partial_outages(self):
+        class DetailHTTP:
+            def __init__(self):self.episode_failure=False
+            def json(self,method,url,*,allow_list=False,**kwargs):
+                if url.endswith('/624085'):return {'id':624085,'type':2,'eps_count':1}
+                if url.endswith('/characters') and allow_list:return [{'id':10,'name':'角色'}]
+                if url.endswith('/subjects') and allow_list:return [{'id':20,'name':'前传'}]
+                if '/episodes?' in url and 'subject_id=624085' in url:
+                    if self.episode_failure:raise ProviderError()
+                    return {'data':[{'id':30,'sort':1,'name_cn':'第一集'},{'id':31,'sort':1.5}]}
+                raise ProviderError('UPSTREAM_INVALID_JSON')
+        http=DetailHTTP()
+        client=PublicOverview(self.store,http)
+        result=client.refresh_detail('624085',ttl=0)
+        self.assertTrue(result['complete'])
+        self.assertEqual(result['characters'][0]['id'],10)
+        self.assertEqual(result['relations'][0]['id'],20)
+        self.assertEqual([item['episode_number'] for item in result['episodes']],[1])
+        http.episode_failure=True
+        partial=client.refresh_detail('624085')
+        self.assertFalse(partial['complete'])
+        self.assertEqual(partial['episodes'],result['episodes'])
+        self.assertFalse(client.should_refresh_detail('624085'))
+
     def test_invalid_ids_never_call_public_source(self):
         http=FakeHTTP({'id':1,'summary':'不应请求'})
         client=PublicOverview(self.store,http)
