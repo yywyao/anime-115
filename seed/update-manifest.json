@@ -17,8 +17,8 @@
       "size": 12944
     },
     "mikan115/catalog.py": {
-      "sha": "5c6bb76d46f06c504de7f32edff1975fbf591985",
-      "size": 85255
+      "sha": "740307e5e18b34afe0a03686a5191dcea7895592",
+      "size": 86088
     },
     "mikan115/catalog_sync.py": {
       "sha": "08cef804516225845a6f893212753f3efa8a1367",
@@ -783,5 +783,5 @@
   },
   "protocol": 1,
   "repository": "yywyao/anime-115",
-  "version": "41f7d251b107e04c584efa59126ff127a618ed69"
+  "version": "82b73c172d705339da4ebb35d8fd3ed6b06e8cd1"
 }
