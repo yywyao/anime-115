@@ -143,7 +143,7 @@ export function Application() {
   else if (guarded && !user) content = <EmptyState title="请先登录"><Button onClick={() => go('/login?next=' + encodeURIComponent(path))}>登录</Button></EmptyState>
   else if (browse) content = <BrowseRoute user={user} home={path === '/home'} />
   else if (path === '/search') content = <Search go={go} query={new URLSearchParams(location.searchStr).get('q') || ''} />
-  else if (path.startsWith('/detail/') || path.startsWith('/library/')) content = <Detail id={getWorkId(path)} go={go} user={user} />
+  else if (path.startsWith('/detail/') || path.startsWith('/library/')) content = <Detail key={path} id={getWorkId(path)} go={go} user={user} />
   else if (path.startsWith('/person/')) content = <Person id={getWorkId(path)} go={go} />
   else if (path === '/calendar') content = <Calendar go={go} user={user} />
   else if (path === '/library' && user) content = <Library go={go} user={user} />

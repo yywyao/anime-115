@@ -171,10 +171,12 @@
 html {
     background-color: var(--background);
     color: var(--foreground);
+    font-synthesis: none;
 }
 
 body {
     background-color: transparent !important;
+    line-height: 1.65;
 }
 
 /* denshi route view transitions */
@@ -357,15 +359,15 @@ html * {
 /*}*/
 
 h1 {
-    @apply scroll-m-20 text-4xl font-extrabold tracking-tight lg:text-5xl
+    @apply scroll-m-20 text-3xl font-bold leading-tight tracking-tight lg:text-4xl
 }
 
 h2 {
-    @apply scroll-m-20 text-3xl font-bold tracking-tight first:mt-0
+    @apply scroll-m-20 text-[1.625rem] font-bold leading-tight tracking-tight first:mt-0 md:text-[1.875rem]
 }
 
 h3 {
-    @apply scroll-m-20 text-2xl font-semibold tracking-tight
+    @apply scroll-m-20 text-2xl font-semibold leading-snug tracking-tight
 }
 
 h4 {

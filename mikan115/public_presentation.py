@@ -1,6 +1,7 @@
 """Credential-free Bangumi synopsis and cover lookup with safe caching."""
 import json
 import re
+import threading
 import urllib.parse
 
 from .errors import ProviderError
@@ -19,8 +20,10 @@ class PublicOverview:
     def __init__(self, store, http=None, *, ttl=86400, retry_ttl=900):
         self.store = store
         self.http = http or HTTP(timeout=8)
+        self._index_http = http or HTTP(timeout=20)
         self.ttl = int(ttl)
         self.retry_ttl = int(retry_ttl)
+        self._episode_index_lock=threading.Lock()
 
     @staticmethod
     def valid_id(value):
@@ -46,6 +49,11 @@ class PublicOverview:
     def detail_retry_key(cls, bangumi_id):
         ident=cls.valid_id(bangumi_id)
         return 'bangumi:detail-retry:v2:'+ident if ident else ''
+
+    @classmethod
+    def facts_key(cls,bangumi_id):
+        ident=cls.valid_id(bangumi_id)
+        return 'bangumi:subject-facts:v1:'+ident if ident else ''
 
     @classmethod
     def retry_key(cls, bangumi_id):
@@ -106,6 +114,85 @@ class PublicOverview:
         value=self.store.cache_get(key,stale=stale)
         return value if isinstance(value,dict) and str(value.get('id'))==str(bangumi_id) else {}
 
+    @staticmethod
+    def episode_page_key(bangumi_id, offset, limit):
+        ident=PublicOverview.valid_id(bangumi_id)
+        return f'bangumi:episodes:{ident}:{int(offset)}:{int(limit)}' if ident else ''
+
+    def cached_episode_page(self, bangumi_id, offset, limit, *, stale=True):
+        key=self.episode_page_key(bangumi_id,offset,limit)
+        value=self.store.cache_get(key,stale=stale) if key else None
+        return value if isinstance(value,dict) and str(value.get('id'))==str(self.valid_id(bangumi_id)) else {}
+
+    @staticmethod
+    def episode_rows(rows):
+        normalized={}
+        for row in rows:
+            if not isinstance(row,dict) or row.get('type',0)!=0:continue
+            number=row.get('sort')
+            if type(number) not in (int,float) or not 1<=number<=9999 or number!=int(number):continue
+            duration=row.get('duration')
+            if isinstance(duration,str):
+                minutes=re.fullmatch(r'(\d{1,3})(?:\s*m|\s*分钟)',duration.strip(),re.I)
+                duration=int(minutes[1]) if minutes else None
+            normalized.setdefault(int(number),{'id':row.get('id'),'episode_number':int(number),
+                'title':row.get('name') or '','title_zh':row.get('name_cn') or '',
+                'air_date':row.get('airdate'),'overview':row.get('desc') or '',
+                'duration':duration if type(duration) is int and 0<duration<=999 else None})
+        return [normalized[number] for number in sorted(normalized)]
+
+    def fetch_episode_index(self,ident):
+        """Use Bangumi's subject index as a bounded, shared fallback during v0 outages."""
+        key='bangumi:episode-index:v1:'+ident
+        with self._episode_index_lock:
+            current=self.store.cache_get(key)
+            if current is not None:return current
+            stale=self.store.cache_get(key,stale=True)
+            try:
+                value=self._index_http.json('GET','https://api.bgm.tv/subject/'+ident+'/ep',limit=2*1024*1024,
+                                     headers={'User-Agent':'Anime115/1.0 (public catalog)'})
+                if str(value.get('id'))!=ident or value.get('type')!=2 or not isinstance(value.get('eps'),list):
+                    raise ProviderError('BANGUMI_EPISODES_INVALID','Bangumi 剧集资料不一致')
+                rows=self.episode_rows(value['eps'][:10_000])
+            except ProviderError:
+                if stale is not None:return stale
+                raise
+            self.store.cache_set(key,rows,86400)
+            return rows
+
+    def fetch_episode_page(self, bangumi_id, offset=0, limit=24):
+        """Read one exact Bangumi subject episode page without loading the full series."""
+        ident=self.valid_id(bangumi_id)
+        if not ident:return {'id':'','episodes':[],'total':0}
+        offset=max(0,int(offset));limit=max(1,min(200,int(limit)))
+        cached=self.cached_episode_page(ident,offset,limit,stale=False)
+        if cached:return cached
+        query=urllib.parse.urlencode({'subject_id':ident,'type':0,'limit':limit,'offset':offset})
+        retry_key='bangumi:episodes-backoff:'+ident
+        rows=None
+        if self.store.cache_get(retry_key) is None:
+            try:
+                value=self.http.json('GET',self.endpoint.replace('/subjects/','/episodes')+'?'+query,
+                                     headers={'User-Agent':'Anime115/1.0 (public catalog)'})
+                if not isinstance(value.get('data'),list):
+                    raise ProviderError('BANGUMI_EPISODES_INVALID','Bangumi 剧集资料格式不正确')
+                rows=self.episode_rows(value['data'][:limit])
+                total=value.get('total')
+                total=total if type(total) is int and total>=0 else offset+len(rows)
+            except ProviderError:self.store.cache_set(retry_key,True,900)
+        if rows is None:
+            try:index=self.fetch_episode_index(ident)
+            except ProviderError:
+                stale=self.cached_episode_page(ident,offset,limit)
+                if stale:return stale
+                raise
+            total=len(index)
+            rows=index[offset:offset+limit]
+        result={'id':int(ident),'offset':offset,'limit':limit,
+                'total':total,'episodes':rows}
+        self.store.cache_set(self.episode_page_key(ident,offset,limit),result,86400)
+        return result
+
     def should_refresh_detail(self, bangumi_id):
         ident=self.valid_id(bangumi_id)
         if not ident or self.store.cache_get(self.detail_retry_key(ident)) is not None:return False
@@ -134,6 +221,10 @@ class PublicOverview:
         detail={'id':int(ident),'type':data.get('type'),'eps_count':data.get('eps_count'),
                 'relations':data.get('relations') or [],'characters':data.get('characters') or [],
                 'infobox':data.get('infobox') or [],'complete':not isinstance(data.get('eps_count'),int)}
+        collection=data.get('collection')
+        count=collection.get('collect') if isinstance(collection,dict) else None
+        if type(count) is int and count>=0:
+            self.store.cache_set(self.facts_key(ident),{'collection':{'collect':count}},86400)
         return {'overview':chinese(data.get('summary'),overview=True),'poster_url':poster,'detail':detail}
 
     def fetch_detail(self, bangumi_id):
@@ -161,20 +252,11 @@ class PublicOverview:
         characters=data.get('characters') or listing(subject_url+'/characters',allow_list=True)
         relations=data.get('relations') or listing(subject_url+'/subjects',allow_list=True)
         episodes=data.get('episodes') or listing(self.endpoint.replace('/subjects/','/episodes')+'?'+
-                         urllib.parse.urlencode({'subject_id':ident,'type':0,'limit':200,'offset':0}))
-        normalized={}
-        for row in episodes or []:
-            if not isinstance(row,dict):continue
-            number=row.get('sort')
-            if type(number) not in (int,float) or not 1<=number<=9999 or number!=int(number):continue
-            normalized.setdefault(int(number),{'id':row.get('id'),'episode_number':int(number),
-                'title':row.get('name') or '','title_zh':row.get('name_cn') or '',
-                'air_date':row.get('airdate'),'overview':row.get('desc') or '',
-                'duration':row.get('duration')})
+                         urllib.parse.urlencode({'subject_id':ident,'type':0,'limit':24,'offset':0}))
         return {'id':int(ident),'type':data.get('type'),'eps_count':data.get('eps_count'),
                 'relations':relations if relations is not None else previous.get('relations',[]),
                 'characters':characters if characters is not None else previous.get('characters',[]),
-                'episodes':list(normalized.values()) if episodes is not None else previous.get('episodes',[]),
+                'episodes':self.episode_rows(episodes) if episodes is not None else previous.get('episodes',[]),
                 'infobox':data.get('infobox') or [],'complete':complete}
 
     def refresh_detail(self, bangumi_id, *, ttl=86400, retry_ttl=900):

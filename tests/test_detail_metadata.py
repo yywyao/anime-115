@@ -21,7 +21,8 @@ class DetailMetadataProjection(unittest.TestCase):
         catalog.all_works=lambda:[{'id':'catalog~1','provider_ids':{'tmdb':'77'},'title':'本地作品'}]
         result=catalog.detail_related([
             {'id':77,'name':'本地作品'},
-            {'id':78,'name':'目录外作品'},
+            {'id':78,'name':'目录外作品','genre_ids':[16]},
+            {'id':79,'name':'目录外真人影视','genre_ids':[18]},
         ],'recommendation')
         self.assertEqual(result[0]['id'],'catalog~1')
         self.assertEqual(result[1]['id'],'')

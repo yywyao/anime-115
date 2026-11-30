@@ -42,10 +42,13 @@ export function SeanimeDiscoverPage({ data }: { data: BrowseData }) {
                     {pageType === "anime" && <PageWrapper key="anime" className="relative 2xl:order-first pb-10 pt-4 space-y-8"
                         data-discover-page-anime-container
                     >
+                        {data.popularityLabel && <DiscoverTrending title={data.popularityLabel} items={data.popular} />}
+                        {data.recent.length > 0
+                            ? <DiscoverTrending title="最近播出" items={data.recent} airingProgress />
+                            : <DiscoverTrending title="最近开播" items={data.recentlyPremiered} />}
                         <DiscoverTrending title="本季新番" items={data.seasonal} filterGenres loading={data.loading} />
-                        <DiscoverTrending title="最近开播" items={data.recent} />
-                        <DiscoverTrending title="即将播出" items={data.upcoming} />
                         <DiscoverTrending title="Bangumi 高分" items={data.highRated} />
+                        <DiscoverTrending title="即将开播" items={data.upcoming} />
                         <DiscoverTrending title="上一季" items={data.previous} />
                         <CatalogueError error={data.error} retry={data.retry} />
                         {!data.loading && !data.seasonal.length && !data.error && <p role="status" className="text-[--muted]">暂无本季作品</p>}
@@ -60,21 +63,19 @@ export function SeanimeDiscoverPage({ data }: { data: BrowseData }) {
 }
 
 export function SeanimeHomeScreen({ data, user }: { data: BrowseData; user: { is_admin: boolean } | null }) {
-    const sections = [
+    const personal = [
         { title: "正在追番", items: data.following },
-        { title: "最近更新", items: data.recentUpdates },
-        { title: "今日播出", items: data.today },
+        { title: "今日更新", items: data.todayUpdates },
         { title: "最近入库", items: data.recentLibrary },
-        { title: "已追平", items: data.collected },
-        { title: "待补全", items: data.missing },
-        { title: "本季新番", items: data.seasonal, filterGenres: true, loading: data.loading },
-        { title: "最近开播", items: data.recent },
-        { title: "即将播出", items: data.upcoming },
-    ].filter(section => section.items.length || section.loading)
+        { title: "管理中的作品", items: data.managed },
+    ].filter(section => section.items.length)
+    const sections = user && personal.length ? personal : [
+        { title: "本季推荐", items: data.highRated.length ? data.highRated : data.seasonal, loading: data.loading },
+    ]
 
     return (
         <div data-home-screen className="contents">
-            <DiscoverPageHeader items={data.featured} loading={data.loading} showScore={false} />
+            <DiscoverPageHeader items={data.featured} loading={data.loading} />
             {user && <div data-home-toolbar className="p-4 sm:px-8 relative z-[5]">
                 <SeaLink href={user.is_admin ? "/library?tab=reconcile" : "/library"}>
                     <Button intent="gray-outline" rounded leftIcon={<TbReportSearch aria-hidden="true" />}>{user.is_admin ? "媒体对账" : "媒体库"}</Button>
@@ -86,7 +87,7 @@ export function SeanimeHomeScreen({ data, user }: { data: BrowseData; user: { is
                     <DiscoverTrending {...section} />
                 </React.Fragment>)}
                 <CatalogueError error={data.error} retry={data.retry} />
-                {!sections.length && !data.error && <p role="status" className="text-[--muted]">暂无本季作品</p>}
+                {!sections.some(section => section.items.length) && !data.loading && !data.error && <p role="status" className="text-[--muted]">暂无本季作品</p>}
             </PageWrapper>
         </div>
     )

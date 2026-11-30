@@ -2,7 +2,6 @@
 // GPL-3.0. Anime115 adaptation 2026-11-30.
 import { SeaImage } from "@/components/shared/sea-image"
 import { SeaLink } from "@/components/shared/sea-link"
-import { Button } from "@/components/ui/button"
 import { Carousel, CarouselContent, CarouselItem, type CarouselApi } from "@/components/ui/carousel"
 import { cn } from "@/components/ui/core/styling"
 import { ScrollArea } from "@/components/ui/scroll-area"
@@ -12,7 +11,6 @@ import React from "react"
 import { RiSignalTowerLine } from "react-icons/ri"
 import { LuHeart } from "react-icons/lu"
 import { ratingSources, statusLabel, type BrowseWork } from "../browse-data"
-import { Modal } from "../ui.jsx"
 
 const MotionImage = motion.create(SeaImage)
 const TRANSPARENT_SIDEBAR_BANNER_IMG_STYLE = "lg:w-[calc(100%_+_5rem)] lg:left-[-5rem]"
@@ -31,18 +29,18 @@ export function MediaPoster({ work, priority = false, className }: { work: Brows
     /> : null
 }
 
-function HeaderCarouselDots({ items, currentIndex, setCurrentIndex }: {
-    items: BrowseWork[]; currentIndex: number; setCurrentIndex: (index: number) => void
+function HeaderCarouselDots({ items, currentIndex, setCurrentIndex, className }: {
+    items: BrowseWork[]; currentIndex: number; setCurrentIndex: (index: number) => void; className?: string
 }) {
     if (items.length <= 1) return null
     return (
-        <div className="hidden lg:flex items-center gap-2 z-[10] pl-8 max-w-[20rem] flex-wrap top-[4.5rem]"
+        <div className={cn("items-center gap-2 z-[10] flex-wrap", className)}
             data-discover-page-header-carousel-dots>
             {items.map((work, index) => <button
                 type="button"
                 key={work.id}
                 className={cn(
-                    "h-1.5 rounded-sm transition-all duration-300 cursor-pointer",
+                    "relative h-1.5 rounded-sm transition-all duration-300 cursor-pointer after:absolute after:inset-x-0 after:-inset-y-2 after:content-['']",
                     index === currentIndex ? "w-6 bg-[--muted]" : "w-3 bg-[--subtle] hover:bg-gray-300",
                 )}
                 onClick={() => setCurrentIndex(index)}
@@ -77,12 +75,27 @@ function BannerImage({ media }: { media: BrowseWork }) {
     )
 }
 
-function MediaMetadata({ media, showScore, onHoverChange, onPreview }: {
-    media: BrowseWork; showScore: boolean; onHoverChange: (hovering: boolean) => void; onPreview: () => void
+function AiringMetadata({ media }: { media: BrowseWork }) {
+    const status = statusLabel(media.status)
+    const scoreSource = media.scoreSource
+    const provider = scoreSource && ratingSources[scoreSource]
+    const aired = media.airedEpisodes
+    return <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+        {media.score !== undefined && <div className="w-fit inline-flex items-center gap-1.5 rounded-full border border-[--border] px-2 py-0.5 font-semibold text-brand-700 dark:text-brand-300"
+            title={provider} aria-label={`${provider || ''} 评分 ${media.score.toFixed(1)}`}>
+            <LuHeart aria-hidden="true" className="size-3" />{media.score.toFixed(1)}
+        </div>}
+        {status && <p className="inline-flex items-center gap-1.5 text-brand-700 dark:text-brand-300">
+            <RiSignalTowerLine aria-hidden="true" />{status}
+        </p>}
+        {aired !== undefined && <p aria-label={`已播 ${aired} 集`} className="text-[--foreground]">已播 {aired} 集</p>}
+    </div>
+}
+
+function MediaMetadata({ media, onHoverChange }: {
+    media: BrowseWork; onHoverChange: (hovering: boolean) => void
 }) {
     const reduced = useReducedMotion()
-    const status = statusLabel(media.status)
-    const provider = media.scoreSource && ratingSources[media.scoreSource]
     return (
         <motion.div
             className="flex items-center relative gap-6 p-6 pr-3 w-fit max-w-full overflow-hidden"
@@ -103,54 +116,48 @@ function MediaMetadata({ media, showScore, onHoverChange, onPreview }: {
                     </div>
                 </SeaLink>
             </motion.div>
-            <motion.div className="flex-auto space-y-2 z-[1] min-w-0" initial={reduced ? false : { opacity: 0, x: 10 }} animate={{ opacity: 1, x: 0 }} transition={{ duration: 0.5 }}>
-                <SeaLink href={mediaPath(media)}>
-                    <h2 className="[text-shadow:_0_1px_10px_rgb(0_0_0_/_20%)] text-[--foreground] font-bold leading-8 line-clamp-2 pb-1 max-w-lg text-pretty text-3xl overflow-ellipsis">{media.title}</h2>
+            <motion.div className="flex-auto space-y-2.5 z-[1] min-w-0" initial={reduced ? false : { opacity: 0, x: 10 }} animate={{ opacity: 1, x: 0 }} transition={{ duration: 0.5 }}>
+                <SeaLink href={mediaPath(media)} className="block w-fit max-w-full hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-[--ring]">
+                    <h2 title={media.title} className="[text-shadow:_0_1px_10px_rgb(0_0_0_/_20%)] text-[--foreground] font-bold line-clamp-2 pb-1 max-w-lg text-pretty text-[1.75rem] xl:text-[2rem] !leading-tight [overflow-wrap:anywhere]">{media.title}</h2>
                 </SeaLink>
                 <div className="flex flex-wrap gap-2">
                     {media.genres.slice(0, 3).map(genre => <div key={genre} className="text-sm font-semibold px-1 text-[--foreground]">{genre}</div>)}
                 </div>
-                <div className="flex items-center max-w-lg gap-4">
-                    {showScore && media.score !== undefined && <div className="rounded-full w-fit inline-flex items-center gap-2 border border-[--border] px-3 py-1 font-bold text-brand-700 dark:text-brand-300" aria-label={`${provider || ""} 评分 ${media.score.toFixed(1)}`}>
-                        <LuHeart aria-hidden="true" className="size-3" />{media.score.toFixed(1)}
-                    </div>}
-                    {status && <p className="text-base text-brand-700 dark:text-brand-300 inline-flex items-center gap-1.5">
-                        <RiSignalTowerLine aria-hidden="true" /> {status}
-                    </p>}
-                </div>
-                <motion.div className="pt-0 left-0" initial={reduced ? false : { opacity: 0, x: 10 }} animate={{ opacity: 1, x: 0 }} transition={{ duration: 0.5 }}>
-                    {media.overview && <ScrollArea className="max-w-lg h-[77px] mb-4 p-0 text-sm leading-5">{media.overview}</ScrollArea>}
-                    <Button size="sm" intent="gray-outline" className="rounded-full" onClick={onPreview}>预览</Button>
-                </motion.div>
+                <AiringMetadata media={media} />
+                {media.overview && <ScrollArea className="max-w-lg text-sm leading-relaxed" viewportClass="max-h-[5.75rem] pr-2">{media.overview}</ScrollArea>}
             </motion.div>
         </motion.div>
     )
 }
 
-export function DiscoverPageHeader({ items, loading = false, showScore = true }: { items: BrowseWork[]; loading?: boolean; showScore?: boolean }) {
+export function DiscoverPageHeader({ items, loading = false }: { items: BrowseWork[]; loading?: boolean }) {
     const reduced = useReducedMotion()
-    const [index, setIndex] = React.useState(0)
+    const [selectedId, setSelectedId] = React.useState<string>()
     const [hovering, setHovering] = React.useState(false)
-    const [preview, setPreview] = React.useState<BrowseWork>()
     const [mobileCarousel, setMobileCarousel] = React.useState<CarouselApi>()
-    const currentIndex = index < items.length ? index : 0
+    const currentIndex = Math.max(0, items.findIndex(work => work.id === selectedId))
     const media = items[currentIndex]
+    const next = items[(currentIndex + 1) % items.length]
     React.useEffect(() => {
-        if (hovering || preview || reduced || items.length <= 1) return
-        const timer = window.setInterval(() => {
-            if (window.matchMedia("(min-width: 1024px)").matches) setIndex(previous => (previous + 1) % items.length)
+        if (media && selectedId !== media.id) setSelectedId(media.id)
+    }, [media?.id, selectedId])
+    React.useEffect(() => {
+        if (hovering || reduced || items.length <= 1 || !next) return
+        const timer = window.setTimeout(() => {
+            if (window.matchMedia("(min-width: 1024px)").matches) setSelectedId(next.id)
         }, 12000)
-        return () => window.clearInterval(timer)
-    }, [currentIndex, hovering, items.length, preview, reduced])
+        return () => window.clearTimeout(timer)
+    }, [media?.id, next?.id, hovering, items.length, reduced])
     React.useEffect(() => {
         if (!mobileCarousel) return
         const update = () => {
-            if (!window.matchMedia("(min-width: 1024px)").matches) setIndex(mobileCarousel.selectedScrollSnap())
+            if (!window.matchMedia("(min-width: 1024px)").matches) {
+                setSelectedId(items[mobileCarousel.selectedScrollSnap()]?.id)
+            }
         }
-        mobileCarousel.on("select", update).on("reInit", update)
-        return () => { mobileCarousel.off("select", update).off("reInit", update) }
-    }, [mobileCarousel])
-    const next = items[(currentIndex + 1) % items.length]
+        mobileCarousel.on("select", update)
+        return () => { mobileCarousel.off("select", update) }
+    }, [mobileCarousel, items])
     React.useEffect(() => {
         const connection = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection
         if (!next?.backdrop || items.length < 2 || reduced || connection?.saveData) return
@@ -169,11 +176,11 @@ export function DiscoverPageHeader({ items, loading = false, showScore = true }:
         >
             <BannerImage media={media} />
             <div className="absolute left-2 w-fit max-w-[calc(100%-1rem)] h-[20rem] z-[3] hidden lg:block top-[4rem]" data-media-id={media.id}>
-                <HeaderCarouselDots items={items} currentIndex={currentIndex} setCurrentIndex={setIndex} />
-                <MediaMetadata key={media.id} media={media} showScore={showScore} onHoverChange={setHovering} onPreview={() => setPreview(media)} />
+                <HeaderCarouselDots items={items} currentIndex={currentIndex} setCurrentIndex={newIndex => setSelectedId(items[newIndex]?.id)} className="flex pl-8 max-w-[20rem]" />
+                <MediaMetadata key={media.id} media={media} onHoverChange={setHovering} />
             </div>
-            <div className="relative z-[4] lg:hidden px-4 pt-20" data-discover-page-header-mobile-carousel>
-                <Carousel setApi={setMobileCarousel} opts={{ align: "start", loop: items.length > 2 }} autoScroll={!preview}>
+            <div className="relative z-[4] lg:hidden px-4 pt-16" data-discover-page-header-mobile-carousel>
+                <Carousel setApi={setMobileCarousel} opts={{ align: "start", loop: items.length > 2, duration: 18 }} autoScroll={!reduced}>
                     <CarouselContent>
                         {items.map(work => <CarouselItem className="basis-[88%]" key={work.id}>
                             <div className="flex items-center gap-3 p-2 bg-[color:color-mix(in_srgb,var(--background)_82%,transparent)] rounded-[--radius-md]">
@@ -181,19 +188,17 @@ export function DiscoverPageHeader({ items, loading = false, showScore = true }:
                                     <MediaPoster work={work} />
                                 </SeaLink>
                                 <div className="min-w-0 space-y-2">
-                                    <h2 className="line-clamp-2 text-base font-semibold">{work.title}</h2>
+                                    <SeaLink href={mediaPath(work)}><h2 title={work.title} className="line-clamp-2 !text-base font-semibold !leading-snug [overflow-wrap:anywhere]">{work.title}</h2></SeaLink>
+                                    {work.genres.length > 0 && <p className="text-xs font-medium">{work.genres.slice(0, 2).join(' · ')}</p>}
+                                    <AiringMetadata media={work} />
                                     <p className="line-clamp-3 text-sm text-[--muted]">{work.overview}</p>
-                                    <Button size="xs" intent="gray-outline" className="rounded-full" onClick={() => setPreview(work)}>预览</Button>
                                 </div>
                             </div>
                         </CarouselItem>)}
                     </CarouselContent>
                 </Carousel>
+                <HeaderCarouselDots items={items} currentIndex={currentIndex} setCurrentIndex={newIndex => mobileCarousel?.scrollTo(newIndex)} className="flex mt-3 justify-center" />
             </div>
-            {preview && <Modal title={preview.title} close={() => setPreview(undefined)}>
-                <p className="whitespace-pre-line">{preview.overview}</p>
-                <SeaLink href={mediaPath(preview)} onClick={() => setPreview(undefined)}><Button intent="gray-outline">查看详情</Button></SeaLink>
-            </Modal>}
         </motion.div>
     )
 }

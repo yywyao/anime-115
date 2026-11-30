@@ -1,4 +1,5 @@
 import '@fontsource-variable/inter'
+import '@fontsource-variable/noto-sans-sc'
 import './app/globals.css'
 import './anime115/compatibility.css'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'

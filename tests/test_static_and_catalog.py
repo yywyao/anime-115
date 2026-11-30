@@ -96,5 +96,72 @@ class FrontendAndCatalog(unittest.TestCase):
             self.assertEqual(sum(len(x['items']) for x in result['days']),1)
             self.assertEqual(len(result['bangumis']),2);self.assertEqual(result['unknownItems'][0]['id'],'unknown')
 
+    def test_browse_does_not_require_the_mikan_schedule_feed(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);catalog=Catalog(Store(root/'state'),Config(root=root,data=root/'state'))
+            current=catalog.current()
+            catalog.save_works([{'id':'local-work','title':'本地目录作品','year':current['year'],
+                                 'release_season':current['season'],'provider_ids':{},'media_type':'series'},
+                                {'id':'live-action','title':'真人剧','year':current['year'],
+                                 'release_season':current['season'],'provider_ids':{},'format':'LIVE_ACTION'}])
+            catalog.schedule=lambda *args,**kwargs: (_ for _ in ()).throw(AssertionError('browse must not call schedule'))
+            result=catalog.browse_season(current['year'],current['season'])
+            self.assertEqual(result['source'],'catalog')
+            self.assertEqual([row['id'] for row in result['works']],['local-work'])
+            catalog.close()
+
+    def test_browse_facts_keep_explicit_episode_and_source_popularity(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);catalog=Catalog(Store(root/'state'),Config(root=root,data=root/'state'))
+            catalog.tmdb_scope=lambda work: ('tv','77',2,None)
+            catalog.public_tmdb_data=lambda *args: {'status':'Returning Series','popularity':42.5,
+                'seasons':[{'season_number':2,'episode_count':12}],
+                'episodes':[{'season_number':2,'episode_number':1,'air_date':'2026-11-20'},
+                            {'season_number':2,'episode_number':2,'air_date':'2026-12-02'}]}
+            catalog.public_bangumi_data=lambda *args: {'collection':{'collect':99}}
+            facts=catalog.browse_facts({'provider_ids':{'bangumi':'100'},'status':'NOT_YET_RELEASED',
+                                        'air_date':'2026-11-01'})
+            self.assertEqual(facts['aired_episodes'],1)
+            self.assertEqual(facts['total_episodes'],12)
+            self.assertEqual(facts['latest_air_date'],'2026-11-20')
+            self.assertEqual(facts['popularity'],{'bangumi_collections':99})
+            self.assertEqual(facts['status'],'UNKNOWN')
+            catalog.close()
+
+    def test_browse_facts_use_exact_last_episode_for_sparse_snapshot(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);catalog=Catalog(Store(root/'state'),Config(root=root,data=root/'state'))
+            catalog.tmdb_scope=lambda work: ('tv','77',2,None)
+            catalog.public_tmdb_data=lambda *args: {'seasons':[{'season_number':2,'episode_count':12}],
+                'episodes':[{'season_number':2,'episode_number':2,'air_date':'2026-11-20'}],
+                'last_episode_to_air':{'season_number':2,'episode_number':4,'air_date':'2026-11-25'}}
+            catalog.public_bangumi_data=lambda *args: {}
+            facts=catalog.browse_facts({'status':'HIATUS'})
+            self.assertEqual(facts['aired_episodes'],4)
+            self.assertEqual(facts['latest_air_date'],'2026-11-25')
+            self.assertEqual(facts['status'],'HIATUS')
+            catalog.close()
+
+    def test_long_series_episode_endpoint_keeps_provider_page_bounded(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);catalog=Catalog(Store(root/'state'),Config(root=root,data=root/'state'))
+            catalog.work=lambda ident,include_episodes=True: {
+                'id':ident,'provider_ids':{'bangumi':'975'},'episodes':[]}
+            catalog.tmdb_scope=lambda work: None
+            def fetch(ident,offset,limit):
+                self.assertEqual((ident,offset,limit),('975',984,24))
+                catalog.store.cache_set(catalog.public_overview.episode_page_key(ident,offset,limit),{
+                    'id':975,'offset':offset,'limit':limit,'total':1200,
+                    'episodes':[{'episode_number':offset+1,'title':'第 '+str(offset+1)+' 集'}]},60)
+            catalog.public_overview.fetch_episode_page=fetch
+            initial=catalog.work_episodes('catalog~one-piece',page=42,page_size=24)
+            self.assertTrue(initial['refreshing'])
+            catalog.close()
+            result=catalog.work_episodes('catalog~one-piece',page=42,page_size=24)
+            self.assertEqual(result['episodes'][0]['episode_number'],985)
+            self.assertEqual(result['total'],1200)
+            self.assertTrue(result['has_more'])
+            self.assertEqual(result['source'],'bangumi')
+
 
 if __name__=='__main__':unittest.main()

@@ -1,5 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { api } from './api.js'
+import { browseGenres } from './catalogue-genres.js'
+export { browseGenres, genreLabel } from './catalogue-genres.js'
 
 export type WorkRecord = {
     id?: string | number
@@ -17,7 +19,11 @@ export type WorkRecord = {
     ratings?: Record<string, number>
     status?: string
     air_date?: string
+    latest_air_date?: string
     air_weekday?: number
+    aired_episodes?: number
+    total_episodes?: number
+    popularity?: { bangumi_collections?: number; tmdb?: number }
     year?: number | string
     release_season?: string
 }
@@ -38,19 +44,24 @@ export type BrowseWork = {
     year?: number
     season?: string
     airDate?: string
+    latestAirDate?: string
     weekday?: number
+    airedEpisodes?: number
+    totalEpisodes?: number
+    popularity?: WorkRecord['popularity']
 }
 
 export type BrowseData = {
     featured: BrowseWork[]
     seasonal: BrowseWork[]
+    popular: BrowseWork[]
+    popularityLabel?: string
     recent: BrowseWork[]
+    recentlyPremiered: BrowseWork[]
     upcoming: BrowseWork[]
-    today: BrowseWork[]
     following: BrowseWork[]
-    recentUpdates: BrowseWork[]
-    collected: BrowseWork[]
-    missing: BrowseWork[]
+    todayUpdates: BrowseWork[]
+    managed: BrowseWork[]
     recentLibrary: BrowseWork[]
     highRated: BrowseWork[]
     previous: BrowseWork[]
@@ -80,33 +91,19 @@ export function sourceScore(ratings: Record<string, number> | null | undefined, 
     return typeof score === 'number' && Number.isFinite(score) && score > 0 && score <= 10 ? score : undefined
 }
 
-const genreNames: Record<string, string> = {
-    Action: '动作', Adventure: '冒险', Comedy: '喜剧', Drama: '剧情', Fantasy: '奇幻',
-    Horror: '恐怖', Mecha: '机甲', Music: '音乐', Mystery: '悬疑', Psychological: '心理',
-    Romance: '爱情', 'Sci-Fi': '科幻', 'Sci-Fi & Fantasy': '科幻与奇幻', 'Slice of Life': '日常',
-    Sports: '运动', Supernatural: '超自然', Thriller: '惊悚',
-    'Mahou Shoujo': '魔法少女', School: '校园', Isekai: '异世界', Historical: '历史',
-    'Kids': '儿童', '动作与冒险': '动作冒险', '科幻＆奇幻': '科幻与奇幻',
-    '爱情片': '爱情', '悬疑片': '悬疑', '音乐片': '音乐',
-}
-const animeGenres = new Set([
-    ...Object.values(genreNames), '治愈', '青春', '魔法', '百合', '战斗', '校园', '职场', '推理',
-    '公路', '热血', '机器人', '偶像', '恋爱', '历史', '美食',
-])
 const statusNames: Record<string, string> = {
     RELEASING: '播出中',
     FINISHED: '已完结',
     NOT_YET_RELEASED: '未开播',
     CANCELLED: '已取消',
-    HIATUS: '暂停播出',
+    HIATUS: '休播',
+    DELAYED: '延期',
+    UNKNOWN: '状态未知',
 }
 
-export const genreLabel = (genre: string) => genreNames[genre] || genre
 export const statusLabel = (status?: string) => status ? statusNames[status] : undefined
-export function browseGenres(values?: WorkRecord['genres']) {
-    return [...new Set((values || []).map(genre => typeof genre === 'string' ? genre : genre?.name || '')
-        .map(label => genreLabel(label.trim())).filter(label => animeGenres.has(label)))]
-}
+const validDate = (value?: string) => /^\d{4}-\d{2}-\d{2}$/.test(value || '') && Number.isFinite(Date.parse(value!)) ? value : undefined
+const positiveNumber = (value?: number) => typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined
 
 function artwork(value?: string) {
     return typeof value === 'string' && /^(https:\/\/|\/(?!\/))/.test(value) ? value : undefined
@@ -133,12 +130,16 @@ export function mapWork(work: WorkRecord): BrowseWork | null {
         status: work.status,
         year: Number(work.year) || undefined,
         season: work.release_season,
-        airDate: /^\d{4}-\d{2}-\d{2}$/.test(work.air_date || '') ? work.air_date : undefined,
+        airDate: validDate(work.air_date),
+        latestAirDate: validDate(work.latest_air_date),
         weekday: /^[0-6]$/.test(String(work.air_weekday ?? '')) ? Number(work.air_weekday) : undefined,
+        airedEpisodes: Number.isInteger(work.aired_episodes) ? positiveNumber(work.aired_episodes) : undefined,
+        totalEpisodes: Number.isInteger(work.total_episodes) ? positiveNumber(work.total_episodes) : undefined,
+        popularity: work.popularity,
     }
 }
 
-function useSeason(year: number, season: string, enabled = true, retry?: false) {
+export function useSeason(year: number, season: string, enabled = true, retry?: false) {
     return useQuery({
         queryKey: ['catalogue', 'browse', year, season],
         queryFn: ({ signal }) => api('/season?' + new URLSearchParams({
@@ -171,25 +172,47 @@ export function browseDates() {
     return { today, year: date.getUTCFullYear(), quarter: Math.floor(date.getUTCMonth() / 3), weekday: date.getUTCDay() }
 }
 
+function publicationDay(date: Date, timezone: string) {
+    if (!Number.isFinite(date.getTime())) return ''
+    const offset = /^UTC([+-])(\d{2}):(\d{2})$/.exec(timezone)
+    if (offset) {
+        const minutes = (Number(offset[2]) * 60 + Number(offset[3])) * (offset[1] === '-' ? -1 : 1)
+        return new Date(date.getTime() + minutes * 60_000).toISOString().slice(0, 10)
+    }
+    try { return new Intl.DateTimeFormat('sv-SE', { timeZone: timezone }).format(date) }
+    catch { return date.toISOString().slice(0, 10) }
+}
+
 export function useBrowseData(userId?: number, selection?: { year: number; season: string }): BrowseData {
-    const { today, year, quarter, weekday } = browseDates()
+    const { today, year, quarter } = browseDates()
     const selected = useSeason(selection?.year ?? year, selection?.season ?? seasonNames[quarter])
     const catalogue = (selected.data?.works || []).map(mapWork).filter((work): work is BrowseWork => Boolean(work))
     const seasonal = catalogue.filter(work => work.poster)
-    const complete = seasonal.filter(work => work.backdrop && work.overview && work.chineseTitle)
-        .sort((a, b) => Number(b.status === 'RELEASING') - Number(a.status === 'RELEASING'))
+    const popularity = (work: BrowseWork, source: keyof NonNullable<WorkRecord['popularity']>) => positiveNumber(work.popularity?.[source]) ?? 0
+    const inSeasonBangumi = seasonal.filter(work => popularity(work, 'bangumi_collections') > 0)
+    const provider = inSeasonBangumi.length >= 3 ? 'bangumi_collections' : 'tmdb'
+    const popular = (provider === 'tmdb' ? seasonal.filter(work => popularity(work, provider) > 0) : inSeasonBangumi)
+        .sort((a, b) => popularity(b, provider) - popularity(a, provider)).slice(0, 24)
+    const hasCompleteArt = (work: BrowseWork) => Boolean(work.poster && work.backdrop && work.overview && work.chineseTitle)
+    const favourites = (a: BrowseWork, b: BrowseWork) =>
+        popularity(b, provider) - popularity(a, provider) ||
+        Number(b.status === 'RELEASING') - Number(a.status === 'RELEASING') ||
+        (b.ratings.bangumi ?? 0) - (a.ratings.bangumi ?? 0)
+    const complete = seasonal.filter(hasCompleteArt).sort(favourites)
     const previous = useSeason(quarter === 0 ? year - 1 : year, seasonNames[(quarter + 3) % 4], !selection && selected.isFetched, false)
     const next = useSeason(quarter === 3 ? year + 1 : year, seasonNames[(quarter + 1) % 4], !selection && selected.isSuccess, false)
     const pastWorks = (previous.data?.works || []).map(mapWork).filter((work): work is BrowseWork => Boolean(work?.poster))
-    const extra = pastWorks.filter(work => work.backdrop && work.overview && work.chineseTitle)
+    const extra = pastWorks.filter(hasCompleteArt).sort(favourites)
     const featured = [...new Map([...complete, ...extra].map(work => [work.id, work])).values()].slice(0, 12)
-    const recent = seasonal.filter(work => work.airDate && work.airDate <= today &&
+    const cutoff = new Date(Date.parse(today) - 14 * 86_400_000).toISOString().slice(0, 10)
+    const recent = [...seasonal, ...pastWorks].filter(work => work.latestAirDate && work.latestAirDate >= cutoff && work.latestAirDate <= today)
+        .sort((a,b) => b.latestAirDate!.localeCompare(a.latestAirDate!)).slice(0, 24)
+    const recentlyPremiered = seasonal.filter(work => work.airDate && work.airDate >= cutoff && work.airDate <= today &&
         (work.status === 'RELEASING' || work.status === 'FINISHED'))
-        .sort((a, b) => (b.airDate || '').localeCompare(a.airDate || '')).slice(0, 24)
+        .sort((a, b) => b.airDate!.localeCompare(a.airDate!)).slice(0, 24)
     const upcoming = [...new Map([...seasonal, ...(next.data?.works || []).map(mapWork).filter((work): work is BrowseWork => Boolean(work?.poster))]
         .filter(work => work.airDate && work.airDate > today && work.status !== 'FINISHED' && work.status !== 'CANCELLED')
         .map(work => [work.id, work])).values()].sort((a, b) => (a.airDate || '').localeCompare(b.airDate || '')).slice(0, 24)
-    const todayWorks = seasonal.filter(work => work.weekday === weekday && work.status === 'RELEASING')
     const highRated = seasonal.filter(work => (work.ratings.bangumi ?? 0) >= 7.5)
         .sort((a, b) => b.ratings.bangumi! - a.ratings.bangumi!).slice(0, 24)
 
@@ -205,7 +228,7 @@ export function useBrowseData(userId?: number, selection?: { year: number; seaso
     })
     const calendar = useQuery({
         queryKey: ['home-calendar', userId],
-        queryFn: ({ signal }) => api('/subscriptions/calendar?page=1', { signal }) as Promise<{ items: FollowEvent[] }>,
+        queryFn: ({ signal }) => api('/subscriptions/calendar?page=1&view=home', { signal }) as Promise<{ items: FollowEvent[]; timezone: string }>,
         enabled: Boolean(userId),
     })
     const subscriptionIds = [...new Set((subscriptions.data?.subscriptions || [])
@@ -213,22 +236,23 @@ export function useBrowseData(userId?: number, selection?: { year: number; seaso
         .map(row => row.work_id))].filter((id): id is string => Boolean(id)).slice(0, 12)
     const libraryIds = [...new Set((library.data?.tasks || []).filter(row => row.state === 'FILES_READY').map(row => row.work_id))].filter((id): id is string => Boolean(id)).slice(0, 12)
     const entries = (calendar.data?.items || []).filter(row => row.state !== 'archived')
-    const recentUpdates = entries.filter(row => Number.isFinite(Date.parse(row.latest?.published_at || '')))
+    const timezone = calendar.data?.timezone || 'UTC+08:00'
+    const localToday = publicationDay(new Date(), timezone)
+    const todayUpdates = entries.filter(row => publicationDay(new Date(row.latest?.published_at || ''), timezone) === localToday)
         .sort((a,b) => Date.parse(b.latest!.published_at!) - Date.parse(a.latest!.published_at!)).map(row => row.work.id)
-    const collected = entries.filter(row => row.verified && row.owned?.length && row.missing?.length === 0).map(row => row.work.id)
-    const missing = entries.filter(row => row.verified && row.missing?.length).map(row => row.work.id)
+    const managed = entries.filter(row => row.verified && (row.owned?.length || row.missing?.length)).map(row => row.work.id)
     const known = new Map(catalogue.map(work => [work.id, work]))
     const cards = useCatalogueCards(userId ? [...subscriptionIds, ...libraryIds, ...entries.map(row => row.work.id)].filter(id => !known.get(id)?.poster) : [])
     cards.data?.forEach(work => known.set(work.id, work))
     const available = (ids: string[]) => userId ? [...new Set(ids)].map(id => known.get(id)).filter((work): work is BrowseWork => Boolean(work)) : []
 
     return {
-        featured, seasonal, recent, upcoming, today: todayWorks,
+        featured, seasonal, recent, recentlyPremiered, upcoming, popular,
+        popularityLabel: provider === 'bangumi_collections' ? 'Bangumi 收藏热度' : 'TMDB 热度',
         highRated, previous: pastWorks.slice(0, 24),
         following: available(subscriptionIds),
-        recentUpdates: available(recentUpdates),
-        collected: available(collected),
-        missing: available(missing),
+        todayUpdates: available(todayUpdates),
+        managed: available(managed),
         recentLibrary: available(libraryIds),
         loading: selected.isPending,
         error: selected.error?.message,

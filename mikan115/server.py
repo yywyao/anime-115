@@ -241,7 +241,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header('Referrer-Policy','same-origin')
         self.send_header('X-Frame-Options','DENY')
         self.send_header('Cache-Control',cache_control)
-        self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+        self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 
     def send_json(self,data,status=200,cookie=None):
         if status>=400:
@@ -349,7 +349,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if q.get('resources')=='1':
                     data=self.app.catalog.resources(ident);return self.send_json({'subgroups':data['groups'],'subgroupsCount':len(data['groups']),'source_required':data['source_required']})
                 return self.send_json(self.app.catalog.work(ident))
-            if path.startswith('/api/catalog/work/'):return self.send_json(self.app.catalog.work(path[len('/api/catalog/work/'):]))
+            if path.startswith('/api/catalog/work/'):
+                ident=path[len('/api/catalog/work/'):]
+                if ident.endswith('/episodes'):
+                    ident=ident[:-len('/episodes')].rstrip('/')
+                    return self.send_json(self.app.catalog.work_episodes(ident,page=q.get('page','1'),
+                        page_size=q.get('page_size','24'),season=q.get('season')))
+                return self.send_json(self.app.catalog.work(ident,include_episodes=q.get('episodes')!='0'))
             if path=='/api/catalog/cards':return self.send_json(self.app.catalog.browse_cards(q.get('ids','').split(',')))
             if path=='/api/catalog/inventory':
                 user=self.session()
@@ -377,7 +383,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 user=self.session()
                 if path=='/api/transfers' and 'page' in q:
                     return self.send_json(self.app.workflow.page(user,q['page'],ready=q.get('ready')=='1',
-                        mine=q.get('scope')=='mine',published=q.get('published')=='1'))
+                        mine=q.get('scope')=='mine',published=q.get('published')=='1',work_id=q.get('work_id')))
                 tasks=self.app.workflow.list(user)
                 if path=='/api/library':return self.send_json({'items':tasks,'series':[],'count':len(tasks),'source':'115'})
                 return self.send_json({'tasks':tasks,'requests':tasks,'count':len(tasks)})
@@ -393,7 +399,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send_json({**self.app.media_probe.results(m[1]),'ffprobe':self.probe_status()})
             if path=='/api/subscriptions':return self.send_json({'subscriptions':self.app.rss.list(self.session(),q.get('scope')=='all'),'settings':self.app.rss.settings()})
             if path=='/api/subscriptions/calendar':
-                return self.send_json(self.app.calendar.list(self.session(),q.get('page','1')))
+                return self.send_json(self.app.calendar.list(self.session(),q.get('page','1'),home=q.get('view')=='home'))
             if path=='/api/subscriptions/aggregate':
                 return self.send_json({'feeds':self.app.rss.aggregate_list(self.session())})
             m=re.fullmatch(r'/api/subscriptions/aggregate/([a-f0-9]{32})/candidates',path)

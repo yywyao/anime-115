@@ -28,13 +28,14 @@ export function MainSidebar({ path, user, onNavigate, onLogout }: MainSidebarPro
     const [logoutError, setLogoutError] = React.useState("")
     const collapsed = !ctx.isBelowBreakpoint
 
-    const item = (id: string, name: string, href: string, iconType: React.ElementType, guarded = false): VerticalMenuItem | null => {
+    const item = (id: string, name: string, href: string, iconType: React.ElementType, guarded = false, tooltipName?: string): VerticalMenuItem | null => {
         if (guarded && !user) return null
         return {
             id,
             name,
             href,
             iconType,
+            tooltipName,
             isCurrent: path === href || (href === "/home" && path === "/") || (href === "/library" && path.startsWith("/library/")),
         }
     }
@@ -46,7 +47,7 @@ export function MainSidebar({ path, user, onNavigate, onLogout }: MainSidebarPro
         item("discover", "发现", "/discover", LuCompass),
         item("search", "搜索", "/search", FiSearch),
         item("tasks", "任务", "/requests", TbReportSearch, true),
-        item("following", "追番", "/following", LuRss, true),
+        item("following", "追番", "/following", LuRss, true, "追番与 RSS"),
     ].filter((value): value is VerticalMenuItem => value !== null)
 
     const footerItems = [

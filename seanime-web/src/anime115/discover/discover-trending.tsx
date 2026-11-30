@@ -7,17 +7,20 @@ import { Carousel, CarouselContent, CarouselDotButtons, CarouselItem } from "@/c
 import { Skeleton } from "@/components/ui/skeleton"
 import { RiSignalTowerLine } from "react-icons/ri"
 import { type BrowseWork } from "../browse-data"
+import { standardGenres } from "../catalogue-genres.js"
 import { MediaEntryCardContainer } from "../media/media-entry-card-components"
 import { MediaPoster, mediaPath } from "./discover-page-header"
 import { MediaGenreSelector } from "./media-genre-selector"
 
-export function MediaEntryCard({ work, priority = false }: { work: BrowseWork; priority?: boolean }) {
+export function MediaEntryCard({ work, priority = false, airingProgress = false }: { work: BrowseWork; priority?: boolean; airingProgress?: boolean }) {
     return <MediaEntryCardContainer>
         <SeaLink href={mediaPath(work)} aria-label={work.title} className="flex flex-col h-full">
             <div data-media-entry-card-body className="media-entry-card__body aspect-[6/8] flex-none rounded-[--radius] object-cover object-center relative overflow-hidden isolate select-none">
                 <MediaPoster work={work} priority={priority} className="group-hover/media-entry-card:scale-110 transition-transform motion-reduce:transition-none" />
                 <div className="absolute inset-x-0 bottom-0 h-[35%] pointer-events-none bg-gradient-to-t from-black/80 via-black/25 to-transparent" />
-                {work.status === "RELEASING" && <span className="absolute top-2 right-1.5 rounded-full bg-brand-500 text-white px-3 py-1.5 text-sm" aria-label="播出中"><RiSignalTowerLine aria-hidden="true" /></span>}
+                {airingProgress && work.airedEpisodes ? <span className="absolute top-0 right-0 rounded-bl-lg bg-black/80 px-2.5 py-1.5 text-sm font-semibold text-white"
+                    aria-label={`已播 ${work.airedEpisodes} 集`}>{work.airedEpisodes}{work.totalEpisodes ? ' / ' + work.totalEpisodes : ' 集'}</span>
+                    : work.status === "RELEASING" && <span className="absolute top-2 right-1.5 rounded-full bg-brand-500 text-white px-3 py-1.5 text-sm" aria-label="播出中"><RiSignalTowerLine aria-hidden="true" /></span>}
             </div>
             <div data-media-entry-card-title-section className="pt-2 space-y-1 flex flex-col h-full select-none">
                 <p data-media-entry-card-title-section-title className="text-pretty font-medium min-[2000px]:font-semibold text-sm lg:text-[1rem] line-clamp-2">{work.title}</p>
@@ -29,11 +32,12 @@ export function MediaEntryCard({ work, priority = false }: { work: BrowseWork; p
     </MediaEntryCardContainer>
 }
 
-export function DiscoverTrending({ title, items, filterGenres = false, loading = false }: {
-    title: string; items: BrowseWork[]; filterGenres?: boolean; loading?: boolean
+export function DiscoverTrending({ title, items, filterGenres = false, loading = false, airingProgress = false }: {
+    title: string; items: BrowseWork[]; filterGenres?: boolean; loading?: boolean; airingProgress?: boolean
 }) {
     const [selectedGenre, setSelectedGenre] = React.useState("")
-    const genres = [...new Set(items.flatMap(work => work.genres))]
+    const usedGenres = new Set(items.flatMap(work => work.genres))
+    const genres = standardGenres.filter(genre => usedGenres.has(genre))
     const active = genres.includes(selectedGenre) ? selectedGenre : ""
     // CarouselDotButtons uses the original 30-page cap. Keep data rows short
     // and allow a genre filter to select from the full source.
@@ -51,7 +55,7 @@ export function DiscoverTrending({ title, items, filterGenres = false, loading =
             <CarouselContent>
                 {filtered.map(media => <CarouselItem key={media.id}
                     className="basis-[216px] md:basis-[266px] mt-8 mb-0">
-                    <MediaEntryCard work={media} />
+                    <MediaEntryCard work={media} airingProgress={airingProgress} />
                 </CarouselItem>)}
                 {loading && !filtered.length && Array.from({ length: 8 }, (_, index) =>
                     <CarouselItem key={index} className="basis-[216px] md:basis-[266px] mt-8">

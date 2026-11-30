@@ -11,6 +11,7 @@ export default defineConfig({
     assetPrefix: '/static/seanime/',
     distPath: { root: 'dist' },
     sourceMap: false,
+    dataUriLimit: { font: 0 },
     legalComments: 'inline',
   },
   html: { template: './index.html', title: 'Anime115' },

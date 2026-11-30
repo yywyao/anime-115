@@ -2,6 +2,7 @@ import datetime
 import contextlib
 import html
 import hashlib
+from itertools import islice
 import json
 from pathlib import Path
 import re
@@ -30,7 +31,7 @@ class Catalog:
         self.public_overview=PublicOverview(store,http)
         self._lock=threading.RLock();self._inflight={};self._fail_until={};self._closed=False
         self._search_index=None;self._updater=None;self._update_stop=threading.Event();self._references=None
-        self._public_tmdb=None;self._original_titles={};self._live_titles=None
+        self._public_tmdb=None;self._public_bangumi=None;self._original_titles={};self._live_titles=None
         self._public_logos=None;self._public_season_posters=None
         self._logo_scopes=None;self._logo_seasons={}
         self._home_names=None;self._home_posters=None
@@ -209,11 +210,13 @@ class Catalog:
         return selected
 
     def complete_pending_details(self,limit=5):
-        rows=self.store.all("SELECT payload FROM catalog_works WHERE mikan_id!='' AND (json_extract(payload,'$.provider_ids.bangumi') IS NULL OR json_extract(payload,'$.provider_ids.bangumi')='') ORDER BY updated_at DESC")
+        rows=self.store.all("SELECT mikan_id,payload FROM catalog_works WHERE mikan_id!='' AND (json_extract(payload,'$.provider_ids.bangumi') IS NULL OR json_extract(payload,'$.provider_ids.bangumi')='') ORDER BY updated_at DESC")
         checked=0
         for row in rows:
             if self._update_stop.is_set() or checked>=limit:break
-            work=json.loads(row['payload']);bid=work['mikan_id'];key='detail:'+str(bid)
+            bid=str(row['mikan_id'])
+            if not bid.isdigit():continue
+            work=json.loads(row['payload']);key='detail:'+bid
             prior=self.store.one('SELECT * FROM catalog_sync WHERE key=?',(key,))
             if prior and prior['next_due']>time.time():continue
             checked+=1
@@ -250,16 +253,55 @@ class Catalog:
             if known:return self.decorate(known,lookup=False)
         return None
 
-    def work(self,ident):
+    def work(self,ident,*,include_episodes=True):
         known=self.local_work(ident)
-        if known:return self.present_detail(known)
+        if known:return self.present_detail(known,include_episodes=include_episodes)
         ident=str(ident)
         if ident.startswith('mikan:'):ident=ident.split(':',1)[1]
         if ident.isdigit():
             work=self.mikan_detail(ident)
             if self._references:work=self._references.enrich(work)
-            return self.present_detail(work)
+            return self.present_detail(work,include_episodes=include_episodes)
         raise AppError('WORK_NOT_FOUND','作品不在当前目录中',404)
+
+    def work_episodes(self,ident,*,page=1,page_size=24,season=None):
+        """Page through an exact subject or the verified TMDB season."""
+        if not re.fullmatch(r'[1-9]\d{0,3}',str(page)) or not re.fullmatch(r'[1-9]\d?',str(page_size)):
+            raise AppError('INVALID_EPISODE_PAGE','剧集页码无效')
+        page,page_size=int(page),min(48,int(page_size))
+        offset=(page-1)*page_size
+        if offset>=10_000:raise AppError('INVALID_EPISODE_PAGE','剧集页码无效')
+        local=self.local_work(ident)
+        detail=self.enrich(local) if local else self.work(ident,include_episodes=False)
+        scope=self.tmdb_scope(detail)
+        selected=scope[2] if scope and scope[0]=='tv' else None
+        episode_scope=scope[3] if selected is not None else None
+        if season is not None and str(season)!=str(selected):
+            raise AppError('INVALID_EPISODE_SEASON','请打开对应季度查看剧集')
+        bangumi_id=self.public_overview.valid_id((detail.get('provider_ids') or {}).get('bangumi'))
+        public=self.public_tmdb_data(scope[0],scope[1]) if scope else {}
+        local_rows=self.detail_episodes(detail.get('episodes') or public.get('episodes') or [],selected,episode_scope)
+        known_total=self.browse_facts(detail).get('total_episodes')
+        refreshing=False
+        source='tmdb' if scope and local_rows else 'catalog'
+        total=len(local_rows)
+        rows=local_rows[offset:offset+page_size]
+        if bangumi_id and episode_scope is None and (not local_rows or not known_total or len(local_rows)<known_total):
+            cached=self.public_overview.cached_episode_page(bangumi_id,offset,page_size)
+            if cached:
+                # Keep TMDB stills only when episode number and air date both agree.
+                exact={(row['episode_number'],row['air_date']):row for row in local_rows if row.get('air_date')}
+                rows=[{**exact.get((row['episode_number'],row.get('air_date')),{}),**{
+                          key:value for key,value in row.items() if value or key=='episode_number'}}
+                      for row in self.detail_episodes(cached['episodes'])]
+                total=cached['total']
+                source='bangumi'
+            if not self.public_overview.cached_episode_page(bangumi_id,offset,page_size,stale=False):
+                key=f'bangumi:episode-page:{bangumi_id}:{offset}:{page_size}'
+                refreshing=self.pending_refresh(key,lambda:self.public_overview.fetch_episode_page(bangumi_id,offset,page_size))
+        return {'episodes':rows,'page':page,'page_size':page_size,'total':total,
+                'has_more':offset+page_size<total,'season':selected,
+                'source':source,'refreshing':refreshing}
 
     def seasons(self):
         current=self.current()
@@ -359,17 +401,44 @@ class Catalog:
                 'unknownItems':[overlay(item) for item in data.get('unknownItems',[])]}
 
     def browse_season(self,year=None,season=None):
-        schedule=self.schedule(year,season,present=False)
-        rows=self.seed_rows('WHERE year=? AND season=?',(schedule['year'],schedule['season']),250)
-        entries={row['id']:{**row,'year':schedule['year'],'release_season':schedule['season']}
-                 for row in schedule.get('bangumis',[]) if row.get('id')}
-        for row in rows:
-            ident=row['id']
-            entries[ident]={**entries.get(ident,{}),**row}
-        works=self.browse_unique(entries.values())
-        refreshing=self.refresh_home_posters(works,schedule['year'],schedule['season'])
+        """Return the public catalogue without making resource feeds a prerequisite.
+
+        The legacy ``schedule`` endpoint still owns the Mikan weekday feed.  Browse
+        data is deliberately read from the versioned local catalogue instead: a
+        missing/slow RSS directory must not make an otherwise known work disappear
+        from Discover or Home.  The normal presentation refresher can still fill
+        missing artwork in the background.
+        """
+        current=self.current();year=int(year or current['year']);season=season or current['season']
+        if not 1990<=year<=current['year']+2 or season not in {'冬','春','夏','秋'}:
+            raise AppError('INVALID_SEASON','季度参数不正确')
+        rows=[row for row in self.seed_rows('WHERE year=? AND season=?',(year,season),1500)
+              if not self.demonstrably_live_action(row)]
+        works=self.browse_unique({**row,'year':year,'release_season':season} for row in rows)
+        refreshing=self.refresh_home_posters(works,year,season)
+        if self.config.catalog_auto_update and {'year':year,'season':season}==current:
+            refreshing=self.refresh_browse_popularity(works,year,season) or refreshing
         return {'works':self.browse_presentations(works),
-                'refreshing':bool(refreshing or schedule.get('refreshing',False)),'source':schedule['source']}
+                'refreshing':bool(refreshing),'source':'catalog'}
+
+    def refresh_browse_popularity(self,works,year,season):
+        key=f'browse-popularity:v1:{year}:{season}'
+        if self.store.cache_get(key) is not None:return False
+        # A small background sample is sufficient for the source-labelled rail.
+        # Cache empty/unavailable markers separately so outages do not evict counts.
+        ranked=sorted(works,key=lambda work:(
+            not bool(work.get('backdrop_url')), -(self.catalogue_ratings(work).get('bangumi') or 0)))
+        ids=list(dict.fromkeys(self.browse_subject(work) for work in ranked))
+        candidates=list(islice((ident for ident in ids
+             if ident and self.store.cache_get(self.public_overview.facts_key(ident)) is None),8))
+        if not candidates:return False
+        def refresh():
+            for ident in candidates:
+                if self._closed:return
+                try:self.public_overview.fetch(ident)
+                except ProviderError:continue
+            self.store.cache_set(key,True,1800)
+        return self.pending_refresh(key,refresh)
 
     def browse_cards(self,ids):
         """Project exact local records without initiating per-card provider requests."""
@@ -429,6 +498,138 @@ class Catalog:
         return result
 
     @staticmethod
+    def _positive_int(value):
+        if isinstance(value,bool):return None
+        try:value=int(value)
+        except (TypeError,ValueError):return None
+        return value if value>0 else None
+
+    @staticmethod
+    def _verified_date(value):
+        if not isinstance(value,str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}',value):return None
+        try:datetime.date.fromisoformat(value)
+        except ValueError:return None
+        return value
+
+    def public_bangumi_data(self,ident,cache=None):
+        """Read exact Bangumi snapshots; never use title matching for browse facts."""
+        ident=self.public_overview.valid_id(ident)
+        if not ident:return {}
+        with self._lock:
+            if self._public_bangumi is None:
+                self._public_bangumi={}
+                for row in self.seed_query("SELECT external_id,payload FROM provider_metadata WHERE provider='BANGUMI'"):
+                    self._public_bangumi[str(row['external_id'])]=json.loads(row['payload'])
+            bundled=self._public_bangumi.get(str(ident),{})
+        key=self.public_overview.facts_key(ident)
+        current=self.store.cache_get(key,stale=True) if cache is None else cache.get(key)
+        return {**bundled,**(current or {})}
+
+    @staticmethod
+    def demonstrably_live_action(work):
+        """Reject only records carrying an explicit live-action marker.
+
+        Missing animation metadata is not evidence of live action: older public
+        snapshots often contain only a title and artwork.  This intentionally
+        avoids guessing from generic genres such as Drama or Adventure.
+        """
+        if work.get('live_action') is True or work.get('is_anime') is False:return True
+        value=str(work.get('format') or work.get('media_kind') or '').upper()
+        return value in {'LIVE_ACTION','LIVE-ACTION','TV_DRAMA','DRAMA_SERIES','真人','真人剧'}
+
+    def browse_facts(self,work,cache=None):
+        """Project trusted airing/count/popularity facts for Home and Discover.
+
+        A count is returned only when a provider explicitly supplies it (or the
+        work already has a persisted count).  The number of cached resources is
+        never treated as the number of aired episodes or the total episode count.
+        """
+        scope=self.tmdb_scope(work)
+        tmdb={}
+        if scope:
+            tmdb=self.public_tmdb_data(scope[0],scope[1])
+        season=scope[2] if scope and scope[0]=='tv' else None
+        season_data=next((item for item in tmdb.get('seasons') or []
+                          if item.get('season_number')==season),{}) if season is not None else {}
+        bangumi=self.public_bangumi_data((work.get('provider_ids') or {}).get('bangumi'),cache)
+
+        total=None
+        for candidate in (work.get('total_episodes'),work.get('season_episode_count'),
+                          season_data.get('episode_count'),
+                          tmdb.get('episode_count') if season is None else None,
+                          bangumi.get('total_episodes'),bangumi.get('episode_count')):
+            total=self._positive_int(candidate)
+            if total is not None:break
+        if work.get('media_type')=='movie' or (scope and scope[0]=='movie'):
+            total=1
+
+        episode_rows=[]
+        for source in (work.get('episodes'),tmdb.get('episodes')):
+            if not isinstance(source,list):continue
+            episode_rows.extend(source)
+        dated_numbers=set();actual_dates=[]
+        for item in episode_rows:
+            if not isinstance(item,dict):continue
+            if season is not None and item.get('season_number') not in (None,season):continue
+            number=self._positive_int(item.get('episode_number'))
+            aired=self._verified_date(item.get('air_date') or item.get('aired'))
+            if number is not None and aired:
+                dated_numbers.add((number, aired))
+        today=datetime.datetime.now(ZoneInfo('Asia/Tokyo')).date()
+        aired_count=None
+        explicit=self._positive_int(work.get('aired_episodes'))
+        if explicit is not None:
+            aired_count=explicit
+        elif dated_numbers:
+            actual_numbers={number for number,date in dated_numbers if datetime.date.fromisoformat(date)<=today}
+            actual_dates=[date for _,date in dated_numbers if datetime.date.fromisoformat(date)<=today]
+            # A sparse snapshot is not a count.  Only a contiguous confirmed
+            # history from episode one can establish an aired total.
+            if actual_numbers:
+                end=1
+                while end in actual_numbers:end+=1
+                if end-1==max(actual_numbers):aired_count=end-1
+        if aired_count is None:
+            last=tmdb.get('last_episode_to_air')
+            last_date=self._verified_date(last.get('air_date')) if isinstance(last,dict) else None
+            if isinstance(last,dict) and (season is None or last.get('season_number') in (None,season)):
+                if not last_date or datetime.date.fromisoformat(last_date)<=today:
+                    aired_count=self._positive_int(last.get('episode_number'))
+                    if last_date:actual_dates.append(last_date)
+        latest=max(actual_dates) if actual_dates else ''
+
+        popularity={}
+        raw=(work.get('popularity') or {}).get('bangumi_collections') if isinstance(work.get('popularity'),dict) else work.get('bangumi_collections')
+        if self._positive_int(raw) is not None:popularity['bangumi_collections']=self._positive_int(raw)
+        collection=bangumi.get('collection')
+        if 'bangumi_collections' not in popularity and isinstance(collection,dict):
+            count=self._positive_int(collection.get('collect'))
+            if count is not None:popularity['bangumi_collections']=count
+        raw=(work.get('popularity') or {}).get('tmdb') if isinstance(work.get('popularity'),dict) else None
+        if raw is None and (not scope or (scope[2] in (None,1) and scope[3] is None)):raw=tmdb.get('popularity')
+        if isinstance(raw,(int,float)) and not isinstance(raw,bool) and raw>0:popularity['tmdb']=float(raw)
+
+        status=work.get('status')
+        tmdb_status=str(tmdb.get('status') or '').lower()
+        provider_status={'ended':'FINISHED','released':'FINISHED','canceled':'CANCELLED',
+                         'cancelled':'CANCELLED','returning series':'RELEASING'}.get(tmdb_status)
+        mapped_status=provider_status if season is None else None
+        if mapped_status and status in (None,'UNKNOWN','','NOT_YET_RELEASED'):
+            status=mapped_status
+        # A prior first-air date alone is not proof that a planned work aired;
+        # keep the uncertainty visible instead of manufacturing RELEASING.
+        first=self._verified_date(work.get('air_date') or tmdb.get('first_air_date'))
+        if first and datetime.date.fromisoformat(first)<=today and status=='NOT_YET_RELEASED' and not mapped_status:
+            status='UNKNOWN'
+        result={}
+        if aired_count is not None:result['aired_episodes']=aired_count
+        if total is not None:result['total_episodes']=total
+        if latest:result['latest_air_date']=latest
+        if popularity:result['popularity']=popularity
+        if status:result['status']=status
+        return result
+
+    @staticmethod
     def browse_artwork_key(scope):
         return f'tmdb:artwork:v1:{scope[0]}:{scope[1]}'
 
@@ -453,7 +654,8 @@ class Catalog:
         rows=list(works)
         bids={self.browse_subject(row) for row in rows}-{''}
         same_scope={self.browse_artwork_key(scope) for row in rows if (scope:=self.tmdb_scope(row))}
-        keys=[*same_scope,*(self.public_overview.cache_key(bid) for bid in bids)]
+        keys=[*same_scope,*(self.public_overview.cache_key(bid) for bid in bids),
+              *(self.public_overview.facts_key(bid) for bid in bids)]
         values={}
         for start in range(0,len(keys),400):
             batch=keys[start:start+400]
@@ -474,12 +676,14 @@ class Catalog:
                 if len(matches)==1:overview=self.local_overview(matches[0])
                 if not overview and (kind=='movie' or season==1):overview=self.local_overview(public)
         data=self.home_presentation(work,posters)
+        facts=self.browse_facts(work,values)
         return {'id':work['id'],'title':data['homeTitle'],'title_zh':chinese(data['homeTitle']),
                 'homePoster':data['homePoster'],'homePosterFallback':data['homePosterFallback'],
                 'backdrop_url':self.browse_backdrop(work,values),'overviewZh':overview,
-                'ratings':self.catalogue_ratings(work),'status':work.get('status'),'genres':work.get('genres'),
+                'ratings':self.catalogue_ratings(work),'status':facts.get('status',work.get('status')),'genres':work.get('genres'),
                 'air_date':work.get('air_date'),'air_weekday':work.get('air_weekday'),
-                'year':work.get('year'),'release_season':work.get('release_season')}
+                'year':work.get('year'),'release_season':work.get('release_season'),
+                **{key:value for key,value in facts.items() if key!='status'}}
 
     def presentation_data(self):
         with self._lock:
@@ -593,7 +797,7 @@ class Catalog:
                 bid,need_overview=need_overview,need_poster=need_poster))
         with self._lock:return key in self._inflight
 
-    def present_detail(self,work):
+    def present_detail(self,work,*,include_episodes=True):
         out=self.detail_artwork(self.enrich(work))
         out.update(self.home_presentation(out))
         overview=chinese(out.get('overview_zh'),overview=True) or self.local_overview(work) or self.local_overview(out)
@@ -614,13 +818,16 @@ class Catalog:
             overview=chinese(self.public_overview.cached(bid),overview=True)
             out['metadata_pending']=bool(out.get('metadata_pending') or pending)
         out['overviewZh']=overview
-        detail=self.detail_metadata(out,work,scope=scope,bangumi_id=bid)
+        detail=self.detail_metadata(out,work,scope=scope,bangumi_id=bid,include_episodes=include_episodes)
         out.update(detail)
+        out.update(self.browse_facts(out))
+        if not include_episodes:
+            out.pop('episodes',None)
         ratings=getattr(self,'catalogue_ratings',None)
         if callable(ratings):out['ratings']=ratings(out)
         return out
 
-    def detail_metadata(self,work,source=None,*,scope=None,bangumi_id=''):
+    def detail_metadata(self,work,source=None,*,scope=None,bangumi_id='',include_episodes=True):
         """Project only exact provider metadata into the Seanime detail model.
 
         TMDB's season endpoint is scoped by ``scope``; the series response is
@@ -634,11 +841,12 @@ class Catalog:
         if scope:public=self.public_tmdb_data(scope[0],scope[1])
         season=scope[2] if scope and scope[0]=='tv' else None
         episode_scope=scope[3] if scope and scope[0]=='tv' else None
-        rows=work.get('episodes') or []
-        if not rows:rows=public.get('episodes') or []
-        episodes=self.detail_episodes(rows,season,episode_scope)
-        if episodes:result={'episodes':episodes}
-        else:result={'episodes':[]}
+        result={}
+        if include_episodes:
+            rows=work.get('episodes') or []
+            if not rows:rows=public.get('episodes') or []
+            episodes=self.detail_episodes(rows,season,episode_scope)
+            result['episodes']=episodes
 
         credits=work.get('credits') or {}
         if not any(credits.values()):credits=public.get('credits') or {}
@@ -655,7 +863,7 @@ class Catalog:
         if bangumi_id:
             cached=self.public_overview.cached_detail(bangumi_id)
             if cached:
-                if not result['episodes'] and cached.get('episodes') and (season is None or any(
+                if include_episodes and not result.get('episodes') and cached.get('episodes') and (season is None or any(
                         row.get('season_number')==season for row in cached.get('episodes') if isinstance(row,dict))):
                     result['episodes']=self.detail_episodes(cached.get('episodes') or [],season,episode_scope)
                 if type(cached.get('eps_count')) is int and cached['eps_count']>0:
@@ -753,12 +961,15 @@ class Catalog:
         return result[:24]
 
     def detail_related(self,rows,kind,namespace='tmdb'):
-        result=[]
-        for row in rows:
+        candidates=[]
+        for row in rows[:48]:
             if not isinstance(row,dict):continue
-            provider_id=row.get('id') or row.get('tmdb_id') or row.get('subject_id')
-            if not str(provider_id).isdigit():continue
-            local=self.resolve_related(namespace,provider_id)
+            ident=str(row.get('id') or row.get('tmdb_id') or row.get('subject_id') or '')
+            if ident.isdigit():candidates.append((ident,row))
+        matches=self.resolve_related(namespace,{ident for ident,_ in candidates})
+        result=[]
+        for provider_id,row in candidates:
+            local=matches.get(provider_id)
             title=str(row.get('title_zh') or row.get('name_cn') or row.get('title') or row.get('name') or '').strip()
             if not title and local:title=str(local.get('homeTitle') or local.get('title') or '')
             if not title:continue
@@ -766,28 +977,34 @@ class Catalog:
             if namespace=='bangumi':
                 image=self.public_overview.poster_url(image or (row.get('images') or {}).get('medium') or (row.get('images') or {}).get('large'))
             else:image=Metadata.artwork_url(image,'w500')
+            if local and self.demonstrably_live_action(local):continue
+            if kind=='recommendation' and namespace=='tmdb' and not local and 16 not in (row.get('genre_ids') or []):continue
+            released=self._verified_date(row.get('first_air_date') or row.get('release_date') or row.get('date'))
             result.append({'id':local.get('id','') if local else '','provider_id':str(provider_id),'title':title,
                            'relation':row.get('relation') or row.get('type_name') or kind,
-                           'poster_url':image})
-        return result[:18]
+                           'poster_url':image,'year':(local or {}).get('year') or (int(released[:4]) if released else None)})
+            if len(result)>=18:break
+        return result
 
-    def resolve_related(self,namespace,provider_id):
-        key='bangumi' if namespace=='bangumi' else 'tmdb'
-        value=str(provider_id)
-        if not value.isdigit():return None
+    def resolve_related(self,namespace,provider_ids):
+        if not provider_ids:return {}
+        source='bangumi' if namespace=='bangumi' else 'tmdb'
+        args=tuple(provider_ids)
+        marks=','.join('?' for _ in args)
         if not hasattr(self,'store'):
-            rows=[row for row in self.all_works() if str((row.get('provider_ids') or {}).get(key) or '')==value or
-                  (key=='tmdb' and str(row.get('tmdb_id') or '')==value)]
-        elif key=='bangumi':
-            rows=self.seed_rows("WHERE CAST(json_extract(payload,'$.provider_ids.bangumi') AS TEXT)=?",(value,),250)
+            rows=self.all_works()
+        elif source=='bangumi':
+            rows=self.seed_rows(f"WHERE CAST(json_extract(payload,'$.provider_ids.bangumi') AS TEXT) IN ({marks})",args,500)
         else:
-            rows=self.seed_rows("WHERE (CAST(json_extract(payload,'$.provider_ids.tmdb') AS TEXT)=? OR CAST(json_extract(payload,'$.tmdb_id') AS TEXT)=?)",(value,value),250)
-        rows=[row for row in rows if not row.get('tmdb_link_conflict')]
-        # A provider ID may represent several local seasons.  Never choose the
-        # first row: an unambiguous local link is required for navigation.
-        identities={str(row.get('id') or '') for row in rows}
-        if len(identities)!=1:return None
-        return rows[0] if rows else None
+            rows=self.seed_rows(f"""WHERE CAST(json_extract(payload,'$.provider_ids.tmdb') AS TEXT) IN ({marks})
+                OR CAST(json_extract(payload,'$.tmdb_id') AS TEXT) IN ({marks})""",args+args,500)
+        matches={}
+        for row in rows:
+            if row.get('tmdb_link_conflict'):continue
+            ident=str((row.get('provider_ids') or {}).get(source) or (row.get('tmdb_id') if source=='tmdb' else '') or '')
+            if ident in provider_ids:matches.setdefault(ident,{})[row['id']]=row
+        # Expose navigation only if the exact identity has one local work.
+        return {ident:next(iter(values.values())) for ident,values in matches.items() if len(values)==1}
 
     def queue_public_detail(self,bangumi_id):
         key='bangumi:detail:'+str(bangumi_id)

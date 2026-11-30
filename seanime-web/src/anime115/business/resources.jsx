@@ -13,9 +13,11 @@ function FilterChoices({label,values,choices,onChange}){
   {Object.entries(choices).map(([id,name])=><label key={id}><input type="checkbox" checked={values.includes(id)} onChange={e=>onChange(e.target.checked?[...values,id]:values.filter(v=>v!==id))}/>{name}</label>)}
  </fieldset>;
 }
-export function ResourceModal({work,close,initialDestination='cloud'}){
+/** @param {{work:any,close:()=>void,initialDestination?:string,initialEpisode?:number}} props */
+export function ResourceModal({work,close,initialDestination='cloud',initialEpisode=undefined}){
  const {useState,useEffect,useRef}=React;
- const [data,setData]=useState(null),[filters,setFilters]=useState(emptyFilters),[selected,setSelected]=useState(null);
+ const [data,setData]=useState(null),[filters,setFilters]=useState(()=>({...emptyFilters(),
+  ...(Number.isInteger(initialEpisode)&&initialEpisode>0?{min_episode:initialEpisode,max_episode:initialEpisode}:{})})),[selected,setSelected]=useState(null);
  const [expanded,setExpanded]=useState(new Set()),[follow,setFollow]=useState(null),[sources,setSources]=useState([]);
  const [term,setTerm]=useState(work.homeTitle||work.title||''),[action,setAction]=useState('missing'),[destination,setDestination]=useState(initialDestination);
  const [plan,setPlan]=useState(null),[strmEnabled,setStrmEnabled]=useState(false),[error,setError]=useState(''),[busy,setBusy]=useState('load'),[planning,setPlanning]=useState(false);
@@ -49,28 +51,32 @@ export function ResourceModal({work,close,initialDestination='cloud'}){
    const result=await post('/library/actions',{...requestBody,digest:reviewed.digest});setSelected(null);setPlan(null);setRefresh(v=>v+1);
    setMessage((destination==='cloud'?'已提交转存 ':destination==='vps'?'已加入 VPS 下载队列 ':'已加入 STRM 队列 ')+(result.tasks?.length||0)+' 项');
   }catch(e){failed(e);setPlan(null);setRefresh(v=>v+1);}finally{setBusy('');}}
- function startFollowing(group){const ids=group?[String(group.subgroupId)]:filters.group_ids,sg=ids.length===1?ids[0]:'0';setFollow({ids,sg,rules:{...filters,group_ids:ids,storage_target:destination,download_to_vps:destination==='vps',wait_minutes:0},subscription:currentSubscription(sg)});}
+ function startFollowing(group){const ids=group?[String(group.subgroupId)]:filters.group_ids,sg=ids.length===1?ids[0]:'0';setFollow({ids,sg,rules:{...filters,min_episode:null,max_episode:null,group_ids:ids,storage_target:destination,download_to_vps:destination==='vps',wait_minutes:0},subscription:currentSubscription(sg)});}
  function go(path){close();location.assign(path);}
  if(follow)return <FollowModal work={{...work,mikan_id:bid}} subscription={follow.subscription} initialGroups={follow.ids} initialRules={follow.rules} sourceGroupId={follow.sg} initialProvider={follow.provider||'mikan'} close={()=>setFollow(null)} onSaved={()=>setFollow(null)}/>;
  const destinations=[['cloud','转存至 115'],['vps','下载到 VPS'],['strm','STRM 入库']];
  const button=destinations.find(([key])=>key===destination)[1];
  const unavailable=destination==='strm'&&!strmEnabled;
- return <Modal title={work.homeTitle||work.title||work.series_title||data?.title||'选择资源'} close={close} drawer footer={<>
+ const workTitle=work.homeTitle||work.title||work.series_title||data?.title||'选择资源';
+ return <Modal title={filters.min_episode?workTitle+' · 第 '+filters.min_episode+' 集':workTitle} close={close} drawer footer={<>
   <button className="secondary-button" disabled={loading||!bid} onClick={()=>startFollowing()}>{currentSubscription(filters.group_ids.length===1?filters.group_ids[0]:'0')?'管理追新':'追新'}</button>
   <button className="primary-button" disabled={loading||!plan?.items.length||!plan.inventory_verified||unavailable} onClick={()=>submit()}>{busy==='submit'?'提交中…':button+'（'+(plan?.selected_episodes.length||0)+' 集）'}</button>
   <button className="secondary-button" onClick={()=>go('/requests')}>任务</button>
  </>}>
   {error&&<Notice error={error}/>} {message&&<Notice>{message}</Notice>}
   {login&&<button className="primary-button" onClick={()=>go('/login?next='+encodeURIComponent(location.pathname+location.search))}>登录</button>}
-  {data?.source_required&&<><form className="m115-search" onSubmit={search}><input aria-label="搜索资源" value={term} onChange={e=>setTerm(e.target.value)}/><button className="primary-button" disabled={loading}>搜索</button></form><div className="m115-source-list">{sources.map(s=><button className="m115-source" key={s.id} onClick={()=>load(String(s.mikan_id||s.bangumiId))}>{displayTitle(s)}</button>)}</div></>}
-  {!!groups.length&&<>
+  {source==='mikan'&&data?.source_required&&<><form className="m115-search" onSubmit={search}><input aria-label="搜索资源" value={term} onChange={e=>setTerm(e.target.value)}/><button className="primary-button" disabled={loading}>搜索</button></form><div className="m115-source-list">{sources.map(s=><button className="m115-source" key={s.id} onClick={()=>load(String(s.mikan_id||s.bangumiId))}>{displayTitle(s)}</button>)}</div></>}
+  {!login&&<>
    <section className="flex flex-wrap items-center gap-2" aria-label="资源来源">
     <span className="mr-1 text-sm font-medium">来源</span>
     {Object.entries(resourceSources).map(([key,label])=><Button size="sm" key={key} aria-pressed={source===key} intent={source===key?'primary-subtle':'gray-outline'} onClick={()=>{setSource(key);setPlan(null);if(key!=='mikan')setFilters(previous=>({...previous,group_ids:[]}));}}>{label}</Button>)}
+    {filters.min_episode&&<Button size="sm" intent="gray-basic" onClick={()=>{setFilters(previous=>({...previous,min_episode:null,max_episode:null}));setSelected(null);setPlan(null);}}>显示全部集数</Button>}
    </section>
    {source!=='mikan'&&<section className="rounded-xl border border-[--border] bg-[--subtle]/20 p-3" aria-label={resourceSources[source]+'资源'}>
-    <div className="flex flex-wrap items-center justify-between gap-3"><div><strong>{resourceSources[source]} RSS</strong><p className="mt-1 text-xs text-[--muted]">通过已确认作品匹配 RSS，先预览再保存追新规则。</p></div><Button size="sm" intent="gray-outline" onClick={()=>setFollow({provider:source,ids:[],sg:'0',rules:{...filters,storage_target:destination,download_to_vps:destination==='vps'}})}>预览并追新</Button></div>
+    <div className="flex flex-wrap items-center justify-between gap-3"><strong>{resourceSources[source]} RSS</strong><Button size="sm" intent="gray-outline" onClick={()=>setFollow({provider:source,ids:[],sg:'0',rules:{...filters,min_episode:null,max_episode:null,storage_target:destination,download_to_vps:destination==='vps'}})}>预览并追新</Button></div>
    </section>}
+  </>}
+  {!!groups.length&&source==='mikan'&&<>
    <section className="m115-resource-filters" aria-label="资源筛选">
     <FilterChoices label="分辨率" values={filters.resolutions} choices={resolutions} onChange={v=>changeFilters('resolutions',v)}/>
     <FilterChoices label="字幕" values={filters.versions} choices={subtitleVersions} onChange={v=>changeFilters('versions',v)}/>

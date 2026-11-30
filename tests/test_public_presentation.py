@@ -120,6 +120,23 @@ class PublicOverviewTests(unittest.TestCase):
         self.assertEqual(partial['episodes'],result['episodes'])
         self.assertFalse(client.should_refresh_detail('624085'))
 
+    def test_large_subject_fallback_is_cached_once_and_paged(self):
+        class EpisodeHTTP:
+            def __init__(self):self.calls=[]
+            def json(self,method,url,**kwargs):
+                self.calls.append(url)
+                if '/v0/episodes' in url:raise ProviderError()
+                return {'id':975,'type':2,'eps':[{'id':episode,'sort':episode,'type':0,
+                    'name_cn':'正片','duration':'24m'} for episode in range(1,101)]
+                    + [{'sort':101,'type':1,'name_cn':'特别节目'}]}
+        http=EpisodeHTTP();client=PublicOverview(self.store,http)
+        first=client.fetch_episode_page('975',0,24)
+        second=client.fetch_episode_page('975',24,24)
+        self.assertEqual((len(first['episodes']),second['total']),(24,100))
+        self.assertEqual([row['episode_number'] for row in second['episodes']],list(range(25,49)))
+        self.assertEqual(second['episodes'][0]['duration'],24)
+        self.assertEqual(len(http.calls),2)
+
     def test_invalid_ids_never_call_public_source(self):
         http=FakeHTTP({'id':1,'summary':'不应请求'})
         client=PublicOverview(self.store,http)

@@ -55,7 +55,10 @@ function StrmActions({ item, onUpdate }: { item: StrmItem; onUpdate: () => void 
 
 export function LibraryView({ user, go }: { user: Member; go: Go }) {
   const { searchStr } = useLocation()
-  const initialTab = user.is_admin && new URLSearchParams(searchStr).get('tab') === 'reconcile' ? 'reconcile' : 'works'
+  const selection = new URLSearchParams(searchStr)
+  const mode = selection.get('tab')
+  const workId = selection.get('work_id') || ''
+  const initialTab = mode === 'files' || mode === 'strm' ? mode : user.is_admin && mode === 'reconcile' ? 'reconcile' : 'works'
   const [tab, setTab] = useState(initialTab)
   const [page, setPage] = useState(1)
   const [registeredPage, setRegisteredPage] = useState(1)
@@ -153,7 +156,7 @@ export function LibraryView({ user, go }: { user: Member; go: Go }) {
             </div>}
           </TabsContent>
           <TabsContent value="files" key="files">
-            <Transfers user={user} go={go} filesOnly embedded />
+            <Transfers key={workId} user={user} go={go} filesOnly embedded workId={workId} />
           </TabsContent>
           <TabsContent value="strm" key="strm" className="space-y-2">
             {links.isPending ? <Skeleton /> : links.error ? <Notice error={links.error.message} /> : links.data?.items.length

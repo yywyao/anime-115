@@ -7,12 +7,12 @@ const providers={mikan:'蜜柑',dmhy:'动漫花园',nyaa:'Nyaa',acgrip:'ACG.RIP'
 const workId=work=>String(work?.canonical_id||work?.id||work?.mikan_id||'');
 const workTitle=work=>work?.homeTitle||work?.title||work?.series_title||'';
 
-export function FollowModal({work={},subscription,initialGroups=[],initialRules:inherited={},sourceGroupId='0',initialProvider='mikan',close,onSaved}){
+export function FollowModal({work={},subscription,initialGroups=[],initialRules:inherited={},sourceGroupId='0',initialProvider='mikan',rssOnly=false,close,onSaved}){
  const {useState,useEffect,useRef}=React;
  const initialGroup=String(subscription?.subgroup_id||sourceGroupId||'0');
  const [selected,setSelected]=useState(subscription?.work||work),[query,setQuery]=useState(''),[results,setResults]=useState([]),[seasons,setSeasons]=useState(null);
  const [provider,setProvider]=useState(subscription&&!['bangumi','personal'].includes(subscription.source_kind)?subscription.source_kind:initialProvider);
- const [url,setUrl]=useState(''),[useUrl,setUseUrl]=useState(false),[options,setOptions]=useState(null),[allGroups,setAllGroups]=useState([]);
+ const [url,setUrl]=useState(''),[useUrl,setUseUrl]=useState(rssOnly),[options,setOptions]=useState(null),[allGroups,setAllGroups]=useState([]);
  const [rule,setRule]=useState(()=>({...initialRules,...(subscription?.rules||inherited),...(!subscription&&initialGroups.length?{group_ids:initialGroups}:{}),...(initialGroup!=='0'?{group_ids:[initialGroup]}:{})}));
  const [preview,setPreview]=useState(null),[history,setHistory]=useState(null),[includeExisting,setIncludeExisting]=useState(false);
  const [busy,setBusy]=useState(''),[error,setError]=useState(''),[login,setLogin]=useState(false),[tmdb,setTmdb]=useState(false),sequence=useRef(0),ruleTouched=useRef(false);
@@ -51,11 +51,14 @@ export function FollowModal({work={},subscription,initialGroups=[],initialRules:
  return <Modal title={subscription?'追新规则':'添加追新'} close={close} footer={<button className="primary-button" disabled={!!busy||login||!preview} onClick={save}>{busy==='save'?'保存中…':subscription?'保存':'开始追新'}</button>}>
   {error&&<Notice error={error}/>} {login&&<button className="primary-button" onClick={()=>{close();location.assign('/login?next='+encodeURIComponent(location.pathname+location.search));}}>登录</button>}
   {ident?<div className="m115-follow-work"><strong>{workTitle(selected)||subscription?.title}</strong><span>{selected.tmdb_id?'TMDB '+selected.tmdb_id+(selected.tmdb_season>1?' · 第 '+selected.tmdb_season+' 季':''):'待关联 TMDB'}</span>{!subscription&&<button className="secondary-button" onClick={()=>{setSelected({});setOptions(null);setPreview(null);}}>更换动漫</button>}</div>:!subscription&&<>
-   <form className="m115-search" onSubmit={search}><input type="search" aria-label="搜索动漫" placeholder="搜索动漫" value={query} onChange={e=>setQuery(e.target.value)} required/><button className="secondary-button" disabled={!!busy}>搜索</button>{tmdb&&<button type="button" className="secondary-button" disabled={!!busy||!query} onClick={()=>search(null,true)}>搜索 TMDB</button>}</form>
+   {(!rssOnly||options?.work_required)&&<form className="m115-search" onSubmit={search}><input type="search" aria-label="搜索动漫" placeholder="搜索动漫" value={query} onChange={e=>setQuery(e.target.value)} required/><button className="secondary-button" disabled={!!busy}>搜索</button>{tmdb&&<button type="button" className="secondary-button" disabled={!!busy||!query} onClick={()=>search(null,true)}>搜索 TMDB</button>}</form>}
    <div className="m115-source-list">{results.map((item,index)=><button className="m115-source" key={item.id||'tmdb-'+item.tmdb_id+'-'+index} onClick={()=>choose(item)}><strong>{workTitle(item)}</strong><small>{item.year||''}{item.tmdb_id?' · TMDB '+item.tmdb_id+(item.tmdb_season>1?' · 第 '+item.tmdb_season+' 季':''):' · 蜜柑'}</small></button>)}</div>
    {seasons&&<div className="m115-source-list" aria-label="选择季度">{seasons.seasons.map(s=><button className="m115-source" key={s.season_number} onClick={()=>choose(seasons.item,s.season_number)}>{s.name} · {s.air_date||''} · {s.episode_count} 集</button>)}</div>}
   </>}
-  {!subscription&&<><div className="m115-form"><label>来源<select aria-label="来源" value={provider} onChange={e=>{setProvider(e.target.value);setUseUrl(false);setRule(r=>({...r,group_ids:[]}));}}>{Object.entries(providers).map(([key,name])=><option key={key} value={key}>{name}</option>)}</select></label></div><details className="m115-feed-link" onToggle={e=>setUseUrl(e.currentTarget.open)}><summary>使用 RSS 链接</summary><label>RSS 或搜索链接<input type="url" value={url} onChange={e=>setUrl(e.target.value)} autoComplete="off" spellCheck="false" placeholder="https://…"/></label></details></>}
+   {!subscription&&<div className="m115-form"><label>来源<select aria-label="来源" value={provider} onChange={e=>{setProvider(e.target.value);setUseUrl(rssOnly);setRule(r=>({...r,group_ids:[]}));}}>{Object.entries(providers).map(([key,name])=><option key={key} value={key}>{name}</option>)}</select></label>
+    {!rssOnly&&<label className="m115-inline"><input type="checkbox" checked={useUrl} onChange={event=>setUseUrl(event.target.checked)}/>使用 RSS 链接</label>}
+    {useUrl&&<label>RSS 或搜索链接<input type="url" value={url} onChange={e=>setUrl(e.target.value)} autoComplete="off" spellCheck="false" placeholder="https://…"/></label>}
+   </div>}
   {options?.work_required&&<Notice>请选择对应动漫</Notice>}
   {options&&!options.source_required&&!options.work_required&&<>
    <RulesEditor value={rule} onChange={v=>{ruleTouched.current=true;setRule(v)}} groups={options.groups||[]} allGroups={provider==='mikan'?allGroups:[]} fixedGroupId={fixedGroup!=='0'?fixedGroup:null}/>

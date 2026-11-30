@@ -132,6 +132,8 @@ const __VerticalMenuContext = React.createContext<Pick<VerticalMenuProps, "onAny
 export type VerticalMenuItem = {
     id?: string
     name: string
+    /** Text shown when a collapsed item is hovered. */
+    tooltipName?: string
     href?: string | null | undefined
     iconType?: React.ElementType
     className?: string
@@ -217,14 +219,14 @@ export const VerticalMenu = React.forwardRef<HTMLDivElement, VerticalMenuProps>(
 
     const ItemContentWrapper = React.useCallback((props: { children: React.ReactElement, name: string }) => {
         return !collapsed ? props.children : (
-            <Tooltip trigger={props.children} side="right" {...itemTooltipProps}>
+                <Tooltip trigger={props.children} side="right" {...itemTooltipProps}>
                 {props.name}
             </Tooltip>
         )
     }, [collapsed, itemTooltipProps])
 
     const ItemContent = React.useCallback((item: VerticalMenuItem) => (
-        <ItemContentWrapper name={item.name}>
+        <ItemContentWrapper name={item.tooltipName || item.name}>
             <div
                 data-vertical-menu-item-id={item.id}
                 data-vertical-menu-item={item.name}

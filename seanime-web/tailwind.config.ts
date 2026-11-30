@@ -35,8 +35,7 @@ const config: Config = {
         },
         extend: {
             fontFamily: {
-                sans: ["Inter Variable", "ui-sans-serif", "system-ui", "-apple-system", "BlinkMacSystemFont", "Segoe UI", "Roboto", "Helvetica Neue",
-                    "Arial", "sans-serif"],
+                sans: ["Inter Variable", "Noto Sans SC Variable", "PingFang SC", "Microsoft YaHei", "ui-sans-serif", "system-ui", "sans-serif"],
             },
             screens: {
                 "3xl": "1600px",

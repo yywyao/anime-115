@@ -75,6 +75,24 @@ class NotificationTests(Harness):
 
 
 class CalendarTests(Harness):
+    def test_home_prioritizes_new_publications_and_uses_release_time(self):
+        with self.store.transaction() as db:
+            for number in range(31):
+                db.execute("INSERT INTO subscriptions(id,user_id,work_id,bangumi_id,subgroup_id,title,rules_json) VALUES(?,?,?,?,?,?,?)",
+                           (str(number),self.user['id'],'fixture-'+str(number),str(number+1),'0',f'{number:02d}','{}'))
+            for key,episode,days in [('newer',3,0),('older',12,2)]:
+                payload={'release':{'episode':episode,'episodes':[episode]},'published_at':time.time()-days*86400}
+                db.execute("INSERT INTO subscription_releases(subscription_id,item_key,payload,status,first_seen,updated_at) VALUES(?,?,?,?,?,?)",
+                           ('30',key,json.dumps(payload),'TRANSFERRED',1,1))
+        with patch.object(self.app.inventory,'snapshot',return_value=({}, {})):
+            code,calendar,_=self.request('GET','/api/subscriptions/calendar')
+            self.assertEqual(code,200)
+            self.assertNotIn('30',{item['id'] for item in calendar['items']})
+            code,home,_=self.request('GET','/api/subscriptions/calendar?page=1&view=home')
+            self.assertEqual(code,200)
+            self.assertEqual(home['items'][0]['id'],'30')
+            self.assertEqual(home['items'][0]['latest']['episode'],3)
+
     def test_calendar_separates_release_and_airtime_and_marks_missing_by_destination(self):
         row_id='1'*32
         with self.store.transaction() as db:
