@@ -17,8 +17,8 @@
       "size": 12944
     },
     "mikan115/catalog.py": {
-      "sha": "18eb4fe2f0af6fceb55357978ac40f659dc3d8f2",
-      "size": 72071
+      "sha": "ca520315f036b461120fca5c094ab8080049315c",
+      "size": 72019
     },
     "mikan115/catalog_sync.py": {
       "sha": "08cef804516225845a6f893212753f3efa8a1367",
@@ -117,8 +117,8 @@
       "size": 1847
     },
     "mikan115/public_presentation.py": {
-      "sha": "25b74b36b360b37a0afcd5eb12fdbe92501ae917",
-      "size": 10628
+      "sha": "ca6bdf9f84b92c2f04d9c374bb65f946f6a0964b",
+      "size": 10931
     },
     "mikan115/reconcile.py": {
       "sha": "a05d7824c3f0b641b4bce52ec7437ba7b0c3bdd7",
@@ -367,5 +367,5 @@
   },
   "protocol": 1,
   "repository": "yywyao/anime-115",
-  "version": "b6ac8e8152047a475b1aaf8e6dd2eb88c864cf96"
+  "version": "1f4124a78ad0a8eed5006b43824e7c968f0eb8ae"
 }
