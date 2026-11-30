@@ -2,6 +2,8 @@
 
 Anime115 使用 Seanime v3.10.5 的 Discover、首页结构、详情标题区、侧栏、主题及交互组件。目录和媒体数据由 Anime115 提供。[前端来源声明](../seanime-web/NOTICE.md) · [Seanime v3.10.5](https://github.com/5rahim/seanime/releases/tag/v3.10.5)
 
+「发现」和「搜索」可直接浏览。登录后可在首页查看追番及入库动态，在详情页切换资源和各存储目标，在「设置」修改日历时区。各平台评分分别显示。未配置 TMDB API 时仍可浏览已有目录，有明确来源的资料随缓存更新。
+
 ## 构建与运行
 
 ```bash

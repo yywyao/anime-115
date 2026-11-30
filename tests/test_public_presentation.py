@@ -103,5 +103,19 @@ class PublicOverviewTests(unittest.TestCase):
         self.assertEqual(client.cached('624085x'),'')
         self.assertEqual(http.calls,[])
 
+    def test_exact_subject_detail_is_cached_separately_for_relations(self):
+        response={'id':624085,'type':2,'eps_count':12,
+                  'relations':[{'id':624086,'relation':'续作','name_cn':'下一季'}],
+                  'characters':[{'id':1,'name':'角色'}]}
+        http=FakeHTTP(response)
+        client=PublicOverview(self.store,http)
+        result=client.refresh_detail('624085')
+        self.assertEqual(result['eps_count'],12)
+        self.assertEqual(client.cached_detail('624085')['relations'][0]['id'],624086)
+        calls_after=len(http.calls)
+        self.assertGreaterEqual(calls_after,2)
+        self.assertEqual(client.refresh_detail('624085')['id'],624085)
+        self.assertEqual(len(http.calls),calls_after)
+
 
 if __name__=='__main__':unittest.main()

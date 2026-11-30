@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -474,6 +475,29 @@ class MediaReconciler:
                 item.update(path=row['path'],name=row['name'],size=row['size'],work_id=row['work_id'])
             result.append(item)
         return result
+
+    def confirmed_work_ids(self, user, page='1'):
+        """Page through confirmed works from the latest known scan of each file."""
+        if not user or not user.get('is_admin'):
+            raise AppError('ADMIN_REQUIRED', '需要管理员权限', 403)
+        if not re.fullmatch(r'[1-9][0-9]{0,5}', str(page)):
+            raise AppError('INVALID_PAGE', '页码无效')
+        page = int(page)
+        limit = 50
+        binding=self.store.binding(False)
+        cloud_identity=self._digest([binding['account_uid'],binding['root_cid']]) if binding else None
+        rows = self.store.all('''SELECT DISTINCT a.work_id
+            FROM reconcile_associations a
+            JOIN reconcile_entries e ON e.entry_key=a.entry_key AND e.scope_type=a.scope_type
+            WHERE a.status='CONFIRMED' AND a.work_id!=''
+              AND e.id=(SELECT e2.id FROM reconcile_entries e2 JOIN reconcile_runs r2 ON r2.id=e2.run_id
+                        WHERE e2.entry_key=a.entry_key AND e2.scope_type=a.scope_type
+                        ORDER BY r2.started_at DESC,r2.id DESC LIMIT 1)
+              AND e.state IN ('ASSOCIATED','MANAGED','DUPLICATE')
+              AND (a.scope_type!='cloud' OR (CASE WHEN json_valid(e.identity_json)
+                       THEN json_extract(e.identity_json,'$.cloud_identity') END)=?)
+            ORDER BY a.work_id LIMIT ? OFFSET ?''',(cloud_identity,limit+1,(page-1)*limit))
+        return {'work_ids':[row['work_id'] for row in rows[:limit]],'page':page,'has_more':len(rows)>limit}
 
     def run(self, run_id):
         run = self.store.one('SELECT * FROM reconcile_runs WHERE id=?', (str(run_id),))

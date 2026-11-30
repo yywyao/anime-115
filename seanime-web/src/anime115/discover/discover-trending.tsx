@@ -49,9 +49,9 @@ export function DiscoverTrending({ title, items, filterGenres = false, loading =
             ]} />}
             <CarouselDotButtons flag={active} />
             <CarouselContent>
-                {filtered.map((media, index) => <CarouselItem key={media.id}
+                {filtered.map(media => <CarouselItem key={media.id}
                     className="basis-[216px] md:basis-[266px] mt-8 mb-0">
-                    <MediaEntryCard work={media} priority={index < 3} />
+                    <MediaEntryCard work={media} />
                 </CarouselItem>)}
                 {loading && !filtered.length && Array.from({ length: 8 }, (_, index) =>
                     <CarouselItem key={index} className="basis-[216px] md:basis-[266px] mt-8">

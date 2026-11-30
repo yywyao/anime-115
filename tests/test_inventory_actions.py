@@ -52,6 +52,11 @@ class InventoryActions(Harness):
         self.assertTrue(payload['verified'])
         self.assertEqual(payload['owned'],{'cloud':[42],'vps':[],'strm':[]})
         self.assertEqual(set(payload),{'work_id','verified','owned','expected_episodes','aired_episodes','pending'})
+        batch='/api/catalog/inventory?ids=236,missing,236'
+        self.assertEqual(self.request('GET',batch,client=build_opener())[0],401)
+        status,result,_=self.request('GET',batch)
+        self.assertEqual((status,result),(200,{'items':[payload]}))
+        self.assertEqual(self.request('GET','/api/catalog/inventory?ids='+','.join(['236']*51))[0],400)
 
     def test_first_collection_missing_can_find_releases_before_local_library_exists(self):
         plan=self.app.batch.action(self.user,self.body())

@@ -2,6 +2,7 @@
 import hashlib
 import json
 import posixpath
+import re
 import time
 import datetime
 from pathlib import Path
@@ -182,6 +183,23 @@ class Inventory:
             if file.get('scope')==destination:
                 owned.update(ep[1] if isinstance(ep,list) and len(ep)==2 else ep for ep in file.get('episodes',[]))
         return owned
+
+    def presentation(self,user,ident):
+        _,snapshot=self.snapshot(user,ident,cached_only=True)
+        return {'work_id':ident,'verified':bool(snapshot['cloud_verified']),
+                'expected_episodes':snapshot['expected_episodes'],'aired_episodes':snapshot['aired_episodes'],
+                'owned':{target:sorted(self.owned(snapshot,target)) for target in ('cloud','vps','strm')},
+                'pending':snapshot['pending']}
+
+    def presentations(self,user,ids):
+        if not ids or len(ids)>50 or any(not re.fullmatch(r'[\w:~.-]{1,100}',ident) for ident in ids):
+            raise AppError('INVALID_CATALOG_IDS','作品编号无效，一次最多查询 50 部')
+        result=[]
+        for ident in dict.fromkeys(ids):
+            try:result.append(self.presentation(user,ident))
+            except AppError as error:
+                if error.code not in {'WORK_NOT_FOUND','WORK_REQUIRED'}:raise
+        return {'items':result}
 
     @staticmethod
     def reusable(snapshot,episodes,rule):

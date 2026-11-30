@@ -77,6 +77,14 @@ class ClosedLoop(Harness):
                 db.execute('INSERT INTO transfers(id,account_uid,infohash,magnet,title,state,created_at,updated_at) VALUES(?,?,?,?,?,?,1,1)',
                            (ident,'fixture',f'{number:040x}','',f'fixture {number}',state))
                 db.execute('INSERT INTO transfer_owners VALUES(?,?)',(ident,owner['user']['id'] if number<54 else other['user']['id']))
+            db.execute("INSERT INTO cloud_series(series_key,name) VALUES('fixture','Fixture')")
+            for number,status in ((53,'PUBLISHED'),(54,'PUBLISHED'),(52,'WAITING'),(63,'PUBLISHED')):
+                ident=f'{number:032x}'
+                db.execute("INSERT INTO cloud_layouts(transfer_id,series_key,stage_cid,stage_path,status,updated_at) VALUES(?,'fixture','1','stage',?,1)",
+                           (ident,status))
+            db.execute('INSERT INTO transfer_owners VALUES(?,?)',(f'{53:032x}',self.user['id']))
+        _,published,_=self.request('GET','/api/transfers?page=1&scope=mine&published=1')
+        self.assertEqual([row['id'] for row in published['tasks']],[f'{53:032x}'])
         self.request('POST','/api/auth/login',{'username':'fixture-owner','password':'fixture-owner-password'})
         _,first,_=self.request('GET','/api/transfers?page=1&ready=1')
         _,second,_=self.request('GET','/api/transfers?page=2&ready=1')

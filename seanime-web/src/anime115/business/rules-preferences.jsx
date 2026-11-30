@@ -1,8 +1,7 @@
-import {subtitleVersions,resolutions} from './release-selection.js';
+import {subtitleVersions,resolutions,codecs,subtitleModes,sourceProfiles} from './release-selection.js';
 
-const codecs={h264:'H.264',h265:'H.265',av1:'AV1',vp9:'VP9',unknown:'未标注'};
-const modes={external:'外挂',soft:'内封',hard:'内嵌',unknown:'未标注'};
-const profiles={bluray:'蓝光',web:'WEB',broadcast:'电视录制',unknown:'未标注'};
+const modes=subtitleModes;
+const profiles=sourceProfiles;
 
 function OrderedChoice({label,options,value,onChange}){
  const choices=value||[];

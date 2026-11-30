@@ -14,6 +14,7 @@ class PublicOverview:
     endpoint = 'https://api.bgm.tv/v0/subjects/'
     poster_hosts = {'lain.bgm.tv', 'lain.bangumi.tv'}
     poster_path = re.compile(r'^/(?:r/[1-9][0-9]*/)?pic/cover(?:/[A-Za-z0-9_-]+)+\.(?:jpg|jpeg|png|webp)$', re.I)
+    image_path = re.compile(r'^/(?:r/[1-9][0-9]*/)?pic/(?:cover|crt)(?:/[A-Za-z0-9_-]+)+\.(?:jpg|jpeg|png|webp)$', re.I)
 
     def __init__(self, store, http=None, *, ttl=86400, retry_ttl=900):
         self.store = store
@@ -37,6 +38,16 @@ class PublicOverview:
         return 'bangumi:poster:'+ident if ident else ''
 
     @classmethod
+    def detail_key(cls, bangumi_id):
+        ident=cls.valid_id(bangumi_id)
+        return 'bangumi:detail:v1:'+ident if ident else ''
+
+    @classmethod
+    def detail_retry_key(cls, bangumi_id):
+        ident=cls.valid_id(bangumi_id)
+        return 'bangumi:detail-retry:v1:'+ident if ident else ''
+
+    @classmethod
     def retry_key(cls, bangumi_id):
         ident=cls.valid_id(bangumi_id)
         return 'bangumi:presentation-retry:v2:'+ident if ident else ''
@@ -53,6 +64,17 @@ class PublicOverview:
         if not cls.poster_path.fullmatch(url.path):return ''
         if url.path.rsplit('/',1)[-1].rsplit('.',1)[0].lower()=='0':return ''
         return value
+
+    @classmethod
+    def image_url(cls, value):
+        if not isinstance(value,str):return ''
+        try:url=urllib.parse.urlsplit(value)
+        except ValueError:return ''
+        if url.scheme!='https' or url.hostname not in cls.poster_hosts or url.username or url.password or url.query or url.fragment:return ''
+        try:
+            if url.port is not None:return ''
+        except ValueError:return ''
+        return value if cls.image_path.fullmatch(url.path) else ''
 
     def cached(self, bangumi_id, *, stale=True):
         key=self.cache_key(bangumi_id)
@@ -78,6 +100,18 @@ class PublicOverview:
                 if url:result[keys[row['key']]]=url
         return result
 
+    def cached_detail(self, bangumi_id, *, stale=True):
+        key=self.detail_key(bangumi_id)
+        if not key:return {}
+        value=self.store.cache_get(key,stale=stale)
+        return value if isinstance(value,dict) else {}
+
+    def should_refresh_detail(self, bangumi_id):
+        ident=self.valid_id(bangumi_id)
+        if not ident or self.store.cache_get(self.detail_retry_key(ident)) is not None:return False
+        cached=self.cached_detail(ident,stale=False)
+        return not cached or not cached.get('complete',True)
+
     def should_refresh(self, bangumi_id, *, need_overview=True, need_poster=False):
         ident=self.valid_id(bangumi_id)
         if not ident or not (need_overview or need_poster):return False
@@ -97,7 +131,59 @@ class PublicOverview:
         for key in ('large','medium','common','small','grid'):
             poster=self.poster_url(images.get(key))
             if poster:break
-        return {'overview':chinese(data.get('summary'),overview=True),'poster_url':poster}
+        detail={'id':int(ident),'type':data.get('type'),'eps_count':data.get('eps_count'),
+                'relations':data.get('relations') or [],'characters':data.get('characters') or [],
+                'infobox':data.get('infobox') or [],'complete':not isinstance(data.get('eps_count'),int)}
+        return {'overview':chinese(data.get('summary'),overview=True),'poster_url':poster,'detail':detail}
+
+    def fetch_detail(self, bangumi_id):
+        """Fetch one exact subject for relations and verified public metadata."""
+        ident=self.valid_id(bangumi_id)
+        if not ident:return {}
+        data=self.http.json('GET',self.endpoint+ident,headers={'User-Agent':'Mikan115/1.0 (public catalog)'})
+        if str(data.get('id'))!=ident or data.get('type') not in (None,2):
+            raise ProviderError('BANGUMI_ID_MISMATCH','Bangumi 作品不一致，请重试')
+        headers={'User-Agent':'Mikan115/1.0 (public catalog)'}
+        def optional(path,query=None):
+            try:
+                url=self.endpoint+path+('?' + urllib.parse.urlencode(query) if query else '')
+                value=self.http.json('GET',url,headers=headers)
+            except Exception:return []
+            if isinstance(value,list):return value
+            return value.get('data') or [] if isinstance(value,dict) else []
+        characters=data.get('characters') or optional(ident+'/characters')
+        relations=data.get('relations') or optional(ident+'/subjects')
+        episodes=data.get('episodes') or []
+        if not episodes and isinstance(data.get('eps_count'),int) and data.get('eps_count')>0:
+            try:
+                value=self.http.json('GET',self.endpoint.replace('/subjects/','/episodes')+'?'+urllib.parse.urlencode({'subject_id':ident,'limit':200,'offset':0}),headers=headers)
+                episodes=value.get('data') or [] if isinstance(value,dict) else value if isinstance(value,list) else []
+            except Exception:episodes=[]
+        normalized=[]
+        for row in episodes:
+            if not isinstance(row,dict):continue
+            try:number=int(row.get('sort'))
+            except (TypeError,ValueError):continue
+            if number<=0:continue
+            normalized.append({'id':row.get('id'),'episode_number':number,
+                               'title':row.get('name') or '','title_zh':row.get('name_cn') or '',
+                               'air_date':row.get('airdate'),'overview':row.get('desc') or '',
+                               'duration':row.get('duration')})
+        return {'id':int(ident),'type':data.get('type'),'eps_count':data.get('eps_count'),
+                'relations':relations or data.get('relations') or [],'characters':characters or data.get('characters') or [],
+                'episodes':normalized,'infobox':data.get('infobox') or [],'complete':True}
+
+    def refresh_detail(self, bangumi_id, *, ttl=86400, retry_ttl=900):
+        ident=self.valid_id(bangumi_id)
+        if not ident:return {}
+        old=self.cached_detail(ident,stale=True)
+        if not self.should_refresh_detail(ident):return old
+        try:result=self.fetch_detail(ident)
+        except ProviderError:
+            self.store.cache_set(self.detail_retry_key(ident),True,retry_ttl)
+            return old
+        self.store.cache_set(self.detail_key(ident),result,ttl)
+        return result
 
     def refresh(self, bangumi_id, *, need_overview=True, need_poster=False):
         """Fetch once unless rate-limited, independently retaining each field."""
@@ -111,6 +197,7 @@ class PublicOverview:
         except ProviderError:
             self.store.cache_set(self.retry_key(ident),True,self.retry_ttl)
             return {'overview':old_overview,'poster_url':old_poster} if need_poster else old_overview
+        if isinstance(result.get('detail'),dict):self.store.cache_set(self.detail_key(ident),result['detail'],self.ttl)
         unavailable=False
         overview=result['overview']
         if overview:self.store.cache_set(self.cache_key(ident),overview,self.ttl)

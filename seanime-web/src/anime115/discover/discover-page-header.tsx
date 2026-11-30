@@ -7,11 +7,11 @@ import { Carousel, CarouselContent, CarouselItem, type CarouselApi } from "@/com
 import { cn } from "@/components/ui/core/styling"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Skeleton } from "@/components/ui/skeleton"
-import { AnimatePresence, motion, useReducedMotion } from "motion/react"
+import { motion, useReducedMotion } from "motion/react"
 import React from "react"
 import { RiSignalTowerLine } from "react-icons/ri"
 import { LuHeart } from "react-icons/lu"
-import { statusLabel, type BrowseWork } from "../browse-data"
+import { ratingSources, statusLabel, type BrowseWork } from "../browse-data"
 import { Modal } from "../ui.jsx"
 
 const MotionImage = motion.create(SeaImage)
@@ -63,14 +63,12 @@ function BannerImage({ media }: { media: BrowseWork }) {
             <div className="w-full z-[2] absolute bottom-[-10rem] h-[10rem] bg-gradient-to-b from-[--background] via-transparent via-100% to-transparent" />
             <div className="w-full absolute z-[2] top-0 h-[10rem] opacity-50 bg-gradient-to-b from-[--background] to-transparent" />
             <div className="w-full h-full absolute z-[1] overflow-hidden">
-                <AnimatePresence initial={false}>
-                    {media.backdrop && <MotionImage key={media.backdrop}
+                    {media.backdrop && <MotionImage key={media.id}
                         src={media.backdrop} alt="" fill priority
-                        initial={{ opacity: reduced ? 1 : 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+                        initial={{ opacity: reduced ? 1 : 0 }} animate={{ opacity: 1 }}
                         transition={{ duration: reduced ? 0 : 0.65 }}
                         className="object-cover object-center z-[1] transition-all duration-1000"
                     />}
-                </AnimatePresence>
             </div>
             <div className="hidden lg:block max-w-[80rem] w-full z-[2] h-full absolute left-0 bg-gradient-to-r from-[--background] from-20% via-[--background] transition-opacity via-opacity-50 via-5% to-transparent opacity-70 duration-500" />
             <div className="hidden lg:block max-w-[10rem] w-full z-[2] h-full absolute left-0 bg-gradient-to-r from-[--background] via-[--background] transition-opacity via-opacity-50 via-5% to-transparent opacity-70 duration-500" />
@@ -79,12 +77,12 @@ function BannerImage({ media }: { media: BrowseWork }) {
     )
 }
 
-function MediaMetadata({ media, onHoverChange, onPreview }: {
-    media: BrowseWork; onHoverChange: (hovering: boolean) => void; onPreview: () => void
+function MediaMetadata({ media, showScore, onHoverChange, onPreview }: {
+    media: BrowseWork; showScore: boolean; onHoverChange: (hovering: boolean) => void; onPreview: () => void
 }) {
     const reduced = useReducedMotion()
     const status = statusLabel(media.status)
-    const provider = { tmdb: "TMDB", bangumi: "Bangumi", mal: "MAL" }[media.scoreSource || ""]
+    const provider = media.scoreSource && ratingSources[media.scoreSource]
     return (
         <motion.div
             className="flex items-center relative gap-6 p-6 pr-3 w-fit max-w-full overflow-hidden"
@@ -113,7 +111,7 @@ function MediaMetadata({ media, onHoverChange, onPreview }: {
                     {media.genres.slice(0, 3).map(genre => <div key={genre} className="text-sm font-semibold px-1 text-[--foreground]">{genre}</div>)}
                 </div>
                 <div className="flex items-center max-w-lg gap-4">
-                    {media.score !== undefined && <div className="rounded-full w-fit inline-flex items-center gap-2 border border-[--border] px-3 py-1 font-bold text-brand-700 dark:text-brand-300" aria-label={`${provider || ""} 评分 ${media.score.toFixed(1)}`}>
+                    {showScore && media.score !== undefined && <div className="rounded-full w-fit inline-flex items-center gap-2 border border-[--border] px-3 py-1 font-bold text-brand-700 dark:text-brand-300" aria-label={`${provider || ""} 评分 ${media.score.toFixed(1)}`}>
                         <LuHeart aria-hidden="true" className="size-3" />{media.score.toFixed(1)}
                     </div>}
                     {status && <p className="text-base text-brand-700 dark:text-brand-300 inline-flex items-center gap-1.5">
@@ -129,7 +127,7 @@ function MediaMetadata({ media, onHoverChange, onPreview }: {
     )
 }
 
-export function DiscoverPageHeader({ items, loading = false }: { items: BrowseWork[]; loading?: boolean }) {
+export function DiscoverPageHeader({ items, loading = false, showScore = true }: { items: BrowseWork[]; loading?: boolean; showScore?: boolean }) {
     const reduced = useReducedMotion()
     const [index, setIndex] = React.useState(0)
     const [hovering, setHovering] = React.useState(false)
@@ -152,6 +150,17 @@ export function DiscoverPageHeader({ items, loading = false }: { items: BrowseWo
         mobileCarousel.on("select", update).on("reInit", update)
         return () => { mobileCarousel.off("select", update).off("reInit", update) }
     }, [mobileCarousel])
+    const next = items[(currentIndex + 1) % items.length]
+    React.useEffect(() => {
+        const connection = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection
+        if (!next?.backdrop || items.length < 2 || reduced || connection?.saveData) return
+        const timer = window.setTimeout(() => {
+            const image = new Image()
+            image.fetchPriority = "low"
+            image.src = next.backdrop!
+        }, 350)
+        return () => window.clearTimeout(timer)
+    }, [next?.backdrop, items.length, reduced])
     if (!media) return loading ? <Skeleton className="h-[20rem] lg:h-[30rem] w-full" /> : null
 
     return (
@@ -161,9 +170,7 @@ export function DiscoverPageHeader({ items, loading = false }: { items: BrowseWo
             <BannerImage media={media} />
             <div className="absolute left-2 w-fit max-w-[calc(100%-1rem)] h-[20rem] z-[3] hidden lg:block top-[4rem]" data-media-id={media.id}>
                 <HeaderCarouselDots items={items} currentIndex={currentIndex} setCurrentIndex={setIndex} />
-                <AnimatePresence mode="wait" initial={false}>
-                    <MediaMetadata key={media.id} media={media} onHoverChange={setHovering} onPreview={() => setPreview(media)} />
-                </AnimatePresence>
+                <MediaMetadata key={media.id} media={media} showScore={showScore} onHoverChange={setHovering} onPreview={() => setPreview(media)} />
             </div>
             <div className="relative z-[4] lg:hidden px-4 pt-20" data-discover-page-header-mobile-carousel>
                 <Carousel setApi={setMobileCarousel} opts={{ align: "start", loop: items.length > 2 }} autoScroll={!preview}>

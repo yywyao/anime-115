@@ -2,7 +2,6 @@
 // SidebarFooter and SidebarUser (GPL-3.0).
 import { AppSidebar, useAppSidebarContext } from "@/components/ui/app-layout"
 import { DropdownMenu, DropdownMenuItem, DropdownMenuSub } from "@/components/ui/dropdown-menu"
-import { cn } from "@/components/ui/core/styling"
 import { VerticalMenu, type VerticalMenuItem } from "@/components/ui/vertical-menu"
 import { useTheme } from "next-themes"
 import React from "react"
@@ -25,10 +24,9 @@ export type MainSidebarProps = {
 export function MainSidebar({ path, user, onNavigate, onLogout }: MainSidebarProps) {
     const ctx = useAppSidebarContext()
     const { theme, setTheme } = useTheme()
-    const [expanded, setExpanded] = React.useState(false)
     const [accountOpen, setAccountOpen] = React.useState(false)
     const [logoutError, setLogoutError] = React.useState("")
-    const collapsed = !ctx.isBelowBreakpoint && !expanded
+    const collapsed = !ctx.isBelowBreakpoint
 
     const item = (id: string, name: string, href: string, iconType: React.ElementType, guarded = false): VerticalMenuItem | null => {
         if (guarded && !user) return null
@@ -37,7 +35,7 @@ export function MainSidebar({ path, user, onNavigate, onLogout }: MainSidebarPro
             name,
             href,
             iconType,
-            isCurrent: path === href || (href === "/home" && path === "/"),
+            isCurrent: path === href || (href === "/home" && path === "/") || (href === "/library" && path.startsWith("/library/")),
         }
     }
 
@@ -84,21 +82,14 @@ export function MainSidebar({ path, user, onNavigate, onLogout }: MainSidebarPro
         <AppSidebar
             aria-label="侧边栏"
             mobileDrawerProps={{ title: "导航" }}
-            className={cn(
-                "group/main-sidebar h-full flex flex-col justify-between transition-gpu w-full transition-[width] duration-300 overflow-x-hidden",
-                "overflow-y-auto [&::-webkit-scrollbar]:hidden [-ms-overflow-style:'none'] [scrollbar-width:'none']",
-                (!ctx.isBelowBreakpoint && expanded) && "w-[260px]",
-                (!ctx.isBelowBreakpoint && !expanded) && "bg-transparent",
-                (!ctx.isBelowBreakpoint && expanded) && "bg-[--background] rounded-tr-xl rounded-br-xl border-[--border]",
-            )}
-            onMouseEnter={() => { if (!ctx.isBelowBreakpoint) setExpanded(true) }}
-            onMouseLeave={() => { if (!ctx.isBelowBreakpoint) setExpanded(false) }}
+            className="group/main-sidebar h-full flex flex-col justify-between w-full overflow-x-hidden overflow-y-auto lg:bg-transparent [&::-webkit-scrollbar]:hidden [scrollbar-width:none]"
         >
             <div>
                 <div className="mb-4 p-4 pb-0 flex justify-center w-full mt-2">
                     <button
                         type="button"
                         aria-label="Anime115 首页"
+                        title="Anime115"
                         className="size-10 rounded-[--radius-md] border border-brand-400/20 bg-brand-800 text-white text-3xl font-black leading-none transition hover:bg-brand-700"
                         onClick={() => navigate("/home")}
                     >
@@ -132,7 +123,7 @@ export function MainSidebar({ path, user, onNavigate, onLogout }: MainSidebarPro
                     onOpenChange={setAccountOpen}
                     side="right"
                     align="end"
-                    trigger={<button type="button" className="w-full flex p-2 pt-1 items-center space-x-3" aria-label={user ? "账号菜单" : "登录和外观"}>
+                    trigger={<button type="button" className="w-full flex p-2 pt-1 items-center space-x-3" aria-label={user ? "账号菜单" : "登录和外观"} title={collapsed ? (user ? "账号菜单" : "登录和外观") : undefined}>
                         <BiUserCircle aria-hidden="true" className="size-8 shrink-0 text-[--muted] transition hover:text-[--foreground]" />
                         {!collapsed && <span className="truncate text-sm text-[--muted]">{user?.username || "登录"}</span>}
                     </button>}
@@ -142,6 +133,7 @@ export function MainSidebar({ path, user, onNavigate, onLogout }: MainSidebarPro
                             {value === "system" ? "跟随系统" : value === "light" ? "浅色" : "深色"}{theme === value ? " ✓" : ""}
                         </DropdownMenuItem>)}
                     </DropdownMenuSub>
+                    {user?.is_admin && <DropdownMenuItem onSelect={() => navigate("/admin")}>账号管理</DropdownMenuItem>}
                     {user ? <DropdownMenuItem onSelect={() => { void logout() }}>退出</DropdownMenuItem>
                         : <DropdownMenuItem onSelect={() => navigate("/login")}>登录</DropdownMenuItem>}
                 </DropdownMenu>

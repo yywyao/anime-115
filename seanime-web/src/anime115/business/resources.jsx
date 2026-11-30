@@ -1,11 +1,12 @@
 import * as React from 'react';
 import {api,post} from './api.js';
-import {Modal,Notice,displayTitle} from './ui.jsx';
+import {Modal,Notice,displayTitle,Button} from './ui.jsx';
 import {FollowModal,ReleaseInfo,useFollowing} from './tracking.jsx';
-import {releaseId,resolutions,subtitleVersions,toggleGroupSelection} from './release-selection.js';
+import {releaseId,resolutions,subtitleVersions,codecs,subtitleModes,toggleGroupSelection} from './release-selection.js';
 import {selectionBody,effectiveSelection,episodeRanges} from './collection-plan.js';
 
-const emptyFilters=()=>({group_ids:[],resolutions:[],versions:[]});
+const emptyFilters=()=>({group_ids:[],resolutions:[],versions:[],codecs:[],subtitle_modes:[],quality_min_score:0});
+const resourceSources={mikan:'蜜柑',dmhy:'动漫花园',nyaa:'Nyaa',acgrip:'ACG.RIP'};
 function FilterChoices({label,values,choices,onChange}){
  return <fieldset className="m115-resource-filter"><legend>{label}</legend>
   <button type="button" aria-pressed={!values.length} onClick={()=>onChange([])}>不限</button>
@@ -18,7 +19,7 @@ export function ResourceModal({work,close,initialDestination='cloud'}){
  const [expanded,setExpanded]=useState(new Set()),[follow,setFollow]=useState(null),[sources,setSources]=useState([]);
  const [term,setTerm]=useState(work.homeTitle||work.title||''),[action,setAction]=useState('missing'),[destination,setDestination]=useState(initialDestination);
  const [plan,setPlan]=useState(null),[strmEnabled,setStrmEnabled]=useState(false),[error,setError]=useState(''),[busy,setBusy]=useState('load'),[planning,setPlanning]=useState(false);
- const [message,setMessage]=useState(''),[login,setLogin]=useState(false),[refresh,setRefresh]=useState(0);
+ const [message,setMessage]=useState(''),[login,setLogin]=useState(false),[refresh,setRefresh]=useState(0),[source,setSource]=useState('mikan');
  const lastRefresh=useRef(0),request=useRef(0),invoker=useRef(document.activeElement),subscriptions=useFollowing();
  const ident=String(work.canonical_id||work.id||work.mikan_id||work.bangumiId||'');
  const bid=String(data?.bangumi_id||work.mikan_id||work.bangumiId||'');
@@ -33,12 +34,12 @@ export function ResourceModal({work,close,initialDestination='cloud'}){
   catch(e){if(sequence===request.current)failed(e);}finally{if(sequence===request.current)setBusy('');}}
  useEffect(()=>{load();return()=>{request.current++;};},[ident]);
  useEffect(()=>{
-  if(!bid||!data||data.source_required||login)return;
+  if(source!=='mikan'||!bid||!data||data.source_required||login)return;
   const controller=new AbortController();let active=true;setPlanning(true);setError('');
   const timer=setTimeout(async()=>{try{const result=await api('/library/actions',{method:'POST',body:JSON.stringify({...body(),refresh:refresh>lastRefresh.current}),signal:controller.signal});if(active){setPlan(result);setStrmEnabled(result.strm_enabled);lastRefresh.current=refresh;}}
    catch(e){if(active&&e.name!=='AbortError')failed(e);}finally{if(active)setPlanning(false);}},180);
   return()=>{active=false;clearTimeout(timer);controller.abort();};
- },[bid,data,action,destination,filters,selected,refresh,login]);
+ },[source,bid,data,action,destination,filters,selected,refresh,login]);
  function changeFilters(key,value){setFilters({...filters,[key]:value});setSelected(null);setPlan(null);setMessage('');}
  function toggle(resource){const next=new Set(checked),id=releaseId(resource);next.has(id)?next.delete(id):next.add(id);setSelected(next);setPlan(null);}
  function selectGroup(group){const ids=group.resources.map(releaseId);setSelected(selected===null?new Set(ids.every(id=>checked.has(id))?[]:ids):toggleGroupSelection(selected,group.resources));setPlan(null);}
@@ -50,7 +51,7 @@ export function ResourceModal({work,close,initialDestination='cloud'}){
   }catch(e){failed(e);setPlan(null);setRefresh(v=>v+1);}finally{setBusy('');}}
  function startFollowing(group){const ids=group?[String(group.subgroupId)]:filters.group_ids,sg=ids.length===1?ids[0]:'0';setFollow({ids,sg,rules:{...filters,group_ids:ids,storage_target:destination,download_to_vps:destination==='vps',wait_minutes:0},subscription:currentSubscription(sg)});}
  function go(path){close();location.assign(path);}
- if(follow)return <FollowModal work={{...work,mikan_id:bid}} subscription={follow.subscription} initialGroups={follow.ids} initialRules={follow.rules} sourceGroupId={follow.sg} close={()=>setFollow(null)} onSaved={()=>setFollow(null)}/>;
+ if(follow)return <FollowModal work={{...work,mikan_id:bid}} subscription={follow.subscription} initialGroups={follow.ids} initialRules={follow.rules} sourceGroupId={follow.sg} initialProvider={follow.provider||'mikan'} close={()=>setFollow(null)} onSaved={()=>setFollow(null)}/>;
  const destinations=[['cloud','转存至 115'],['vps','下载到 VPS'],['strm','STRM 入库']];
  const button=destinations.find(([key])=>key===destination)[1];
  const unavailable=destination==='strm'&&!strmEnabled;
@@ -63,12 +64,27 @@ export function ResourceModal({work,close,initialDestination='cloud'}){
   {login&&<button className="primary-button" onClick={()=>go('/login?next='+encodeURIComponent(location.pathname+location.search))}>登录</button>}
   {data?.source_required&&<><form className="m115-search" onSubmit={search}><input aria-label="搜索资源" value={term} onChange={e=>setTerm(e.target.value)}/><button className="primary-button" disabled={loading}>搜索</button></form><div className="m115-source-list">{sources.map(s=><button className="m115-source" key={s.id} onClick={()=>load(String(s.mikan_id||s.bangumiId))}>{displayTitle(s)}</button>)}</div></>}
   {!!groups.length&&<>
+   <section className="flex flex-wrap items-center gap-2" aria-label="资源来源">
+    <span className="mr-1 text-sm font-medium">来源</span>
+    {Object.entries(resourceSources).map(([key,label])=><Button size="sm" key={key} aria-pressed={source===key} intent={source===key?'primary-subtle':'gray-outline'} onClick={()=>{setSource(key);setPlan(null);if(key!=='mikan')setFilters(previous=>({...previous,group_ids:[]}));}}>{label}</Button>)}
+   </section>
+   {source!=='mikan'&&<section className="rounded-xl border border-[--border] bg-[--subtle]/20 p-3" aria-label={resourceSources[source]+'资源'}>
+    <div className="flex flex-wrap items-center justify-between gap-3"><div><strong>{resourceSources[source]} RSS</strong><p className="mt-1 text-xs text-[--muted]">通过已确认作品匹配 RSS，先预览再保存追新规则。</p></div><Button size="sm" intent="gray-outline" onClick={()=>setFollow({provider:source,ids:[],sg:'0',rules:{...filters,storage_target:destination,download_to_vps:destination==='vps'}})}>预览并追新</Button></div>
+   </section>}
    <section className="m115-resource-filters" aria-label="资源筛选">
     <FilterChoices label="分辨率" values={filters.resolutions} choices={resolutions} onChange={v=>changeFilters('resolutions',v)}/>
     <FilterChoices label="字幕" values={filters.versions} choices={subtitleVersions} onChange={v=>changeFilters('versions',v)}/>
-    <details className="m115-resource-group-filter"><summary>字幕组{filters.group_ids.length?' · 已选 '+filters.group_ids.length+' 组':' · 不限'}</summary><button className="secondary-button" onClick={()=>changeFilters('group_ids',[])}>全部字幕组</button><div className="m115-group-options">{groups.map(g=><label key={g.subgroupId}><input type="checkbox" checked={filters.group_ids.includes(String(g.subgroupId))} onChange={e=>changeFilters('group_ids',e.target.checked?[...filters.group_ids,String(g.subgroupId)]:filters.group_ids.filter(v=>v!==String(g.subgroupId)))}/><span>{g.subgroupName}</span></label>)}</div></details>
+    <details className="m115-resource-advanced-filter"><summary>更多筛选</summary>
+     <FilterChoices label="编码" values={filters.codecs} choices={codecs} onChange={v=>changeFilters('codecs',v)}/>
+     <FilterChoices label="字幕类型" values={filters.subtitle_modes} choices={subtitleModes} onChange={v=>changeFilters('subtitle_modes',v)}/>
+     <label className="m115-resource-quality">最低质量分
+      <input type="number" min="0" max="1400" step="1" value={filters.quality_min_score||0}
+       onChange={e=>changeFilters('quality_min_score',Math.max(0,Math.min(1400,Number(e.target.value)||0)))} />
+     </label>
+    </details>
+    {source==='mikan'&&<details className="m115-resource-group-filter"><summary>字幕组{filters.group_ids.length?' · 已选 '+filters.group_ids.length+' 组':' · 不限'}</summary><button className="secondary-button" onClick={()=>changeFilters('group_ids',[])}>全部字幕组</button><div className="m115-group-options">{groups.map(g=><label key={g.subgroupId}><input type="checkbox" checked={filters.group_ids.includes(String(g.subgroupId))} onChange={e=>changeFilters('group_ids',e.target.checked?[...filters.group_ids,String(g.subgroupId)]:filters.group_ids.filter(v=>v!==String(g.subgroupId)))}/><span>{g.subgroupName}</span></label>)}</div></details>}
    </section>
-   <section className="m115-library-actions" aria-label="收集方式">
+   {source==='mikan'&&<section className="m115-library-actions" aria-label="收集方式">
     <div className="m115-destination-tabs" role="group" aria-label="保存位置">{destinations.filter(([key])=>key!=='strm'||strmEnabled||destination==='strm').map(([key,label])=><button type="button" key={key} aria-pressed={destination===key} disabled={!!busy} onClick={()=>{setDestination(key);setSelected(null);setPlan(null);setMessage('');}}>{label}</button>)}</div>
     <div className="m115-heading"><h3>{destination==='cloud'?'115 网盘':destination==='vps'?'VPS 文件':'STRM'}</h3><select aria-label="入库动作" value={action} onChange={e=>{setAction(e.target.value);setSelected(null);setPlan(null);setMessage('');}}>
      <option value="missing" title="只收集已播出且缺少的剧集">补缺集</option><option value="complete" title="收集当前可用剧集，跳过已有剧集">收集全部</option><option value="upgrade" title="为已有剧集收集所选版本，保留原文件">洗版</option></select></div>
@@ -76,11 +92,11 @@ export function ResourceModal({work,close,initialDestination='cloud'}){
     {plan?.missing_episodes.length>0&&<p className="m115-episode-list">缺集 {episodeRanges(plan.missing_episodes)}</p>}
     {plan?.inventory_error&&<Notice error={plan.inventory_error}/>}
     {plan?.unknown_resources>0&&<span className="muted">集号未确认 {plan.unknown_resources} 项</span>}
-   </section>
+   </section>}
   </>}
-  {shown.map(group=>{const ids=group.resources.map(releaseId),all=ids.every(id=>checked.has(id)),open=expanded.has(String(group.subgroupId));return <section className="m115-resource-group" key={group.subgroupId} aria-label={group.subgroupName}>
+  {source==='mikan'&&shown.map(group=>{const ids=group.resources.map(releaseId),all=ids.every(id=>checked.has(id)),open=expanded.has(String(group.subgroupId));return <section className="m115-resource-group" key={group.subgroupId} aria-label={group.subgroupName}>
    <div className="m115-resource-group-heading"><h3>{group.subgroupName}<small>{group.episode_count} 集 · {group.resources.length} 项</small></h3><div className="m115-resource-group-actions"><button className="secondary-button" aria-pressed={all} disabled={loading} onClick={()=>selectGroup(group)}>{all?'取消全选':'全选'}</button><button className="secondary-button" disabled={loading} onClick={()=>startFollowing(group)}>{currentSubscription(group.subgroupId)?'管理追新':'追新'}</button></div></div>
-   {(open?group.resources:group.resources.slice(0,3)).map(resource=>{const id=releaseId(resource);return <article className="m115-resource" key={id}><label className="m115-resource-select"><input type="checkbox" aria-label={'选择 '+resource.title} checked={checked.has(id)} disabled={loading} onChange={()=>toggle(resource)}/></label><div><strong>{resource.title}</strong><ReleaseInfo release={resource.release}/><small>{[resource.size,resource.pubDate].filter(Boolean).join(' · ')}</small></div><div className="m115-resource-destinations"><button className="secondary-button" disabled={loading||!plan.inventory_verified||unavailable} onClick={()=>submit([id])}>{button}</button></div></article>;})}
+   {(open?group.resources:group.resources.slice(0,3)).map(resource=>{const id=releaseId(resource);return <article className="m115-resource" key={id}><label className="m115-resource-select"><input type="checkbox" aria-label={'选择 '+resource.title} checked={checked.has(id)} disabled={loading} onChange={()=>toggle(resource)}/></label><div><strong>{resource.title}</strong><ReleaseInfo release={resource.release}/><small>{[resource.size,resource.pubDate].filter(Boolean).join(' · ')}</small></div><div className="m115-resource-destinations"><button className="secondary-button" disabled={loading||!plan?.inventory_verified||unavailable} onClick={()=>submit([id])}>{button}</button></div></article>;})}
    {group.resources.length>3&&<button className="secondary-button m115-resource-expand" aria-expanded={open} onClick={()=>setExpanded(previous=>{const next=new Set(previous);open?next.delete(String(group.subgroupId)):next.add(String(group.subgroupId));return next;})}>{open?'收起资源':'查看全部 '+group.resources.length+' 项'}</button>}
   </section>;})}
   {(busy==='load'||planning)&&<Notice>核对中…</Notice>}

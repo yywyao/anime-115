@@ -367,14 +367,19 @@ class Workflow:
         else:rows=self.store.all('SELECT t.* FROM transfers t JOIN transfer_owners o ON o.transfer_id=t.id WHERE o.user_id=? ORDER BY t.created_at DESC LIMIT 300',(user['id'],))
         return [self.public(x) for x in rows]
 
-    def page(self,user,page,*,ready=False):
+    def page(self,user,page,*,ready=False,mine=False,published=False):
         if not re.fullmatch(r'[0-9]{1,6}',str(page)) or not 1<=int(page):
             raise AppError('INVALID_PAGE','页码无效')
         page=int(page);limit=50
-        owner='' if user['is_admin'] else ' JOIN transfer_owners o ON o.transfer_id=t.id AND o.user_id=?'
-        state=" WHERE t.state='FILES_READY'" if ready else ''
-        args=() if user['is_admin'] else (user['id'],)
-        rows=self.store.all('SELECT t.* FROM transfers t'+owner+state+' ORDER BY t.created_at DESC,t.id DESC LIMIT ? OFFSET ?',
+        all_owners=user['is_admin'] and not mine
+        owner='' if all_owners else ' JOIN transfer_owners o ON o.transfer_id=t.id AND o.user_id=?'
+        state=" WHERE t.state='FILES_READY'" if ready or published else ''
+        order='t.created_at'
+        if published:
+            state+=" AND EXISTS(SELECT 1 FROM cloud_layouts l WHERE l.transfer_id=t.id AND l.status='PUBLISHED')"
+            order='t.updated_at'
+        args=() if all_owners else (user['id'],)
+        rows=self.store.all('SELECT t.* FROM transfers t'+owner+state+' ORDER BY '+order+' DESC,t.id DESC LIMIT ? OFFSET ?',
                             (*args,limit+1,(page-1)*limit))
         return {'tasks':[self.public(row) for row in rows[:limit]],'page':page,'has_more':len(rows)>limit}
 

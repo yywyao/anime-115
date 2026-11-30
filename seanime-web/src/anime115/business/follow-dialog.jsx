@@ -7,11 +7,11 @@ const providers={mikan:'蜜柑',dmhy:'动漫花园',nyaa:'Nyaa',acgrip:'ACG.RIP'
 const workId=work=>String(work?.canonical_id||work?.id||work?.mikan_id||'');
 const workTitle=work=>work?.homeTitle||work?.title||work?.series_title||'';
 
-export function FollowModal({work={},subscription,initialGroups=[],initialRules:inherited={},sourceGroupId='0',close,onSaved}){
+export function FollowModal({work={},subscription,initialGroups=[],initialRules:inherited={},sourceGroupId='0',initialProvider='mikan',close,onSaved}){
  const {useState,useEffect,useRef}=React;
  const initialGroup=String(subscription?.subgroup_id||sourceGroupId||'0');
  const [selected,setSelected]=useState(subscription?.work||work),[query,setQuery]=useState(''),[results,setResults]=useState([]),[seasons,setSeasons]=useState(null);
- const [provider,setProvider]=useState(subscription&&!['bangumi','personal'].includes(subscription.source_kind)?subscription.source_kind:'mikan');
+ const [provider,setProvider]=useState(subscription&&!['bangumi','personal'].includes(subscription.source_kind)?subscription.source_kind:initialProvider);
  const [url,setUrl]=useState(''),[useUrl,setUseUrl]=useState(false),[options,setOptions]=useState(null),[allGroups,setAllGroups]=useState([]);
  const [rule,setRule]=useState(()=>({...initialRules,...(subscription?.rules||inherited),...(!subscription&&initialGroups.length?{group_ids:initialGroups}:{}),...(initialGroup!=='0'?{group_ids:[initialGroup]}:{})}));
  const [preview,setPreview]=useState(null),[history,setHistory]=useState(null),[includeExisting,setIncludeExisting]=useState(false);

@@ -88,6 +88,14 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(imported[0]['scope'], 'vps')
         from mikan115.inventory import Inventory
         self.assertEqual(Inventory.owned({'vps': [], 'imported': imported}, 'vps'), {1})
+        with self.assertRaises(Exception) as denied:
+            self.reconciler.confirmed_work_ids({'is_admin':False})
+        self.assertEqual(denied.exception.code,'ADMIN_REQUIRED')
+        admin={'is_admin':True}
+        self.assertEqual(self.reconciler.confirmed_work_ids(admin),{'work_ids':['tmdb:tv:100:s1'],'page':1,'has_more':False})
+        with self.store.transaction() as db:
+            db.execute("UPDATE reconcile_entries SET state='MISSING' WHERE id=?",(unmatched[0],))
+        self.assertEqual(self.reconciler.confirmed_work_ids(admin)['work_ids'],[])
 
     def test_path_outside_authorized_root_is_rejected(self):
         with self.assertRaises(Exception):

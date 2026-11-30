@@ -155,7 +155,7 @@ class Metadata:
     def title(self,media_type,ident,season=None,*,episode=None):
         kind='movie' if media_type=='movie' else 'tv'
         if not str(ident).isdigit():raise AppError('INVALID_PROVIDER_ID','作品不存在',404)
-        data=self.call('/'+kind+'/'+str(ident),{'language':'zh-CN','append_to_response':'credits,translations'})
+        data=self.call('/'+kind+'/'+str(ident),{'language':'zh-CN','append_to_response':'credits,translations,recommendations'})
         if str(data.get('id'))!=str(ident):
             raise ProviderError('TMDB_ID_MISMATCH','TMDB 作品不一致，请重试')
         result={'tmdb_id':int(ident),'media_type':'movie' if kind=='movie' else 'series',
@@ -170,8 +170,14 @@ class Metadata:
                 'vote_count':data.get('vote_count') or 0,
                 'credits':{group:[{'id':p.get('id'),'name':p.get('name') or '',
                     'character':p.get('character') or p.get('job') or '',
-                    'profile_url':self.image(p.get('profile_path'),'w185')}
+                    'profile_url':self.image(p.get('profile_path'),'w185'),
+                    'voice_actors':p.get('voice_actors') or []}
                     for p in (data.get('credits') or {}).get(group,[])[:40]] for group in ['cast','crew']},
+                'production_companies':[{'id':company.get('id'),'name':company.get('name') or '',
+                    'logo_url':self.image(company.get('logo_path'),'w185')}
+                    for company in data.get('production_companies') or [] if company.get('name')],
+                'relations':data.get('relations') or [],
+                'recommendations':(data.get('recommendations') or {}).get('results') or [],
                 'genres':[g['name'] for g in data.get('genres',[]) if g.get('name')],
                 'seasons':[],'episodes':[],
                 'series_status':data.get('status') if kind=='tv' else None,
@@ -220,4 +226,4 @@ class Metadata:
         return {'id':episode.get('id'),'season_number':season,'episode_number':episode.get('episode_number'),
                 'title':episode.get('name') or '', 'overview':episode.get('overview') or '',
                 'air_date':episode.get('air_date'),'still_url':self.image(episode.get('still_path'),'w780'),
-                'runtime':episode.get('runtime')}
+                'runtime':episode.get('runtime'),'overviewZh':self.chinese_overview(episode)}

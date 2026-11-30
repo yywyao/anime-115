@@ -23,6 +23,17 @@ test('subtitle-only and resolution-only filters work independently',()=>{
     .flatMap(group=>group.resources).length,1);
 });
 
+test('codec, subtitle mode and quality filters are applied when present',()=>{
+  const rows=[
+    {...resource('e','1080p','chs-ja'),release:{resolution:'1080p',version:'chs-ja',codec:'h265',subtitle_mode:'external',quality_score:180}},
+    {...resource('f','1080p','chs-ja'),release:{resolution:'1080p',version:'chs-ja',codec:'h264',subtitle_mode:'soft',quality_score:90}},
+  ];
+  const result=filterGroups([{subgroupId:'7',resources:rows}],{
+    group_ids:[],resolutions:[],versions:[],codecs:['h265'],subtitle_modes:['external'],quality_min_score:100,
+  });
+  assert.deepEqual(result[0].resources.map(releaseId),['e'.repeat(40)]);
+});
+
 test('group select-all touches only its filtered resources and preserves other groups',()=>{
   const visible=filterGroups(groups,{group_ids:[],resolutions:['1080p'],versions:['chs-ja']});
   const selected=new Set(['d'.repeat(40)]);

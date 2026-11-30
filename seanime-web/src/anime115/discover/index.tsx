@@ -45,6 +45,8 @@ export function SeanimeDiscoverPage({ data }: { data: BrowseData }) {
                         <DiscoverTrending title="本季新番" items={data.seasonal} filterGenres loading={data.loading} />
                         <DiscoverTrending title="最近开播" items={data.recent} />
                         <DiscoverTrending title="即将播出" items={data.upcoming} />
+                        <DiscoverTrending title="Bangumi 高分" items={data.highRated} />
+                        <DiscoverTrending title="上一季" items={data.previous} />
                         <CatalogueError error={data.error} retry={data.retry} />
                         {!data.loading && !data.seasonal.length && !data.error && <p role="status" className="text-[--muted]">暂无本季作品</p>}
                     </PageWrapper>}
@@ -60,8 +62,11 @@ export function SeanimeDiscoverPage({ data }: { data: BrowseData }) {
 export function SeanimeHomeScreen({ data, user }: { data: BrowseData; user: { is_admin: boolean } | null }) {
     const sections = [
         { title: "正在追番", items: data.following },
+        { title: "最近更新", items: data.recentUpdates },
         { title: "今日播出", items: data.today },
         { title: "最近入库", items: data.recentLibrary },
+        { title: "已追平", items: data.collected },
+        { title: "待补全", items: data.missing },
         { title: "本季新番", items: data.seasonal, filterGenres: true, loading: data.loading },
         { title: "最近开播", items: data.recent },
         { title: "即将播出", items: data.upcoming },
@@ -69,7 +74,7 @@ export function SeanimeHomeScreen({ data, user }: { data: BrowseData; user: { is
 
     return (
         <div data-home-screen className="contents">
-            <DiscoverPageHeader items={data.featured} loading={data.loading} />
+            <DiscoverPageHeader items={data.featured} loading={data.loading} showScore={false} />
             {user && <div data-home-toolbar className="p-4 sm:px-8 relative z-[5]">
                 <SeaLink href={user.is_admin ? "/library?tab=reconcile" : "/library"}>
                     <Button intent="gray-outline" rounded leftIcon={<TbReportSearch aria-hidden="true" />}>{user.is_admin ? "媒体对账" : "媒体库"}</Button>

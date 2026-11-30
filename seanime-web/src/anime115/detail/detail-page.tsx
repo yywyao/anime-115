@@ -24,11 +24,18 @@ type Work = {
   genres?: Array<string | { name: string }>; ratings?: RatingMap; rating_sources?: RatingMap
   metadata_pending?: boolean
   status?: string; release_season?: string; defaultSeason?: number
+  bangumi_episode_count?: number
   seasons?: Array<{ season_number: number; episode_count?: number }>
-  episodes?: Array<{ episode_number?: number; name?: string; title?: string; title_zh?: string; air_date?: string; still_url?: string; still?: string }>
+  episodes?: Array<{ episode_number?: number; name?: string; title?: string; title_zh?: string; air_date?: string; still_url?: string; still?: string; overviewZh?: string; runtime?: number; duration?: number }>
   credits?: { cast?: Credit[]; crew?: Credit[] }
+  characters?: Character[]
+  relations?: Related[]
+  recommendations?: Related[]
+  production_companies?: Array<{ id?: number; name: string; logo_url?: string }>
 }
-type Credit = { id?: number; name: string; profile_url?: string; character?: string; job?: string }
+type Credit = { id?: number; name: string; profile_url?: string; character?: string; job?: string; voice_actors?: Array<{ id?: number; name: string; profile_url?: string }> }
+type Character = { id?: number; name: string; profile_url?: string; voice_actors?: Array<{ id?: number; name: string; profile_url?: string }> }
+type Related = { id?: string; provider_id?: string; title: string; relation?: string; poster_url?: string }
 type Props = { id: string; go: (path: string, options?: { replace?: boolean }) => void; user?: { id: number } | null }
 type Inventory = { verified?: boolean; expected_episodes?: number[]; aired_episodes?: number[]; owned?: Record<string, number[]>; pending?: Record<string, number[]> }
 const Resources = lazy(() => import('../business/resources.jsx').then(module => ({ default: module.ResourceModal })))
@@ -55,6 +62,16 @@ function Cover({ work }: { work: Work }) {
   return cover ? <SeaImage data-media-page-header-entry-details-cover-image src={cover} alt="" fill priority className="object-cover object-center" onError={() => setFailed(previous => [...previous, cover])} /> : null
 }
 
+function RelatedSection({ title, items, go }: { title: string; items: Related[]; go: Props['go'] }) {
+  return <div className="pt-8 space-y-3"><h3>{title}</h3><div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-4">
+    {items.map((item, index) => {
+      const body = <div className="min-w-0">{validImage(item.poster_url) ? <SeaImage src={item.poster_url} alt="" className="w-full aspect-[2/3] object-cover rounded-[--radius-md]" /> : <div className="w-full aspect-[2/3] rounded-[--radius-md] bg-[--muted]/10" />}<span className="mt-1 block line-clamp-2">{item.title}</span>{item.relation && <small className="block line-clamp-1 text-[--muted]">{item.relation}</small>}</div>
+      const relatedId = item.id
+      return relatedId ? <SeaLink key={String(relatedId) + index} href={'/detail/' + encodeURIComponent(relatedId)} onClick={() => go('/detail/' + encodeURIComponent(relatedId))}>{body}</SeaLink> : <div key={String(item.provider_id || item.title) + index}>{body}</div>
+    })}
+  </div></div>
+}
+
 export function DetailPage({ id, go, user }: Props) {
   const detail = useQuery({ queryKey: ['catalogue', 'work', id], enabled: Boolean(id), queryFn: ({ signal }) => api(`/catalog/work/${encodeURIComponent(id)}`, { signal }) as Promise<Work>, refetchInterval: query => query.state.data?.metadata_pending ? 1500 : false })
   const [resourceOpen, setResourceOpen] = useState(false)
@@ -72,7 +89,7 @@ export function DetailPage({ id, go, user }: Props) {
   const ratings = work.ratings || work.rating_sources
   const date = work.air_date || work.first_air_date || (work.year ? String(work.year) : '')
   const currentStatus = statusLabel(work.status)
-  const episodeCount = work.seasons?.find(season => season.season_number === work.defaultSeason)?.episode_count
+  const episodeCount = work.seasons?.find(season => season.season_number === work.defaultSeason)?.episode_count || work.bangumi_episode_count
   const people = [...(work.credits?.cast || []), ...(work.credits?.crew || [])].slice(0, 16)
   const destination = source === '115' ? 'cloud' : source
   const directory = destination !== 'resources' ? inventory.data?.owned?.[destination] : undefined
@@ -128,16 +145,32 @@ export function DetailPage({ id, go, user }: Props) {
               <div className="flex items-center justify-between gap-2 py-2"><div className="min-w-0"><strong>第 {episodeNo} 集</strong>{(episode.title_zh || episode.name || episode.title) && <span className="ml-2 text-[--muted]">{episode.title_zh || episode.name || episode.title}</span>}</div>
                 {verified && <small className={owned ? 'text-green-500' : 'text-[--muted]'}>{owned ? '已入库' : '未入库'}</small>}
               </div>
+              {(episode.air_date || episode.runtime || episode.duration || episode.overviewZh) && <div className="space-y-1 text-sm text-[--muted]">
+                {(episode.air_date || episode.runtime || episode.duration) && <div className="flex flex-wrap gap-x-3">{episode.air_date && <span>{episode.air_date}</span>}{(episode.runtime || episode.duration) && <span>{episode.runtime || episode.duration} 分钟</span>}</div>}
+                {episode.overviewZh && <p className="line-clamp-3">{episode.overviewZh}</p>}
+              </div>}
             </article>
           </CarouselItem>
         })}</CarouselContent></Carousel> : <p className="text-[--muted]">暂无剧集信息</p>}
       </div>
+      {!!work.production_companies?.length && <div className="pt-8 space-y-3"><h3>制作</h3><div className="flex flex-wrap gap-3">{work.production_companies.map(company => <span key={String(company.id || company.name)} className="inline-flex items-center gap-2 rounded-[--radius-md] border border-[--border] px-3 py-2 text-sm">{validImage(company.logo_url) && <SeaImage src={company.logo_url} alt="" className="h-5 w-10 object-contain" />}{company.name}</span>)}</div></div>}
       {!!people.length && <div className="pt-8 space-y-3"><h3>演职员</h3><div className="grid grid-cols-3 sm:grid-cols-5 lg:grid-cols-8 gap-4">
         {people.map((person, index) => <div key={String(person.id || person.name) + index} className="min-w-0">
           {validImage(person.profile_url) && <SeaImage src={person.profile_url} alt="" className="w-full aspect-[6/8] object-cover rounded-[--radius-md]" />}
           {person.id ? <SeaLink href={'/person/' + person.id} className="line-clamp-2">{person.name}</SeaLink> : <span className="line-clamp-2">{person.name}</span>}
+          {person.character && <small className="block line-clamp-2 text-[--muted]">{person.character}</small>}
+          {!!person.voice_actors?.length && <small className="block line-clamp-2 text-[--muted]">配音：{person.voice_actors.map(actor => actor.name).join('、')}</small>}
         </div>)}
       </div></div>}
+      {!!work.characters?.length && <div className="pt-8 space-y-3"><h3>角色</h3><div className="grid grid-cols-3 sm:grid-cols-5 lg:grid-cols-8 gap-4">
+        {work.characters.map((character, index) => <div key={String(character.id || character.name) + index} className="min-w-0">
+          {validImage(character.profile_url) ? <SeaImage src={character.profile_url} alt="" className="w-full aspect-[6/8] object-cover rounded-[--radius-md]" /> : <div className="w-full aspect-[6/8] rounded-[--radius-md] bg-[--muted]/10" />}
+          <span className="block line-clamp-2">{character.name}</span>
+          {!!character.voice_actors?.length && <small className="block line-clamp-2 text-[--muted]">配音：{character.voice_actors.map(actor => actor.name).join('、')}</small>}
+        </div>)}
+      </div></div>}
+      {!!work.relations?.length && <RelatedSection title="关联作品" items={work.relations} go={go} />}
+      {!!work.recommendations?.length && <RelatedSection title="推荐" items={work.recommendations} go={go} />}
     </section>
     {resourceOpen && <Suspense fallback={<Skeleton />}><Resources work={work} close={() => setResourceOpen(false)} /></Suspense>}
     {detail.error && <Notice error={detail.error.message} />}

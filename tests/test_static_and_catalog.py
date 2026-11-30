@@ -6,7 +6,7 @@ import unittest
 
 from mikan115.catalog import Catalog
 from mikan115.config import Config
-from mikan115.errors import ProviderError
+from mikan115.errors import AppError,ProviderError
 from mikan115.store import Store
 
 
@@ -52,6 +52,33 @@ class FrontendAndCatalog(unittest.TestCase):
             self.assertNotIn('provider_ids',verified)
             self.assertEqual(items['catalog~90']['backdrop_url'],'')
             self.assertEqual(items['catalog~90']['overviewZh'],'')
+            self.assertEqual(items['catalog~90']['homePoster'],'')
+            catalog.close()
+
+    def test_local_cards_keep_exact_scope_and_validate_independent_scores(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);store=Store(root/'state');catalog=Catalog(store,Config(root=root,data=root/'state'))
+            template={'title':'同名作品','mikan_id':'42','tmdb_id':55,
+                      'provider_ids':{'bangumi':'100','tmdb':'55','mal':'555'},
+                      'tmdb_mapping':{'type':'tv','season':1},
+                      'ratings':{'bangumi':8.2,'tmdb':8.5,'mal':9.3},
+                      'rating_details':{'bangumi':{'provider_id':'100'},'mal':{'provider_id':'999'}},
+                      'backdrop_url':'https://image.tmdb.org/t/p/original/parent.jpg'}
+            first={**template,'id':'catalog~1'}
+            duplicate={**template,'id':'mikan:42'}
+            second={**template,'id':'catalog~2','tmdb_mapping':{'type':'tv','season':2},
+                    'provider_ids':{**template['provider_ids'],'bangumi':'200'}}
+            store.cache_set('tmdb:artwork:v1:tv:55',{'backdrops':['/parent.jpg']},60)
+            self.assertEqual([row['id'] for row in catalog.browse_unique([duplicate,first,second])],['catalog~1','catalog~2'])
+            catalog.save_works([first,second])
+            def upstream(*args,**kwargs):self.fail('local cards requested an upstream resource')
+            catalog.fetch=upstream
+            items=catalog.browse_cards(['catalog~2','catalog~1','42','unknown'])['works']
+            self.assertEqual([row['id'] for row in items],['catalog~2','catalog~1'])
+            self.assertEqual(items[0]['ratings'],{})
+            self.assertEqual(items[0]['backdrop_url'],'')
+            self.assertEqual(items[1]['ratings'],{'bangumi':8.2,'tmdb':8.5})
+            with self.assertRaises(AppError):catalog.browse_cards(['catalog~1']*51)
             catalog.close()
 
     def test_seed_fallback_does_not_guess_unknown_weekday(self):

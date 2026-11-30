@@ -350,14 +350,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     data=self.app.catalog.resources(ident);return self.send_json({'subgroups':data['groups'],'subgroupsCount':len(data['groups']),'source_required':data['source_required']})
                 return self.send_json(self.app.catalog.work(ident))
             if path.startswith('/api/catalog/work/'):return self.send_json(self.app.catalog.work(path[len('/api/catalog/work/'):]))
+            if path=='/api/catalog/cards':return self.send_json(self.app.catalog.browse_cards(q.get('ids','').split(',')))
             if path=='/api/catalog/inventory':
-                user=self.session();ident=str(q.get('work_id') or '').strip()
+                user=self.session()
+                if 'ids' in q:return self.send_json(self.app.inventory.presentations(user,q['ids'].split(',')))
+                ident=str(q.get('work_id') or '').strip()
                 if not ident:raise AppError('WORK_REQUIRED','缺少作品编号',400)
-                _,snapshot=self.app.inventory.snapshot(user,ident,cached_only=True)
-                return self.send_json({'work_id':ident,'verified':bool(snapshot['cloud_verified']),
-                                       'expected_episodes':snapshot['expected_episodes'],'aired_episodes':snapshot['aired_episodes'],
-                                       'owned':{destination:sorted(self.app.inventory.owned(snapshot,destination)) for destination in ('cloud','vps','strm')},
-                                       'pending':snapshot['pending']})
+                return self.send_json(self.app.inventory.presentation(user,ident))
             if path.startswith('/api/catalog/series/'):return self.send_json(self.app.catalog.work('series:'+path.rsplit('/',1)[1]))
             if path=='/api/resources':
                 self.session();return self.send_json(self.app.catalog.resources(q.get('work_id',''),q.get('bangumi_id'),q.get('subgroup_id')))
@@ -371,10 +370,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 ids=q['mikan_ids'].split(',')
                 if len(ids)>500:raise AppError('INVALID_LIBRARY_IDS','一次最多查询 500 部作品')
                 return self.send_json(self.app.library.summary(user,list(dict.fromkeys(Batch.source_id(i) for i in ids))))
+            if path=='/api/library/registered':
+                user=self.session(admin=True)
+                return self.send_json(self.app.reconciler.confirmed_work_ids(user,q.get('page','1')))
             if path in ('/api/transfers','/api/my-requests','/api/library'):
                 user=self.session()
                 if path=='/api/transfers' and 'page' in q:
-                    return self.send_json(self.app.workflow.page(user,q['page'],ready=q.get('ready')=='1'))
+                    return self.send_json(self.app.workflow.page(user,q['page'],ready=q.get('ready')=='1',
+                        mine=q.get('scope')=='mine',published=q.get('published')=='1'))
                 tasks=self.app.workflow.list(user)
                 if path=='/api/library':return self.send_json({'items':tasks,'series':[],'count':len(tasks),'source':'115'})
                 return self.send_json({'tasks':tasks,'requests':tasks,'count':len(tasks)})
