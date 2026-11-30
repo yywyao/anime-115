@@ -62,6 +62,15 @@ class LocalizedCatalog(unittest.TestCase):
         self.assertEqual(result['homeTitle'],'名侦探光之美少女！ · 第 2 季')
         self.assertEqual(result['homePoster'],self.work['mikan_poster_url'])
 
+    def test_independent_poster_is_preferred_to_a_resource_site_cover(self):
+        sequel={**self.work,'tmdb_season':2,'poster_url':self.work['mikan_poster_url'],
+                'tmdb_mapping':{**self.work['tmdb_mapping'],'season':2}}
+        self.catalog.public_tmdb_data('tv','77')
+        self.catalog._public_season_posters={'77:2':'/season-two.jpg'}
+        result=self.catalog.home_presentation(sequel,{})
+        self.assertEqual(result['homePoster'],'https://image.tmdb.org/t/p/w500/season-two.jpg')
+        self.assertEqual(result['homePosterFallback'],self.work['mikan_poster_url'])
+
     def test_detail_accepts_chinese_synopsis_and_suppresses_foreign_one(self):
         wrong={**self.work,'provider_ids':{}}
         self.assertEqual(self.catalog.present_detail(wrong)['overviewZh'],'')

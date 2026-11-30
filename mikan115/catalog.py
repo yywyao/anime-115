@@ -727,9 +727,10 @@ class Catalog:
             url=cached or self._public_posters.get(self.tmdb_cache_key('',scope[:3]).lstrip(':'),'')
             poster=self.metadata.artwork_url(url,'w500')
         # These are existing poster fields, never a banner, backdrop, still or title logo.
-        candidates=[poster,work.get('mikan_poster_url')]
+        candidates=[poster]
+        mikan_poster=work.get('mikan_poster_url')
         original=work.get('poster_url') or work.get('image')
-        if original and not work.get('tmdb_link_conflict') and original!=work.get('backdrop_url'):
+        if original and original!=mikan_poster and not work.get('tmdb_link_conflict') and original!=work.get('backdrop_url'):
             candidates.append(original)
         if scope:
             kind,ident,season,_=scope
@@ -742,6 +743,7 @@ class Catalog:
             bid=self.public_overview.valid_id((work.get('provider_ids') or {}).get('bangumi'))
             if bid:
                 candidates.append(self.public_overview.cached_poster(bid) if public_covers is None else public_covers.get(bid))
+        candidates.append(mikan_poster)
         candidates=list(dict.fromkeys(url for url in candidates if url))
         poster,backup=(candidates+['',''])[:2]
         return {'homeTitle':title,'homePoster':poster,'homePosterFallback':backup}
