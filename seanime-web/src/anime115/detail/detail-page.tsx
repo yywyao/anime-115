@@ -269,23 +269,23 @@ export function DetailPage({ id, go, user }: Props) {
           <div data-media-page-header-entry-details-cover-image-container className="flex-none aspect-[6/8] max-w-[150px] mx-auto lg:m-0 h-auto sm:max-w-[200px] lg:max-w-[270px] w-full relative rounded-[--radius-md] overflow-hidden bg-[--background] shadow-md block">
             <Cover work={work} />
           </div>
-          <div data-media-page-header-entry-details-content className="min-w-0 space-y-2 lg:space-y-3">
+          <div data-media-page-header-entry-details-content className="min-w-0 space-y-2 lg:space-y-3 [text-shadow:_0_1px_10px_rgb(0_0_0_/_80%)]">
             <div className="space-y-2" data-media-page-header-entry-details-title-container>
-              <h1 title={title} aria-label={title} className="[text-shadow:_0_1px_10px_rgb(0_0_0_/_20%)] text-[--foreground] font-bold line-clamp-2 pb-1 text-center lg:text-left text-pretty text-[clamp(1.5rem,2.8vw,2.6rem)] leading-tight xl:max-w-[50vw]">{title}</h1>
-              <ArtworkImage data-title-logo candidates={[work.logo_candidates, work.detail_artwork?.logo_language === 'ja' ? work.detail_artwork.logos : []]} alt="" className="mx-auto max-h-20 max-w-[min(16rem,75vw)] object-contain lg:mx-0" />
+              <h1 title={title} aria-label={title} className="text-white font-bold line-clamp-2 pb-1 text-center lg:text-left text-pretty text-[clamp(1.5rem,2.8vw,2.6rem)] leading-tight xl:max-w-[50vw]">{title}</h1>
+              <ArtworkImage data-title-logo candidates={[work.logo_candidates, work.detail_artwork?.logo_language === 'ja' ? work.detail_artwork.logos : []]} alt="" className="mx-auto max-h-20 max-w-[min(16rem,75vw)] object-contain drop-shadow-[0_2px_10px_rgba(0,0,0,0.8)] lg:mx-0" />
             </div>
-            <div className="flex flex-wrap gap-3 lg:gap-4 items-center justify-center lg:justify-start" data-media-page-header-entry-details-more-info>
+            <div className="flex flex-wrap gap-3 lg:gap-4 items-center justify-center lg:justify-start text-gray-100" data-media-page-header-entry-details-more-info>
               {work.aired_episodes !== undefined && <strong>已播 {work.aired_episodes} 集</strong>}
               {!!episodeCount && <span>共 {episodeCount} 集</span>}
               {date && <span className="inline-flex items-center gap-2"><LuCalendar aria-hidden="true" />{date}{work.release_season && ' · ' + work.release_season + '季'}</span>}
-              {currentStatus && <span className="inline-flex items-center gap-2 text-brand-700 dark:text-brand-300"><LuPodcast aria-hidden="true" />{currentStatus}</span>}
+              {currentStatus && <span className="inline-flex items-center gap-2 text-brand-200 font-semibold"><LuPodcast aria-hidden="true" />{currentStatus}</span>}
             </div>
-            <div className="flex flex-wrap items-center justify-center gap-3 lg:justify-start"><BangumiScore score={ratings?.bangumi} bangumiId={String(work.bangumiId || work.bangumi_id || work.provider_ids?.bangumi || '') || undefined} />{genres.map(label => <span className="text-[--muted] font-medium" key={label}>{label}</span>)}</div>
-            {!!work.production_companies?.length && <p className="text-sm text-[--muted] text-center lg:text-left">{work.production_companies.map(entry => entry.name).join(' · ')}</p>}
-            {overview && <button type="button" className={`max-w-3xl text-left text-[--muted] hover:text-[--foreground] ${overviewOpen ? 'whitespace-pre-line' : 'line-clamp-3'}`} onClick={() => setOverviewOpen(value => !value)} aria-expanded={overviewOpen}>{overview}</button>}
+            <div className="flex flex-wrap items-center justify-center gap-3 lg:justify-start"><BangumiScore score={ratings?.bangumi} bangumiId={String(work.bangumiId || work.bangumi_id || work.provider_ids?.bangumi || '') || undefined} />{genres.map(label => <span className="text-gray-100 font-medium" key={label}>{label}</span>)}</div>
+            {!!work.production_companies?.length && <p className="text-sm text-gray-100/90 text-center lg:text-left">{work.production_companies.map(entry => entry.name).join(' · ')}</p>}
+            {overview && <button type="button" className={`max-w-3xl text-left text-gray-100 hover:text-white leading-relaxed ${overviewOpen ? 'whitespace-pre-line' : 'line-clamp-3'}`} onClick={() => setOverviewOpen(value => !value)} aria-expanded={overviewOpen}>{overview}</button>}
             <div className="flex flex-wrap items-center justify-center gap-2 lg:justify-start" aria-label="作品操作">
               {user && <Button size="sm" intent="gray-outline" rounded onClick={()=>setCollectionOpen(true)}>{collection.data?.collected ? `${stateName(collection.data.state) || '已收藏'} · ${collection.data.progress} 集` : '添加收藏'}</Button>}
-              {providerLinks.map(([provider,link])=> <a key={provider} className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-xs font-medium text-[--muted] hover:text-[--foreground]" href={link} target="_blank" rel="noreferrer">{platformNames[provider]} <LuExternalLink aria-hidden /></a>)}
+              {providerLinks.map(([provider,link])=> <a key={provider} className="inline-flex items-center gap-1 rounded-full border border-white/15 bg-black/45 px-2.5 py-1 text-xs font-medium text-gray-100 hover:bg-black/70 hover:text-white" href={link} target="_blank" rel="noreferrer">{platformNames[provider]} <LuExternalLink aria-hidden /></a>)}
             </div>
           </div>
         </div>

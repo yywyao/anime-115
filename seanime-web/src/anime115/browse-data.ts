@@ -67,6 +67,7 @@ export type BrowseWork = {
     totalEpisodes?: number
     popularity?: WorkRecord['popularity']
     collectionProgress?: number
+    collectionState?: string
 }
 
 export type BrowseData = {
@@ -169,7 +170,7 @@ export function useSeason(year: number, season: string, enabled = true, retry?: 
         }), { signal }) as Promise<SeasonResponse>,
         enabled,
         retry,
-        staleTime: 90_000,
+        staleTime: 300_000,
         refetchInterval: query => query.state.data?.refreshing ? 5000 : false,
     })
 }
@@ -205,7 +206,7 @@ function publicationDay(date: Date, timezone: string) {
     catch { return date.toISOString().slice(0, 10) }
 }
 
-export function useBrowseData(userId?: number, selection?: { year: number; season: string }): BrowseData {
+export function useBrowseData(userId?: number, selection?: { year: number; season: string }, options?: { includeAdjacent?: boolean }): BrowseData {
     const { today, year, quarter } = browseDates()
     const selected = useSeason(selection?.year ?? year, selection?.season ?? seasonNames[quarter])
     const catalogue = (selected.data?.works || []).map(mapWork).filter((work): work is BrowseWork => Boolean(work))
@@ -221,8 +222,9 @@ export function useBrowseData(userId?: number, selection?: { year: number; seaso
         Number(b.status === 'RELEASING') - Number(a.status === 'RELEASING') ||
         (b.ratings.bangumi ?? 0) - (a.ratings.bangumi ?? 0)
     const complete = seasonal.filter(hasCompleteArt).sort(favourites)
-    const previous = useSeason(quarter === 0 ? year - 1 : year, seasonNames[(quarter + 3) % 4], !selection && selected.isFetched, false)
-    const next = useSeason(quarter === 3 ? year + 1 : year, seasonNames[(quarter + 1) % 4], !selection && selected.isSuccess, false)
+    const includeAdjacent = options?.includeAdjacent ?? !selection
+    const previous = useSeason(quarter === 0 ? year - 1 : year, seasonNames[(quarter + 3) % 4], includeAdjacent && !selection && selected.isFetched, false)
+    const next = useSeason(quarter === 3 ? year + 1 : year, seasonNames[(quarter + 1) % 4], includeAdjacent && !selection && selected.isSuccess, false)
     const pastWorks = (previous.data?.works || []).map(mapWork).filter((work): work is BrowseWork => Boolean(work?.poster))
     const extra = pastWorks.filter(hasCompleteArt).sort(favourites)
     const withBackdrop = seasonal.filter(work => work.backdrop && work.poster && work.poster !== artworkPlaceholder && work.chineseTitle).sort(favourites)
@@ -276,12 +278,12 @@ export function useBrowseData(userId?: number, selection?: { year: number; seaso
     const known = new Map(catalogue.map(work => [work.id, work]))
     const cards = useCatalogueCards(userId ? [...subscriptionIds, ...libraryIds, ...collectionIds, ...entries.map(row => row.work.id)].filter(id => !known.get(id)?.poster) : [])
     cards.data?.forEach(work => known.set(work.id, work))
-    const collectionProgress = new Map((collections.data?.items || []).map(row => [String(row.work_id || ''), Number(row.progress || 0)]))
+    const collectionMap = new Map((collections.data?.items || []).map(row => [String(row.work_id || ''), { progress: Number(row.progress || 0), state: row.state || '' }]))
     const available = (ids: string[]) => userId ? [...new Set(ids)].map(id => {
         const work = known.get(id)
         if (!work) return undefined
-        const progress = collectionProgress.get(id)
-        return progress === undefined ? work : { ...work, collectionProgress: progress }
+        const col = collectionMap.get(id)
+        return col === undefined ? work : { ...work, collectionProgress: col.progress, collectionState: col.state }
     }).filter((work): work is BrowseWork => Boolean(work)) : []
 
     return {

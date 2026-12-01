@@ -50,27 +50,44 @@ function HeaderCarouselDots({ items, currentIndex, setCurrentIndex, className }:
     )
 }
 
-function BannerImage({ media }: { media: BrowseWork }) {
+function BannerImage({ media, src, fail }: { media: BrowseWork; src?: string; fail: () => void }) {
     const reduced = useReducedMotion()
-    const { src, fail } = useArtwork([media.backdropCandidates, media.backdrop])
     return (
         <div data-discover-page-header-banner-image className={cn(
-            "h-[26rem] lg:h-[35rem] w-full flex-none object-cover object-center absolute top-0 bg-[--background] pointer-events-none",
+            "h-[26rem] sm:h-[28rem] lg:h-[38rem] w-full flex-none object-cover object-center absolute top-0 overflow-hidden pointer-events-none",
             TRANSPARENT_SIDEBAR_BANNER_IMG_STYLE,
         )}>
-            <div className="w-full z-[2] absolute bottom-[-10rem] h-[10rem] bg-gradient-to-b from-[--background] via-transparent via-100% to-transparent" />
-            <div className="w-full absolute z-[2] top-0 h-[10rem] opacity-50 bg-gradient-to-b from-[--background] to-transparent" />
             <div className="w-full h-full absolute z-[1] overflow-hidden">
-                    {src && <MotionImage key={media.id + src}
-                        src={src} alt="" fill priority onError={fail}
-                        initial={{ opacity: reduced ? 1 : 0 }} animate={{ opacity: 1 }}
-                        transition={{ duration: reduced ? 0 : 0.65 }}
-                        className="object-cover object-center z-[1] transition-all duration-1000"
-                    />}
+                {src && <MotionImage key={media.id + src}
+                    src={src} alt="" fill priority onError={fail}
+                    initial={{ opacity: reduced ? 1 : 0 }} animate={{ opacity: 1 }}
+                    transition={{ duration: reduced ? 0 : 0.65 }}
+                    className="object-cover object-center z-[1] transition-all duration-1000"
+                />}
             </div>
-            <div className="hidden lg:block max-w-[80rem] w-full z-[2] h-full absolute left-0 bg-gradient-to-r from-[--background] from-20% via-[--background] transition-opacity via-opacity-50 via-5% to-transparent opacity-70 duration-500" />
-            <div className="hidden lg:block max-w-[10rem] w-full z-[2] h-full absolute left-0 bg-gradient-to-r from-[--background] via-[--background] transition-opacity via-opacity-50 via-5% to-transparent opacity-70 duration-500" />
-            <div className="w-full z-[2] absolute bottom-0 h-[20rem] bg-gradient-to-t from-[--background] via-[--background] via-opacity-50 via-10% to-transparent" />
+            {/* Top subtle vignette */}
+            <div className="w-full absolute z-[2] top-0 h-[6rem] opacity-40 bg-gradient-to-b from-[--background] to-transparent" />
+            {/* Left sidebar readability protection */}
+            <div
+                className="hidden lg:block z-[2] h-full w-[7rem] absolute left-0"
+                style={{ background: "linear-gradient(to right, rgba(7,7,7,0.92) 0%, rgba(7,7,7,0.72) 55%, rgba(7,7,7,0) 100%)" }}
+            />
+            {/* Localized text-area scrim leaving right artwork vibrant */}
+            <div
+                className="z-[2] h-full w-[82%] lg:w-[64%] xl:w-[56%] absolute left-0"
+                style={{
+                    background:
+                        "linear-gradient(to right, rgba(7,7,7,0.88) 0%, rgba(7,7,7,0.68) 42%, rgba(7,7,7,0.28) 76%, rgba(7,7,7,0) 100%)",
+                }}
+            />
+            {/* Smooth monotonic bottom fade terminating seamlessly at --background */}
+            <div
+                className="w-full z-[3] absolute bottom-0 h-[15rem] lg:h-[21rem]"
+                style={{
+                    background:
+                        "linear-gradient(to bottom, rgba(7,7,7,0) 0%, rgba(7,7,7,0.16) 28%, rgba(7,7,7,0.48) 58%, rgba(7,7,7,0.82) 82%, var(--background) 100%)",
+                }}
+            />
         </div>
     )
 }
@@ -107,13 +124,13 @@ function MediaMetadata({ media, onHoverChange }: {
             </motion.div>
             <motion.div className="flex-auto space-y-2.5 z-[1] min-w-0" initial={reduced ? false : { opacity: 0, x: 10 }} animate={{ opacity: 1, x: 0 }} transition={{ duration: 0.5 }}>
                 <SeaLink href={mediaPath(media)} className="block w-fit max-w-full hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-[--ring]">
-                    <h2 title={media.title} className="[text-shadow:_0_1px_10px_rgb(0_0_0_/_20%)] text-[--foreground] font-bold line-clamp-2 pb-1 max-w-lg text-pretty text-base sm:text-2xl lg:text-[1.75rem] xl:text-[2rem] !leading-tight [overflow-wrap:anywhere]">{media.title}</h2>
+                    <h2 title={media.title} className="[text-shadow:_0_2px_12px_rgb(0_0_0_/_80%)] text-white font-bold line-clamp-2 pb-1 max-w-lg text-pretty text-base sm:text-2xl lg:text-[1.75rem] xl:text-[2rem] !leading-tight [overflow-wrap:anywhere]">{media.title}</h2>
                 </SeaLink>
                 <div className="flex flex-wrap gap-2">
-                    {media.genres.slice(0, 3).map(genre => <div key={genre} className="text-xs font-semibold sm:text-sm text-[--foreground]">{genre}</div>)}
+                    {media.genres.slice(0, 3).map(genre => <div key={genre} className="text-xs font-semibold sm:text-sm text-gray-100 [text-shadow:_0_1px_8px_rgb(0_0_0_/_75%)]">{genre}</div>)}
                 </div>
                 <AiringMetadata media={media} />
-                {media.overview && <ScrollArea className="max-w-lg text-xs leading-relaxed sm:text-sm" viewportClass="max-h-16 pr-2 lg:max-h-[5.75rem]">{media.overview}</ScrollArea>}
+                {media.overview && <ScrollArea className="max-w-lg text-xs leading-relaxed text-gray-200 sm:text-sm [text-shadow:_0_1px_8px_rgb(0_0_0_/_75%)]" viewportClass="max-h-16 pr-2 lg:max-h-[5.75rem]">{media.overview}</ScrollArea>}
             </motion.div>
         </motion.div>
     )
@@ -128,6 +145,7 @@ export function DiscoverPageHeader({ items, loading = false }: { items: BrowseWo
     const currentIndex = Math.max(0, items.findIndex(work => work.id === selectedId))
     const media = items[currentIndex]
     const next = items[(currentIndex + 1) % items.length]
+    const activeArt = useArtwork(media ? [media.backdropCandidates, media.backdrop] : [])
     React.useEffect(() => {
         if (media && selectedId !== media.id) setSelectedId(media.id)
     }, [media?.id, selectedId])
@@ -149,11 +167,33 @@ export function DiscoverPageHeader({ items, loading = false }: { items: BrowseWo
     if (!media) return loading ? <Skeleton className="h-[20rem] lg:h-[30rem] w-full" /> : null
 
     return (
-        <motion.div data-discover-page-header className="__header h-[18rem] lg:h-[30rem] overflow-hidden"
-            initial={reduced ? false : { opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: reduced ? 0 : 1.2 }}
-        >
-            <BannerImage media={media} />
-            <div className="relative z-[3] w-fit max-w-full px-1 pt-[3.5rem] sm:px-3 sm:pt-12 lg:pt-[4rem]" data-media-id={media.id}
+        <>
+            {/* Ambient low-luminance hero backdrop extending subtly behind lower sections */}
+            <div
+                data-discover-page-header-ambient
+                aria-hidden="true"
+                className="pointer-events-none fixed inset-0 z-[1] overflow-hidden select-none bg-[--background]"
+            >
+                {activeArt.src && (
+                    <img
+                        src={activeArt.src}
+                        alt=""
+                        className="h-full w-full object-cover object-center opacity-[0.075] blur-2xl scale-105 transition-opacity duration-700"
+                    />
+                )}
+                <div
+                    className="absolute inset-0"
+                    style={{
+                        background:
+                            "linear-gradient(to bottom, rgba(7,7,7,0.12) 0%, rgba(7,7,7,0.52) 48%, rgba(7,7,7,0.82) 100%)",
+                    }}
+                />
+            </div>
+            <motion.div data-discover-page-header className="relative z-[5] __header h-[20.5rem] sm:h-[22rem] lg:h-[30rem]"
+                initial={reduced ? false : { opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: reduced ? 0 : 1.2 }}
+            >
+                <BannerImage media={media} src={activeArt.src} fail={activeArt.fail} />
+                <div className="relative z-[4] w-fit max-w-full px-1 pt-[3.5rem] sm:px-3 sm:pt-12 lg:pt-[4rem]" data-media-id={media.id}
                 onFocusCapture={() => setFocused(true)} onBlurCapture={event => {
                     if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false)
                 }}>
@@ -162,8 +202,9 @@ export function DiscoverPageHeader({ items, loading = false }: { items: BrowseWo
                     {!reduced&&<IconButton size="xs" intent="gray-basic" icon={paused?<LuPlay />:<LuPause />}
                         aria-label={paused?'继续轮播':'暂停轮播'} onClick={()=>setPaused(value=>!value)} />}
                 </div>}
-                <MediaMetadata key={media.id} media={media} onHoverChange={setHovering} />
-            </div>
-        </motion.div>
+                    <MediaMetadata key={media.id} media={media} onHoverChange={setHovering} />
+                </div>
+            </motion.div>
+        </>
     )
 }

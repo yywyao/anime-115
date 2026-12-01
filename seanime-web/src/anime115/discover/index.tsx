@@ -22,7 +22,7 @@ export function SeanimeDiscoverPage({ data, user }: { data: BrowseData; user: { 
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 transition={{ duration: 0.5, delay: 0.6 }}
-                className="p-4 sm:p-8 space-y-10 pb-10 relative z-[4]"
+                className="p-4 sm:p-8 space-y-10 pb-10 relative z-[6]"
                 data-discover-page-container
             >
                 <div className={`${data.featured.length||data.loading?'lg:absolute lg:-top-10':''} w-full left-0 flex gap-4 p-4 items-center justify-center flex-wrap`}
@@ -82,7 +82,7 @@ export function SeanimeHomeScreen({ data, user }: { data: BrowseData; user: { is
                     <Button intent="gray-outline" rounded leftIcon={<TbReportSearch aria-hidden="true" />}>{user.is_admin ? "媒体对账" : "媒体库"}</Button>
                 </SeaLink>
             </div>}
-            <PageWrapper className="relative 2xl:order-first pb-10 pt-4 px-4 sm:px-8">
+            <PageWrapper className="relative z-[6] 2xl:order-first pb-10 pt-4 px-4 sm:px-8">
                 {sections.map((section, index) => <React.Fragment key={section.title}>
                     {index > 0 && <div data-home-screen-item-divider={index} className="h-8" />}
                     <DiscoverTrending {...section} />
