@@ -39,7 +39,7 @@ type Auth = { user: User | null; loading: boolean; error: string; accept: (sessi
 
 function BrowseRoute({ user, home }: { user: User | null; home?: boolean }) {
   const data = useBrowseData(home ? user?.id : undefined, undefined, { includeAdjacent: !home })
-  return home ? <Home data={data} user={user} /> : <Discover data={data} user={user} />
+  return home ? <Home data={data} user={user} /> : <Discover data={data} />
 }
 
 const authKey = ['local-account']
