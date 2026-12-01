@@ -256,6 +256,22 @@ class Store:
             return json.loads(row['payload'])
         return None
 
+    def cache_many(self, keys, stale=False):
+        items = list(dict.fromkeys(key for key in keys if key))
+        if not items:
+            return {}
+        now = time.time()
+        result = {}
+        for start in range(0, len(items), 400):
+            batch = items[start:start + 400]
+            rows = self.all(
+                'SELECT key,payload,expires_at FROM catalog_cache WHERE key IN ('
+                + ','.join('?' for _ in batch) + ')', batch)
+            for row in rows:
+                if stale or row['expires_at'] > now:
+                    result[row['key']] = json.loads(row['payload'])
+        return result
+
     def cache_set(self, key, data, ttl=300):
         with self.transaction() as c:
             c.execute('INSERT INTO catalog_cache VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload,expires_at=excluded.expires_at', (key,json.dumps(data,ensure_ascii=False),time.time()+ttl))

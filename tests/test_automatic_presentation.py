@@ -53,7 +53,8 @@ class AutomaticPresentation(unittest.TestCase):
         self.assertEqual(self.catalog.update_presentation_batch(limit=1),1)
         self.assertEqual(len(self.http.lookups),1)
         self.assertTrue(self.http.lookups[0].endswith('/200'))
-        self.assertEqual(self.catalog.home_presentation(self.new)['homePoster'],'https://lain.bgm.tv/pic/cover/l/00/12/200_cover.jpg')
+        # Bangumi covers must never become work posters; overviewZh still comes from Bangumi.
+        self.assertEqual(self.catalog.home_presentation(self.new)['homePoster'],'')
         self.assertEqual(self.catalog.work('next-season')['overviewZh'],'主角在小镇认识了新的朋友。')
         self.assertEqual(sum(1 for url in self.http.lookups if url.endswith('/200')),1)
 

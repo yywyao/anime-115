@@ -928,8 +928,8 @@ class Catalog:
         bangumi=self.public_bangumi_data((work.get('provider_ids') or {}).get('bangumi'),cache)
         bid=self.public_overview.valid_id((work.get('provider_ids') or {}).get('bangumi'))
         work_seasons=next((item for item in (work.get('seasons') or []) if isinstance(item,dict) and item.get('season_number')==season),{}) if season is not None else {}
-        bgm_detail=self.public_overview.cached_detail(bid) if bid and hasattr(self,'store') else {}
-        bgm_total=self.public_overview.episode_total(bid) if bid and hasattr(self,'store') else None
+        bgm_detail=self.public_overview.cached_detail(bid,cache=cache) if bid and hasattr(self,'store') else {}
+        bgm_total=self.public_overview.episode_total(bid,cache=cache) if bid and hasattr(self,'store') else None
 
         total=None
         for candidate in (work.get('total_episodes'),work.get('season_episode_count'),
@@ -1143,7 +1143,7 @@ class Catalog:
     def clear_artwork_cache(self,kind=None):
         return self.artwork_cache.clear(kind)
 
-    def textless_artwork(self,work,kind):
+    def textless_artwork(self,work,kind,*,touch=True):
         """Project only an explicitly reviewed, exact-scope artwork item.
 
         The public catalog never treats a TMDB ``language=null`` marker as
@@ -1156,7 +1156,7 @@ class Catalog:
         scope=self.tmdb_scope(work)
         if not scope:return {'url':'','cache_key':'','verified':False,'placeholder':True,'reason':'ARTWORK_MAPPING_REQUIRED'}
         cache_scope=self._artwork_scope_string(scope)
-        row=self.artwork_cache.get(cache_scope,kind)
+        row=self.artwork_cache.get(cache_scope,kind,touch=touch)
         if not row or not row.get('verified_textless'):
             return {'url':'','cache_key':self.artwork_cache.key(cache_scope,kind),
                     'verified':False,'placeholder':True,'reason':'ARTWORK_REVIEW_REQUIRED'}
@@ -1174,7 +1174,8 @@ class Catalog:
         public=self.public_tmdb_data(kind,number)
         normalize=lambda value:Metadata.artwork_url(value,'w1280')
         blocked={normalize(url) for url in (artwork.get('excluded_backdrops') or []) if normalize(url)}
-        exact=self.store.cache_get(self.tmdb_cache_key('tmdb:v3',scope),stale=True) or {}
+        exact_key=self.tmdb_cache_key('tmdb:v3',scope)
+        exact=(self.store.cache_get(exact_key,stale=True) if artwork_cache is None else artwork_cache.get(exact_key)) or {}
         legacy=work.get('detail_artwork') or {}
         own=[work.get('backdrop_url'),*(legacy.get('backdrops') or [])]
         season_rows=[row for row in public.get('seasons') or [] if row.get('season_number')==season]
@@ -1194,18 +1195,29 @@ class Catalog:
     def browse_presentations(self,works):
         rows=list(works)
         bids={self.browse_subject(row) for row in rows}-{''}
-        same_scope={self.browse_artwork_key(scope) for row in rows if (scope:=self.tmdb_scope(row))}
-        keys=[*same_scope,*(self.public_overview.cache_key(bid) for bid in bids),
-              *(self.public_overview.facts_key(bid) for bid in bids)]
-        values={}
-        for start in range(0,len(keys),400):
-            batch=keys[start:start+400]
-            values.update({row['key']:json.loads(row['payload']) for row in self.store.all(
-                'SELECT key,payload FROM catalog_cache WHERE key IN ('+','.join('?' for _ in batch)+')',batch)})
-        posters=self.public_overview.cached_posters(bids)
-        return [self.browse_card(row,posters,values) for row in rows]
+        scopes=[scope for row in rows if (scope:=self.tmdb_scope(row))]
+        same_scope={self.browse_artwork_key(scope) for scope in scopes}
+        same_tmdb={self.tmdb_cache_key('tmdb:v3',scope) for scope in scopes}
+        keys=[*same_scope,*same_tmdb,
+              *(self.public_overview.cache_key(bid) for bid in bids),
+              *(self.public_overview.facts_key(bid) for bid in bids),
+              *(self.public_overview.detail_key(bid) for bid in bids),
+              *(self.public_overview.episode_total_key(bid) for bid in bids)]
+        values=self.store.cache_many(keys,stale=True)
+        missing_totals={bid for bid in bids if self.public_overview.episode_total_key(bid) not in values}
+        legacy_totals={}
+        if missing_totals:
+            for row in self.store.all(
+                "SELECT key,CAST(json_extract(payload,'$.total') AS INTEGER) AS n "
+                "FROM catalog_cache WHERE key LIKE 'bangumi:episodes:%' AND json_extract(payload,'$.total')>1000"):
+                parts=row['key'].split(':')
+                if len(parts)>=4 and parts[2] in missing_totals and type(row['n']) is int:
+                    legacy_totals[parts[2]]=max(legacy_totals.get(parts[2],0),row['n'])
+        values['__legacy_episode_totals__']=legacy_totals
+        return [self.browse_card(row,None,values) for row in rows]
 
-    def browse_card(self,work,posters,values):
+    def browse_card(self,work,posters=None,values=None):
+        values=values or {}
         bid=self.browse_subject(work)
         overview=chinese(values.get(self.public_overview.cache_key(bid)),overview=True) or self.local_overview(work)
         scope=self.tmdb_scope(work)
@@ -1216,7 +1228,7 @@ class Catalog:
                 matches=[row for row in public.get('seasons') or [] if row.get('season_number')==season]
                 if len(matches)==1:overview=self.local_overview(matches[0])
                 if not overview and (kind=='movie' or season==1):overview=self.local_overview(public)
-        data=self.home_presentation(work,posters)
+        data=self.home_presentation(work,posters,cache_values=values,touch=False)
         facts=self.browse_facts(work,values)
         return {'id':work['id'],'title':data['homeTitle'],'title_zh':chinese(data['homeTitle']),
                 'homePoster':data['homePoster'],'homePosterFallback':data['homePosterFallback'],
@@ -1269,51 +1281,47 @@ class Catalog:
                 if candidate and candidate not in result:result.append(candidate)
         return result
 
-    def home_presentation(self,work,public_covers=None):
+    def home_presentation(self,work,public_covers=None,cache_values=None,touch=True):
         title=self.home_title(work)
         scope=self.tmdb_scope(work)
-        candidates=[]
+        textless_poster=self.textless_artwork(work,'poster',touch=touch)
+        textless_backdrop=self.textless_artwork(work,'backdrop',touch=touch)
+        reviewed_poster=[textless_poster['url']] if textless_poster['url'] else []
+        tmdb_urls=[]
+        art={}
+        public={}
         if scope:
             kind,ident,season,_=scope
-            self.public_tmdb_data(kind,ident)  # initializes exact offline artwork indexes
+            public=self.public_tmdb_data(kind,ident)  # initializes exact offline artwork indexes
+            art_key=self.browse_artwork_key(scope)
+            art=(self.store.cache_get(art_key,stale=True) if cache_values is None else cache_values.get(art_key)) or {}
+            tmdb_key=self.tmdb_cache_key('tmdb:v3',scope)
+            exact=(self.store.cache_get(tmdb_key,stale=True) if cache_values is None else cache_values.get(tmdb_key)) or {}
             key=self.tmdb_cache_key('tmdb:poster-ja:v1',scope[:3])
             with self._lock:cached=self._home_posters.get(key,('',0))[0]
+            candidates=[]
+            # Poster priority: reviewed textless -> TMDB textless -> TMDB Japanese -> exact TMDB season/series fallback.
+            candidates.extend(art.get('textless_posters') or [])
             candidates.extend([cached,self._public_posters.get(self.tmdb_cache_key('',scope[:3]).lstrip(':'))])
-            public=self.public_tmdb_data(kind,ident)
-            exact=self.store.cache_get(self.tmdb_cache_key('tmdb:v3',scope),stale=True) or {}
+            candidates.extend(art.get('ja_posters') or [])
             candidates.extend([exact.get('poster_url'),exact.get('poster_path')])
             if kind=='tv':
-                candidates.append(self._public_season_posters.get(f'{ident}:{season}'))
+                candidates.append(self._public_season_posters.get(f'{ident}:{season}') or self._public_season_posters.get(f'{kind}:{ident}:{season}'))
                 candidates.extend(row.get('poster_url') or row.get('poster_path') for row in public.get('seasons') or []
                                   if row.get('season_number')==season)
             if kind=='movie' or season==1 or not public.get('number_of_seasons'):
                 candidates.append(public.get('poster_url') or public.get('poster_path'))
             # A work-local TMDB poster belongs to the already confirmed scope.
             candidates.append(work.get('poster_url') if work.get('poster_url')!=work.get('backdrop_url') else '')
-        candidates=list(dict.fromkeys(url for value in candidates if (url:=Metadata.artwork_url(value,'w500'))))
-        bid=self.browse_subject(work)
-        if bid:
-            public=self.public_bangumi_data(bid)
-            images=public.get('images') or {}
-            values=[self.public_overview.cached_poster(bid) if public_covers is None else public_covers.get(bid),
-                    *(images.get(key) for key in ('large','medium','common'))]
-            candidates.extend(url for value in values if (url:=self.public_overview.poster_url(value)) and url not in candidates)
-        tmdb_urls=[url for url in candidates if Metadata.artwork_url(url,'w500')]
-        bgm_urls=[url for url in candidates if self.public_overview.poster_url(url)]
-        textless_poster=self.textless_artwork(work,'poster')
-        textless_backdrop=self.textless_artwork(work,'backdrop')
-        reviewed_poster=[textless_poster['url']] if textless_poster['url'] else []
+            tmdb_urls=list(dict.fromkeys(url for value in candidates if (url:=Metadata.artwork_url(value,'w500'))))
         candidates=list(dict.fromkeys([
             *reviewed_poster,
             *(self.image_candidates(self._artwork_scope_string(scope),'poster',tmdb_urls) if scope else []),
-            *(self.image_candidates('bgm:subject:'+bid,'poster',bgm_urls) if bid else bgm_urls),
         ]))
         poster,backup=(candidates+['',''])[:2]
-        backdrops=list(dict.fromkeys(url for url in (textless_backdrop['url'],*self.browse_backdrop_candidates(work)) if url))
+        backdrops=list(dict.fromkeys(url for url in (textless_backdrop['url'],*self.browse_backdrop_candidates(work,cache_values)) if url))
         logos=[]
         if scope:
-            public=self.public_tmdb_data(*scope[:2])
-            art=self.store.cache_get(self.browse_artwork_key(scope),stale=True) or {}
             values=art.get('logos',[]) if art.get('logo_language')=='ja' else []
             values=[*values,*(self._public_logos.get(f'{scope[0]}:{scope[1]}') or [])]
             legacy=work.get('detail_artwork') or {}
@@ -1645,10 +1653,9 @@ class Catalog:
             title=str(row.get('title_zh') or row.get('name_cn') or row.get('title') or row.get('name') or '').strip()
             if not title and local:title=str(local.get('homeTitle') or local.get('title') or '')
             if not title:continue
-            image=row.get('poster_url') or row.get('poster_path')
-            if namespace=='bangumi':
-                image=self.public_overview.poster_url(image or (row.get('images') or {}).get('medium') or (row.get('images') or {}).get('large'))
-            else:image=Metadata.artwork_url(image,'w500')
+            image=''
+            if namespace!='bangumi':
+                image=Metadata.artwork_url(row.get('poster_url') or row.get('poster_path'),'w500')
             if local and self.demonstrably_live_action(local):continue
             if kind=='recommendation' and namespace=='tmdb' and not local and 16 not in (row.get('genre_ids') or []):continue
             released=self._verified_date(row.get('first_air_date') or row.get('release_date') or row.get('date'))
@@ -1657,12 +1664,13 @@ class Catalog:
                 'reason':'ARTWORK_MAPPING_REQUIRED'}
             presentation=self.home_presentation(local) if local and hasattr(self,'store') else {}
             facts=self.browse_facts(local) if local and hasattr(self,'store') else {}
-            rel_scope=f'bgm:subject:{provider_id}' if namespace=='bangumi' else f"{'movie' if row.get('media_type')=='movie' else 'tv'}:{provider_id}"
-            external_posters=self.image_candidates(rel_scope,'poster',[image] if image else [])
+            rel_scope=f"{'movie' if row.get('media_type')=='movie' else 'tv'}:{provider_id}"
+            external_posters=self.image_candidates(rel_scope,'poster',[image]) if image else []
+            local_posters=presentation.get('poster_candidates') or []
             result.append({'id':local.get('id','') if local else '','provider_id':str(provider_id),'title':title,
                            'relation':row.get('relation') or row.get('type_name') or kind,
-                           'poster_url':image,'textlessPoster':strict['url'],
-                           'poster_candidates':presentation.get('poster_candidates') or external_posters,
+                           'poster_url':local_posters[0] if local_posters else image,'textlessPoster':strict['url'],
+                           'poster_candidates':local_posters or external_posters,
                            'backdrop_candidates':presentation.get('backdrop_candidates') or [],
                            'logo_candidates':presentation.get('logo_candidates') or [],
                            'textlessPosterState':strict,
@@ -1906,6 +1914,8 @@ class Catalog:
                 return
             if self._closed:return
             if not result.get('backdrops'):result['backdrops']=cached.get('backdrops',[])
+            if not result.get('textless_posters'):result['textless_posters']=cached.get('textless_posters',[])
+            if not result.get('ja_posters'):result['ja_posters']=cached.get('ja_posters',[])
             if not result.get('logos') and cached.get('logo_language')=='ja':
                 result['logos']=cached.get('logos',[])
                 result['logo_language']='ja' if result['logos'] else None

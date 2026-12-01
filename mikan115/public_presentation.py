@@ -109,10 +109,10 @@ class PublicOverview:
                 if url:result[keys[row['key']]]=url
         return result
 
-    def cached_detail(self, bangumi_id, *, stale=True):
+    def cached_detail(self, bangumi_id, *, stale=True, cache=None):
         key=self.detail_key(bangumi_id)
         if not key:return {}
-        value=self.store.cache_get(key,stale=stale)
+        value=cache.get(key) if cache is not None else self.store.cache_get(key,stale=stale)
         return value if isinstance(value,dict) and str(value.get('id'))==str(bangumi_id) else {}
 
     @staticmethod
@@ -120,17 +120,25 @@ class PublicOverview:
         ident=PublicOverview.valid_id(bangumi_id)
         return f'bangumi:episodes:{ident}:{int(offset)}:{int(limit)}' if ident else ''
 
+    @classmethod
+    def episode_total_key(cls, bangumi_id):
+        ident=cls.valid_id(bangumi_id)
+        return 'bangumi:episodes-total:v1:'+ident if ident else ''
+
     def cached_episode_page(self, bangumi_id, offset, limit, *, stale=True):
         key=self.episode_page_key(bangumi_id,offset,limit)
         value=self.store.cache_get(key,stale=stale) if key else None
         return value if isinstance(value,dict) and str(value.get('id'))==str(self.valid_id(bangumi_id)) else {}
 
-    def episode_total(self,bangumi_id):
+    def episode_total(self,bangumi_id, *, cache=None):
         """Use the explicit regular-episode count from the paginated provider."""
         ident=self.valid_id(bangumi_id)
         if not ident:return None
-        total=self.store.cache_get('bangumi:episodes-total:v1:'+ident,stale=True)
+        key=self.episode_total_key(ident)
+        total=cache.get(key) if cache is not None else self.store.cache_get(key,stale=True)
         if type(total) is int:return total
+        if cache is not None and '__legacy_episode_totals__' in cache:
+            return cache['__legacy_episode_totals__'].get(ident)
         # Older versions stored only the page totals. A value above the
         # legacy index ceiling could only have come from the v0 response.
         row=self.store.one("""SELECT MAX(CAST(json_extract(payload,'$.total') AS INTEGER)) AS n

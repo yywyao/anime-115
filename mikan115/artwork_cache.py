@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import socket
 import shutil
+import stat
 import tempfile
 import threading
 import time
@@ -87,6 +88,7 @@ class ArtworkCache:
         self.root = Path(root or (store.data / "artwork-cache"))
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.root.chmod(0o700)
+        self._root_resolved = self.root.resolve()
         now=time.time()
         for partial in self.root.glob(".*.part"):
             try:
@@ -107,6 +109,8 @@ class ArtworkCache:
         self.max_bytes = max(64 * 1024, int(max_bytes))
         self.retry_seconds = max(30, int(retry_seconds))
         self._files_lock = threading.RLock()
+        self._index_lock = threading.RLock()
+        self._row_cache = None
         self._queue_lock = threading.Lock()
         self._queued = set()
         self._closed = False
@@ -185,13 +189,36 @@ class ArtworkCache:
             with self._queue_lock:
                 self._queued.discard(key)
 
+    def _rows_index(self):
+        with self._index_lock:
+            if self._row_cache is None:
+                self._row_cache = {
+                    row["cache_key"]: dict(row)
+                    for row in self.store.all("SELECT * FROM artwork_cache")
+                }
+            return self._row_cache
+
+    def _sync_index(self, cache_key):
+        with self._index_lock:
+            if self._row_cache is None:
+                return
+            row = self.store.one("SELECT * FROM artwork_cache WHERE cache_key=?", (cache_key,))
+            if row:
+                self._row_cache[cache_key] = dict(row)
+            else:
+                self._row_cache.pop(cache_key, None)
+
+    def _invalidate_index(self):
+        with self._index_lock:
+            self._row_cache = None
+
     def candidate_url(self, scope, kind, source_url):
         """Offer cached bytes now and schedule a bounded fetch when needed."""
         source = self.candidate_source(scope, kind, source_url)
         if not source or self._closed:
             return ""
         key = self._candidate_key(scope, kind, source)
-        row = self.store.one("SELECT * FROM artwork_cache WHERE cache_key=?", (key,))
+        row = self._rows_index().get(key)
         ready = bool(row and self._has_file(row))
         now = time.time()
         reopen_blocked = bool(row and row["state"] == "error" and row["error_code"] == "ARTWORK_PRIVATE_ROUTE")
@@ -215,9 +242,10 @@ class ArtworkCache:
         self._workers.shutdown(wait=True, cancel_futures=True)
 
     def _path(self, file_name):
+        if isinstance(file_name, str) and file_name and file_name not in {".", ".."} and "/" not in file_name and "\\" not in file_name:
+            return self._root_resolved / file_name
         path = (self.root / file_name).resolve()
-        root = self.root.resolve()
-        if path.parent != root:
+        if path.parent != self._root_resolved:
             raise AppError("INVALID_ARTWORK_PATH", "图片缓存路径无效")
         return path
 
@@ -226,26 +254,31 @@ class ArtworkCache:
             return False
         path = self._path(row["file_name"])
         try:
-            return path.is_file() and path.stat().st_size == row["size"]
+            st = path.stat()
+            return stat.S_ISREG(st.st_mode) and st.st_size == row["size"]
         except FileNotFoundError:
             return False
 
-    def _row(self, cache_key, *, stale=True, public=False):
-        row = self.store.one("SELECT * FROM artwork_cache WHERE cache_key=?", (cache_key,))
+    def _row(self, cache_key, *, stale=True, public=False, touch=True):
+        row = self._rows_index().get(cache_key)
         if not row or not self._has_file(row):
             return None
         if public and row["kind"] != "episode" and not row["verified_textless"] and not _CANDIDATE_KEY.fullmatch(cache_key):
             return None
         if not stale and row["next_retry"] and row["next_retry"] > time.time():
             return None
-        now = time.time()
-        if now-row["last_accessed"]>60:
-            with self.store.transaction() as connection:
-                connection.execute("UPDATE artwork_cache SET last_accessed=? WHERE cache_key=?", (now, cache_key))
+        if touch:
+            now = time.time()
+            if now - row["last_accessed"] > 60:
+                with self.store.transaction() as connection:
+                    connection.execute("UPDATE artwork_cache SET last_accessed=? WHERE cache_key=?", (now, cache_key))
+                with self._index_lock:
+                    if self._row_cache is not None and cache_key in self._row_cache:
+                        self._row_cache[cache_key]["last_accessed"] = now
         return {**row, "path": self._path(row["file_name"])}
 
-    def get(self, scope, kind, *, stale=True):
-        return self._row(self.key(scope, kind), stale=stale)
+    def get(self, scope, kind, *, stale=True, touch=True):
+        return self._row(self.key(scope, kind), stale=stale, touch=touch)
 
     @staticmethod
     def public_entry(row):
@@ -294,6 +327,7 @@ class ArtworkCache:
                 (cache_key, kind, url, "", "", 0, "", "candidate", "", 0, 0, 0, now, 0, 0),
             )
         result=self.public_entry(self.store.one("SELECT * FROM artwork_cache WHERE cache_key=?", (cache_key,))) or {}
+        self._sync_index(cache_key)
         result.update({"candidate_id":candidate_id,"source_url":url,"state":"candidate"})
         return result
 
@@ -405,6 +439,7 @@ class ArtworkCache:
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(cache_key) DO UPDATE SET source_url=CASE WHEN artwork_cache.file_name<>'' THEN artwork_cache.source_url ELSE excluded.source_url END,state=CASE WHEN artwork_cache.file_name<>'' THEN 'stale' ELSE 'error' END,error_code=excluded.error_code,next_retry=excluded.next_retry,updated_at=excluded.updated_at",
                 (cache_key, kind, source_url, "", "", 0, "", "error", code, 0, now, now + delay, now, 0, 0),
             )
+        self._sync_index(cache_key)
 
     def put(self, scope, kind, source_url, *, verified_textless=False):
         """Fetch and store one explicitly verified candidate.
@@ -475,6 +510,7 @@ class ArtworkCache:
                 (cache_key, kind, url, file_name, mime, size, digest, "ready", "", fetched_at, now, 0, now,
                  int(verified_textless), now if verified_textless else 0),
             )
+        self._sync_index(cache_key)
         if previous and previous["file_name"] != file_name:
             self._remove_unreferenced(previous["file_name"])
         self.evict(kind)
@@ -490,6 +526,7 @@ class ArtworkCache:
 
     def evict(self, kind=None):
         kinds = [kind] if kind else list(self.budgets)
+        removed = False
         with self._files_lock:
             for current in kinds:
                 rows = self.store.all("SELECT file_name,MAX(size) AS size FROM artwork_cache WHERE kind=? AND state IN ('ready','stale') GROUP BY file_name ORDER BY MAX(last_accessed)", (current,))
@@ -499,8 +536,11 @@ class ArtworkCache:
                         break
                     with self.store.transaction() as connection:
                         connection.execute("DELETE FROM artwork_cache WHERE kind=? AND file_name=?", (current, row["file_name"]))
+                    removed = True
                     self._remove_unreferenced(row["file_name"])
                     total -= row["size"]
+        if removed:
+            self._invalidate_index()
 
     def stats(self):
         rows = self.store.all("SELECT kind,SUM(aliases) AS items,SUM(size) AS bytes FROM (SELECT kind,COUNT(*) AS aliases,MAX(size) AS size FROM artwork_cache WHERE state IN ('ready','stale') GROUP BY kind,file_name) GROUP BY kind")
@@ -549,4 +589,5 @@ class ArtworkCache:
                     connection.execute("DELETE FROM artwork_cache WHERE kind=? AND state IN ('ready','stale','error')", (current,))
                 for row in rows:
                     self._remove_unreferenced(row["file_name"])
+        self._invalidate_index()
         return self.stats()

@@ -99,7 +99,20 @@ class Metadata:
             except (TypeError,ValueError):landscape=False
             url=cls.artwork_url(row.get('file_path') or row.get('url'),'w1280') if landscape else ''
             if url and url not in normal:normal.append(url)
-        return {'backdrops':backdrops[:5],'normal_backdrops':normal[:8],'logos':logos[:5],'logo_language':'ja' if logos else None}
+        textless_posters=[]
+        ja_posters=[]
+        for row in sorted((r for r in images.get('posters',[]) if isinstance(r,dict)),key=rank,reverse=True):
+            try:portrait=float(row.get('height') or 0)>float(row.get('width') or 0)>0
+            except (TypeError,ValueError):portrait=False
+            if not portrait:continue
+            lang=language(row)
+            url=cls.artwork_url(row.get('file_path') or row.get('url'),'w500')
+            if not url:continue
+            if lang in {None,'','null'} and url not in textless_posters:textless_posters.append(url)
+            elif lang=='ja' and url not in ja_posters:ja_posters.append(url)
+        return {'backdrops':backdrops[:5],'normal_backdrops':normal[:8],'logos':logos[:5],
+                'logo_language':'ja' if logos else None,
+                'textless_posters':textless_posters[:6],'ja_posters':ja_posters[:6]}
 
     def artwork(self,media_type,ident):
         kind='movie' if media_type=='movie' else 'tv'

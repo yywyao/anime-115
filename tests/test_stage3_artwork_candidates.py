@@ -26,14 +26,20 @@ class CandidateProjection(unittest.TestCase):
         self.catalog.close()
         self.temp.cleanup()
 
-    def test_order_retains_japanese_then_exact_tmdb_then_bangumi_without_mikan(self):
+    def test_order_prefers_tmdb_textless_then_japanese_then_season_without_bangumi_or_mikan(self):
         self.catalog.public_tmdb_data('tv','77')
         self.catalog._public_season_posters={'77:2':'/season.jpg'}
+        self.store.cache_set('tmdb:artwork:v1:tv:77',{'textless_posters':['/textless.jpg'],'ja_posters':['/gallery-ja.jpg']})
         cover='https://lain.bgm.tv/pic/cover/l/ab/cd/100.jpg'
         self.store.cache_set('bangumi:poster:100',cover,-1)
         value=self.catalog.home_presentation({**self.work,'mikan_poster_url':'https://mikanani.me/wrong.jpg'})
-        self.assertEqual(value['poster_candidates'],['https://image.tmdb.org/t/p/w500/japanese.jpg',
-            'https://image.tmdb.org/t/p/w500/season.jpg',cover])
+        self.assertEqual(value['poster_candidates'],[
+            'https://image.tmdb.org/t/p/w500/textless.jpg',
+            'https://image.tmdb.org/t/p/w500/japanese.jpg',
+            'https://image.tmdb.org/t/p/w500/gallery-ja.jpg',
+            'https://image.tmdb.org/t/p/w500/season.jpg',
+        ])
+        self.assertNotIn(cover,value['poster_candidates'])
 
     def test_exact_mapping_conflict_does_not_leak_tmdb_poster(self):
         value=self.catalog.home_presentation({**self.work,'tmdb_link_conflict':True,'poster_url':'https://image.tmdb.org/t/p/w500/wrong.jpg'})
@@ -129,6 +135,51 @@ class CandidateProjection(unittest.TestCase):
                 raise AssertionError(url)
         result=PublicOverview(self.store,HTTP()).fetch_detail('100')
         self.assertEqual([row['id'] for row in result['characters'][0]['actors']],[10])
+
+    def test_detail_related_bangumi_does_not_leak_bangumi_cover_when_unmatched(self):
+        rows=[{'id':999,'name_cn':'纯Bangumi关联','relation':'续集',
+               'images':{'large':'https://lain.bgm.tv/pic/cover/l/aa/bb/999.jpg'}}]
+        related=self.catalog.detail_related(rows,'relation',namespace='bangumi')
+        self.assertEqual(len(related),1)
+        self.assertEqual(related[0]['poster_url'],'')
+        self.assertEqual(related[0]['poster_candidates'],[])
+
+    def test_select_artwork_extracts_textless_and_japanese_portrait_posters(self):
+        from mikan115.metadata import Metadata
+        art=Metadata.select_artwork({
+            'posters':[
+                {'file_path':'/en.jpg','width':500,'height':750,'iso_639_1':'en','vote_average':9},
+                {'file_path':'/blank.jpg','width':500,'height':750,'iso_639_1':None,'vote_average':5},
+                {'file_path':'/jp.jpg','width':500,'height':750,'iso_639_1':'ja','vote_average':6},
+                {'file_path':'/wide.jpg','width':1280,'height':720,'iso_639_1':None,'vote_average':8},
+            ],
+            'backdrops':[],'logos':[],
+        })
+        self.assertEqual(art['textless_posters'],['https://image.tmdb.org/t/p/w500/blank.jpg'])
+        self.assertEqual(art['ja_posters'],['https://image.tmdb.org/t/p/w500/jp.jpg'])
+
+    def test_artwork_cache_index_stays_consistent_after_store_and_clear(self):
+        from mikan115.artwork_cache import ArtworkCache
+        class StubHTTP:
+            def open(self,method,url,headers=None):
+                class Resp:
+                    def __enter__(self):return self
+                    def __exit__(self,*a):return False
+                    class headers:
+                        @staticmethod
+                        def get_content_type():return 'image/png'
+                    def read(self,n):return b'\x89PNG\r\n\x1a\n' + b'\x00'*32
+                return Resp()
+        cache=ArtworkCache(self.store,root=self.root/'art',http=StubHTTP(),max_bytes=1024*1024)
+        try:
+            cache._validate_body=lambda b,m:'image/png'
+            cache.store_candidate('tv:77:s2','poster','https://image.tmdb.org/t/p/w500/clean.jpg')
+            url=cache.candidate_url('tv:77:s2','poster','https://image.tmdb.org/t/p/w500/clean.jpg')
+            self.assertTrue(url.startswith('/api/artwork/'))
+            cache.clear('poster')
+            self.assertEqual(cache.candidate_url('tv:77:s2','poster','https://image.tmdb.org/t/p/w500/clean.jpg'),'')
+        finally:
+            cache.close()
 
 
 if __name__=='__main__':unittest.main()
