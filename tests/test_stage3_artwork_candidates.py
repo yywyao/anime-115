@@ -29,10 +29,13 @@ class CandidateProjection(unittest.TestCase):
     def test_order_prefers_tmdb_textless_then_japanese_then_season_without_bangumi_or_mikan(self):
         self.catalog.public_tmdb_data('tv','77')
         self.catalog._public_season_posters={'77:2':'/season.jpg'}
-        self.store.cache_set('tmdb:artwork:v1:tv:77',{'textless_posters':['/textless.jpg'],'ja_posters':['/gallery-ja.jpg']})
+        self.store.cache_set('tmdb:artwork:v1:tv:77',{'textless_posters':['/series-textless.jpg'],'ja_posters':['/series-ja.jpg']})
+        self.store.cache_set('tmdb:v3:tv:77:2',{'season_artwork':{
+            'textless_posters':['/textless.jpg'],'ja_posters':['/gallery-ja.jpg']}})
         cover='https://lain.bgm.tv/pic/cover/l/ab/cd/100.jpg'
         self.store.cache_set('bangumi:poster:100',cover,-1)
-        value=self.catalog.home_presentation({**self.work,'mikan_poster_url':'https://mikanani.me/wrong.jpg'})
+        value=self.catalog.home_presentation({**self.work,'mikan_poster_url':'https://mikanani.me/wrong.jpg',
+                                              'poster_url':'https://image.tmdb.org/t/p/w500/series-ja.jpg'})
         self.assertEqual(value['poster_candidates'],[
             'https://image.tmdb.org/t/p/w500/textless.jpg',
             'https://image.tmdb.org/t/p/w500/japanese.jpg',
@@ -72,19 +75,73 @@ class CandidateProjection(unittest.TestCase):
         row=PublicOverview.episode_rows([{'id':200,'sort':13,'type':0}])[0]
         self.assertEqual((row['bangumi_episode_id'],row['bangumi_episode_number']),(200,13))
 
-    def test_backdrop_chain_keeps_later_exact_images_and_falls_back_to_series(self):
+    def test_single_season_backdrop_chain_keeps_exact_and_series_images(self):
         self.catalog.public_tmdb_data('tv','77')
-        self.catalog._public_tmdb={('tv','77'):{'number_of_seasons':2,'backdrop_url':'/series.jpg'}}
+        self.catalog._public_tmdb={('tv','77'):{'number_of_seasons':1,'backdrop_url':'/series.jpg'}}
         self.store.cache_set('tmdb:artwork:v1:tv:77',{'backdrops':['/series-gallery.jpg'],'normal_backdrops':['/normal.jpg']})
         first={**self.work,'tmdb_season':1,'tmdb_mapping':{**self.work['tmdb_mapping'],'season':1},
                'backdrop_url':'/series.jpg','detail_artwork':{'backdrops':['/exact-a.jpg','/exact-b.jpg']}}
         result=self.catalog.browse_backdrop_candidates(first)
-        self.assertEqual(result[:3],['https://image.tmdb.org/t/p/w1280/series.jpg',
-                                     'https://image.tmdb.org/t/p/w1280/exact-a.jpg',
-                                     'https://image.tmdb.org/t/p/w1280/exact-b.jpg'])
-        self.assertIn('https://image.tmdb.org/t/p/w1280/series-gallery.jpg',result)
-        self.assertIn('https://image.tmdb.org/t/p/w1280/normal.jpg',result)
+        self.assertEqual(result,[
+            'https://image.tmdb.org/t/p/w1280/series-gallery.jpg',
+            'https://image.tmdb.org/t/p/w1280/series.jpg',
+            'https://image.tmdb.org/t/p/w1280/exact-a.jpg',
+            'https://image.tmdb.org/t/p/w1280/exact-b.jpg',
+            'https://image.tmdb.org/t/p/w1280/normal.jpg',
+        ])
         self.assertEqual(self.catalog.browse_backdrop_candidates({**first,'tmdb_link_conflict':True}),[])
+
+    def test_multi_season_backdrop_uses_only_the_exact_scope(self):
+        self.catalog.public_tmdb_data('tv','77')
+        self.catalog._public_tmdb={('tv','77'):{'number_of_seasons':2,'backdrop_path':'/series.jpg',
+            'seasons':[{'season_number':1,'backdrop_path':'/season-one.jpg'},
+                       {'season_number':2,'backdrop_path':'/season-two.jpg'}]}}
+        self.store.cache_set('tmdb:artwork:v1:tv:77',{'backdrops':['/series-gallery.jpg']})
+        self.store.cache_set('tmdb:v3:tv:77:2',{'season_artwork':{'backdrops':['/two-gallery.jpg']}})
+        work={**self.work,'backdrop_url':'/series.jpg','detail_artwork':{'backdrops':['/series-gallery.jpg']}}
+        expected=['https://image.tmdb.org/t/p/w1280/two-gallery.jpg','https://image.tmdb.org/t/p/w1280/season-two.jpg']
+        self.assertEqual(self.catalog.browse_backdrop_candidates(work),expected)
+        self.assertEqual(self.catalog.detail_artwork(work)['detail_artwork']['backdrops'],expected)
+        self.assertEqual(self.catalog.browse_backdrop_candidates({**work,'backdrop_url':'/season-one.jpg'}),expected)
+        work_only={**work,'backdrop_url':'/unscoped-legacy.jpg','poster_url':'/unscoped-legacy-poster.jpg'}
+        self.assertEqual(self.catalog.browse_backdrop_candidates(work_only,{}),
+                         ['https://image.tmdb.org/t/p/w1280/season-two.jpg'])
+        self.assertNotIn('https://image.tmdb.org/t/p/w500/unscoped-legacy-poster.jpg',
+                         self.catalog.home_presentation(work_only)['poster_candidates'])
+        special={**work,'tmdb_mapping':{**work['tmdb_mapping'],'status':'episode_scope','episode':1}}
+        self.assertEqual(self.catalog.browse_backdrop_candidates(special),[])
+        self.assertEqual(self.catalog.home_presentation(special)['poster_candidates'],[])
+
+    def test_admin_cannot_discover_a_backdrop_from_an_unscoped_work_field(self):
+        self.catalog.local_work=lambda _:{**self.work,'backdrop_url':'/unscoped.jpg'}
+        self.assertEqual(self.catalog.discover_artwork_candidates('second','backdrop')['candidates'],[])
+
+    def test_absent_stills_do_not_keep_refetching_a_fresh_season(self):
+        scope=('tv','77',2,None)
+        key='tmdb:v3:tv:77:2'
+        self.store.cache_set(key,{'episodes':[{'episode_number':1}]})
+        calls=[]
+        def refresh(*args):
+            calls.append(args)
+            return {'episodes':[{'episode_number':1}],'season_artwork':{}}
+        self.catalog.metadata.title=refresh
+        self.catalog.pending_refresh=lambda _,handler:handler() is None
+        self.assertTrue(self.catalog.queue_tmdb_title(scope))
+        self.assertFalse(self.catalog.queue_tmdb_title(scope))
+        self.assertEqual(calls,[('tv','77',2)])
+
+    def test_episode_page_exposes_missing_rows_and_stays_within_known_total(self):
+        self.catalog.local_work=lambda _ : {**self.work,'episodes':[{'episode_number':1,'season_number':2}]}
+        self.catalog.public_overview.should_fetch_episode_page=lambda *args,**kwargs:False
+        self.store.cache_set('bangumi:episodes-total:v1:100',3)
+        missing=self.catalog.work_episodes('second',page=2,page_size=2)
+        self.assertEqual((missing['total'],missing['episodes'],missing['incomplete']),(3,[],True))
+
+        episodes=[{'id':100+number,'episode_number':number} for number in range(1,5)]
+        self.store.cache_set('bangumi:episodes:100:0:4',{'id':'100','total':4,'episodes':episodes})
+        page=self.catalog.work_episodes('second',page=1,page_size=4)
+        self.assertEqual([row['episode_number'] for row in page['episodes']],[1,2,3])
+        self.assertEqual((page['total'],page['has_more'],page['incomplete']),(3,False,False))
 
     def test_public_overview_fetch_does_not_poison_detail_fetched(self):
         class HTTP:
@@ -109,6 +166,7 @@ class CandidateProjection(unittest.TestCase):
 
     def test_tv_series_with_legacy_episode_scope_keeps_full_season_artwork(self):
         self.catalog.public_tmdb_data('tv','77')
+        self.catalog._public_tmdb={('tv','77'):{'number_of_seasons':1}}
         self.catalog._public_season_posters={'77:1':'/s1.jpg'}
         self.store.cache_set('tmdb:artwork:v1:tv:77',{'backdrops':['/bg.jpg']})
         tv_work={'id':'tv-1','title':'测试新番','format':'TV','tmdb_id':77,'tmdb_season':1,

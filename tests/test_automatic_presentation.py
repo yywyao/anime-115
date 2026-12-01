@@ -78,7 +78,8 @@ class AutomaticPresentation(unittest.TestCase):
         (root/'seed/tmdb-japanese-logos.json').write_text('{"tv:77":["/verified.png"]}',encoding='utf-8')
         with contextlib.closing(sqlite3.connect(self.catalog.seed)) as db:
             db.execute('CREATE TABLE provider_metadata(provider,external_id,payload)')
-            payload={'tmdb_id':77,'media_type':'tv','backdrop_url':'https://image.tmdb.org/t/p/original/cached.jpg'}
+            payload={'tmdb_id':77,'media_type':'tv','number_of_seasons':1,
+                     'backdrop_url':'https://image.tmdb.org/t/p/original/cached.jpg'}
             db.execute('INSERT INTO provider_metadata VALUES(?,?,?)',('TMDB','77',json.dumps(payload)))
             db.commit()
         self.store.cache_set('tmdb:artwork:v1:tv:77',{'backdrops':[],'logos':[]},60)

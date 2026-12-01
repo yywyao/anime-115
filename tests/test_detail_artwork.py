@@ -90,6 +90,7 @@ class ArtworkCatalog(unittest.TestCase):
         self.catalog._logo_scopes={'tv:77':{'generic':['https://image.tmdb.org/t/p/original/old.png']}}
         key='tmdb:artwork:v1:tv:77';old={'backdrops':['https://image.tmdb.org/t/p/w1280/old.jpg'],'logos':['https://image.tmdb.org/t/p/original/old.png'],'logo_language':'ja'}
         self.store.cache_set(key,old,-1);self.store.set_setting('tmdb_credentials',self.store.encrypt('synthetic'))
+        self.store.cache_set('tmdb:v3:tv:77:2',{'season_artwork':{'backdrops':old['backdrops']}},-1)
         entered=threading.Event();release=threading.Event();calls=[]
         def fail(*args):
             calls.append(args);entered.set();release.wait(2);raise RuntimeError('artificial upstream failure')
@@ -107,6 +108,7 @@ class ArtworkCatalog(unittest.TestCase):
         self.catalog._logo_scopes={'tv:77':{'seasons':{'2':['https://image.tmdb.org/t/p/original/new.png']}}}
         gallery={'backdrops':['https://image.tmdb.org/t/p/w1280/new.jpg'],'logos':['https://image.tmdb.org/t/p/original/new.png'],'logo_language':'ja'}
         self.store.cache_set('tmdb:artwork:v1:tv:77',gallery,60)
+        self.store.cache_set('tmdb:v3:tv:77:2',{'season_artwork':{'backdrops':gallery['backdrops']}},60)
         result=self.catalog.detail_artwork(self.base)
         self.assertEqual(result['detail_artwork']['backdrops'],gallery['backdrops'])
         self.assertEqual(result['defaultSeason'],2);self.assertEqual(result['ratings'],self.base['ratings'])
@@ -134,6 +136,7 @@ class ArtworkCatalog(unittest.TestCase):
     def test_unreviewed_multi_season_logo_is_not_guessed_from_gallery_ranking(self):
         self.catalog._logo_scopes={}
         self.store.cache_set('tmdb:artwork:v1:tv:77',{'logos':['https://image.tmdb.org/t/p/original/random-season.png'],'logo_language':'ja'},60)
+        self.store.cache_set('tmdb:v3:tv:77:2',{'backdrop_path':'/confirmed-season-two.jpg'},60)
         self.assertEqual(self.catalog.detail_artwork(self.base)['detail_artwork']['logos'],[])
         self.assertTrue(self.catalog.detail_artwork(self.base)['detail_artwork']['backdrops'])
 

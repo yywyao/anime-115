@@ -222,7 +222,8 @@ class Metadata:
             result['overview_zh']=self.chinese_overview(details)
             result['year']=int((details.get('air_date') or '0')[:4] or 0) or None
             return result
-        details=self.call(path,{'language':'zh-CN','append_to_response':'translations'})
+        details=self.call(path,{'language':'zh-CN','append_to_response':'translations,images',
+                                'include_image_language':'ja,null'})
         if details.get('season_number',selected)!=selected:
             raise ProviderError('TMDB_ID_MISMATCH','TMDB 季号不一致，请重试')
         result['seasons']=[{'season_number':selected,'name':details.get('name') or f'第 {selected} 季',
@@ -232,6 +233,7 @@ class Metadata:
         result['season_episode_count']=known[selected].get('episode_count')
         result['tmdbTitle']=self.display_title(series_title,selected,details.get('name'))
         result['poster_url']=self.image(details.get('poster_path'))
+        result['season_artwork']=self.select_artwork({'images':details.get('images') or {}})
         result['overview']=details.get('overview') or ''
         result['overview_zh']=self.chinese_overview(details)
         if not result['overview_zh'] and selected==1 and {n for n in known if n>0}=={1}:
