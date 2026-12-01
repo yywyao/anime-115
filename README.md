@@ -24,12 +24,15 @@ Anime115 brings anime discovery, multi-source RSS subscriptions, cloud transfers
 
 ## Project Goals and Roadmap
 
-Anime115 aims to become a self-hosted media management platform tailored to Chinese-speaking anime enthusiasts, bringing discovery, personal collections, automated subscriptions, cloud storage and media libraries together while keeping deployment straightforward, data under user control and resource consumption manageable.
+Anime115 aims to become a self-hosted media management platform tailored to Chinese-speaking anime enthusiasts, bringing discovery, cross-platform personal collections, automated subscriptions, multi-provider cloud storage and media libraries together while keeping deployment straightforward, data under user control and resource consumption manageable.
 
 The following work is planned or in development. These features have not all been merged into the public default branch or validated in production.
 
 - [ ] **Account system:** extend the existing local account system with improved account management, permissions and personal settings.
 - [ ] **Bangumi integration:** personal access token binding, collection and tracking synchronization, improved Chinese metadata and rating displays.
+- [ ] **Multi-platform account integration:** add AniList and MyAnimeList (MAL) authentication and account linking alongside Bangumi, allowing users to connect multiple external accounts to a single local account.
+- [ ] **Cross-platform synchronization:** synchronize anime collections, watchlists, tracking status and episode progress across connected Bangumi, AniList and MyAnimeList accounts, with configurable synchronization preferences and conflict handling.
+- [ ] **Multi-cloud storage:** extend support beyond 115 Cloud to additional cloud storage providers through a modular integration layer, with provider-specific authentication, storage management and compatible media library workflows.
 - [ ] **Web interface:** refine the home page hero, background gradients, title details, release selection, responsive interactions and visual consistency.
 - [ ] **Release selection:** improve multi-source aggregation, especially Mikan Project and Anime Garden, with filtering, selection, cloud transfers, VPS downloads and STRM ingestion.
 - [ ] **Metadata and artwork:** improve season/episode mapping, episode thumbnails, season-specific posters and backdrops; evaluate AniList as a supplementary artwork source.
