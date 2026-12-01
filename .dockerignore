@@ -4,6 +4,9 @@
 data
 runtime
 source-reference
+work
+outputs
+verification
 **/secret.key
 **/*.pem
 **/*.key
