@@ -2,7 +2,6 @@
 // and media entry card composition (GPL-3.0), adapted 2026-11-30.
 import React from "react"
 import { SeaLink } from "@/components/shared/sea-link"
-import { SeaImage } from "@/components/shared/sea-image"
 import { Button, IconButton } from "@/components/ui/button"
 import { Carousel, CarouselContent, CarouselDotButtons, CarouselItem } from "@/components/ui/carousel"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -10,6 +9,7 @@ import { LuPencil, LuPlus } from "react-icons/lu"
 import { RiSignalTowerLine } from "react-icons/ri"
 import { type BrowseWork } from "../browse-data"
 import { BangumiScore } from "../bangumi-score"
+import { ArtworkImage } from "../artwork"
 import { CollectionEditor, useCollectionEntry, useLocalUser } from "../collection/collections"
 import { standardGenres } from "../catalogue-genres.js"
 import { MediaEntryCardContainer } from "../media/media-entry-card-components"
@@ -38,7 +38,7 @@ export function MediaEntryCard({ work, priority = false, airingProgress = false,
                     aria-label={`已播 ${work.airedEpisodes} 集`}>{work.airedEpisodes}{work.totalEpisodes ? ' / ' + work.totalEpisodes : ' 集'}</span>
                     : work.status === "RELEASING" && <span className="absolute top-2 right-1.5 rounded-full bg-brand-500 text-white px-3 py-1.5 text-sm" aria-label="播出中"><RiSignalTowerLine aria-hidden="true" /></span>)}
                 {interested && <div className="pointer-events-none absolute inset-0 hidden bg-[--paper] text-white md:block">
-                    {work.backdrop && <SeaImage fill src={work.backdrop} alt="" className="object-cover" />}
+                    <ArtworkImage fill candidates={[work.backdropCandidates, work.backdrop]} alt="" className="object-cover" />
                     <div className="absolute inset-0 bg-gradient-to-t from-black via-black/65 to-black/20" />
                     <div className="absolute inset-x-0 bottom-11 space-y-1 px-3">
                         <p className="line-clamp-2 text-sm font-semibold">{work.title}</p>

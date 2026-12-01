@@ -66,3 +66,11 @@ test('overlapping releases count each episode once and separate each destination
   assert.equal(resourceInventoryState(pack,inventory,'vps'),'pending');
   assert.equal(resourceInventoryState(single,inventory,'strm'),'');
 });
+
+test('scoped inventory uses verified local episode numbers instead of raw release numbers',()=>{
+  const mapped={release:{episodes:[13,14]},inventory_episodes:[1,2]};
+  const inventory={owned:{cloud:[1,2]},pending:{cloud:[]}};
+  assert.equal(resourceInventoryState(mapped,inventory,'cloud'),'owned');
+  assert.equal(selectedEpisodes([mapped]),2);
+  assert.equal(resourceInventoryState({...mapped,inventory_episodes:[]},inventory,'cloud'),'');
+});

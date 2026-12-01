@@ -1,6 +1,6 @@
 // Seanime v3.10.5 schedule/_components/schedule-calendar.tsx, GPL-3.0.
 // Anime115 adaptation 2026-11-30, connected to its dated episode catalogue.
-import { SeaImage } from '@/components/shared/sea-image'
+import { ArtworkImage } from '../artwork'
 import { SeaLink } from '@/components/shared/sea-link'
 import { Button, IconButton } from '@/components/ui/button'
 import { cn } from '@/components/ui/core/styling'
@@ -13,7 +13,7 @@ import { AiOutlineArrowLeft, AiOutlineArrowRight } from 'react-icons/ai'
 import { BiCog } from 'react-icons/bi'
 import { api } from '../api.js'
 
-type Event = { work_id: string; title: string; date: string; time: string | null; episode: number | null; background?: string; upcoming: boolean }
+type Event = { work_id: string; title: string; date: string; time: string | null; episode: number | null; background?: string; backdrop_candidates?: string[]; upcoming: boolean }
 type CalendarData = { month: string; timezone: string; today: string; events: Event[] }
 type View = 'all' | 'collection' | 'following'
 type Day = { date: string; current: boolean; events: Event[] }
@@ -51,8 +51,8 @@ function CalendarEvent({ item, compact }: { item: Event; compact?: boolean }) {
         'relative isolate block overflow-hidden rounded-[--radius] border bg-[--paper] transition-colors hover:bg-[--subtle]/30 focus-visible:ring-2 focus-visible:ring-[--brand]',
         compact ? 'px-2 py-1.5 text-xs' : 'min-h-14 px-3 py-2 text-sm',
     )}>
-        {item.background && <>
-            <SeaImage src={item.background} alt="" fill loading="lazy" className="-z-20 object-cover opacity-40" />
+        {(item.background || item.backdrop_candidates?.length) && <>
+            <ArtworkImage candidates={[item.backdrop_candidates, item.background]} alt="" fill loading="lazy" className="-z-20 object-cover opacity-40" />
             <span className="absolute inset-0 -z-10 bg-gradient-to-r from-[--paper] via-[--paper]/75 to-[--paper]/30" />
         </>}
         <span className={cn('block font-semibold', compact && 'truncate')} title={item.title}>{item.title}</span>

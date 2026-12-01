@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { api } from './api.js'
 import { browseGenres } from './catalogue-genres.js'
+import { artworkCandidates, artworkPlaceholder } from './artwork'
 export { browseGenres, genreLabel } from './catalogue-genres.js'
 
 export type WorkRecord = {
@@ -14,11 +15,14 @@ export type WorkRecord = {
     homeTitle?: string
     homePoster?: string
     homePosterFallback?: string
+    poster_candidates?: string[]
+    backdrop_candidates?: string[]
     textlessPoster?: string
     textlessBackdrop?: string
     textlessPosterState?: { verified?: boolean; placeholder?: boolean; reason?: string }
     textlessBackdropState?: { verified?: boolean; placeholder?: boolean; reason?: string }
     poster_url?: string
+    mikan_poster_url?: string
     image?: string
     overviewZh?: string
     backdrop_url?: string
@@ -44,8 +48,10 @@ export type BrowseWork = {
     chineseTitle?: string
     poster?: string
     posterFallback?: string
+    posterCandidates?: string[]
     posterState?: WorkRecord['textlessPosterState']
     backdrop?: string
+    backdropCandidates?: string[]
     overview?: string
     genres: string[]
     score?: number
@@ -119,34 +125,25 @@ export const statusLabel = (status?: string) => status ? statusNames[status] : u
 const validDate = (value?: string) => /^\d{4}-\d{2}-\d{2}$/.test(value || '') && Number.isFinite(Date.parse(value!)) ? value : undefined
 const positiveNumber = (value?: number) => typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined
 
-function artwork(value?: string) {
-    return typeof value === 'string' && /^(https:\/\/|\/(?!\/))/.test(value) ? value : undefined
-}
-
-const neutralArtwork = '/artwork-placeholder.svg'
-
 export function mapWork(work: WorkRecord): BrowseWork | null {
     const title = work.homeTitle || work.title
     if (!work.id || !title) return null
     const ratings = Object.fromEntries((Object.keys(ratingSources) as RatingSource[])
         .map(key => [key, sourceScore(work.ratings, key)] as const).filter(([, value]) => value !== undefined))
     const scoreSource = (Object.keys(ratingSources) as RatingSource[]).find(key => ratings[key] !== undefined)
-    const hasVerifiedProjection = Object.prototype.hasOwnProperty.call(work, 'textlessPoster')
-    const images = hasVerifiedProjection
-        ? [artwork(work.textlessPoster) || neutralArtwork]
-        : [...new Set([work.homePoster, work.homePosterFallback, work.poster_url, work.image].map(artwork).filter(Boolean))]
-    const backdrop = hasVerifiedProjection
-        ? artwork(work.textlessBackdrop)
-        : artwork(work.detail_artwork?.backdrops?.[0] || work.backdrop_url)
+    const images = artworkCandidates(work.poster_candidates, work.textlessPoster, work.homePoster, work.homePosterFallback)
+    const backdrops = artworkCandidates(work.backdrop_candidates, work.textlessBackdrop, work.detail_artwork?.backdrops)
     return {
         id: String(work.id),
         bangumiId: String(work.provider_ids?.bangumi || work.bangumi_id || '') || undefined,
         tmdbId: String(work.tmdb_id || work.provider_ids?.tmdb || '') || undefined,
         title, chineseTitle: work.title_zh,
-        poster: images[0],
+        poster: images[0] || artworkPlaceholder,
         posterFallback: images[1],
+        posterCandidates: images,
         posterState: work.textlessPosterState,
-        backdrop,
+        backdrop: backdrops[0],
+        backdropCandidates: backdrops,
         overview: work.overviewZh,
         genres: browseGenres(work.genres),
         scoreSource,
@@ -218,7 +215,7 @@ export function useBrowseData(userId?: number, selection?: { year: number; seaso
     const provider = inSeasonBangumi.length >= 3 ? 'bangumi_collections' : 'tmdb'
     const popular = (provider === 'tmdb' ? seasonal.filter(work => popularity(work, provider) > 0) : inSeasonBangumi)
         .sort((a, b) => popularity(b, provider) - popularity(a, provider)).slice(0, 24)
-    const hasCompleteArt = (work: BrowseWork) => Boolean(work.posterState?.verified && work.backdrop && work.overview && work.chineseTitle)
+    const hasCompleteArt = (work: BrowseWork) => Boolean((work.posterState?.verified || (work.poster && work.poster !== artworkPlaceholder)) && work.backdrop && work.overview && work.chineseTitle)
     const favourites = (a: BrowseWork, b: BrowseWork) =>
         popularity(b, provider) - popularity(a, provider) ||
         Number(b.status === 'RELEASING') - Number(a.status === 'RELEASING') ||
@@ -228,8 +225,9 @@ export function useBrowseData(userId?: number, selection?: { year: number; seaso
     const next = useSeason(quarter === 3 ? year + 1 : year, seasonNames[(quarter + 1) % 4], !selection && selected.isSuccess, false)
     const pastWorks = (previous.data?.works || []).map(mapWork).filter((work): work is BrowseWork => Boolean(work?.poster))
     const extra = pastWorks.filter(hasCompleteArt).sort(favourites)
+    const withBackdrop = seasonal.filter(work => work.backdrop && work.poster && work.poster !== artworkPlaceholder && work.chineseTitle).sort(favourites)
     const withMetadata = seasonal.filter(work => work.chineseTitle && work.overview).sort(favourites)
-    const lead = withMetadata.length ? withMetadata : [...seasonal].sort(favourites)
+    const lead = withBackdrop.length ? withBackdrop : withMetadata.length ? withMetadata : [...seasonal].sort(favourites)
     const featured = [...new Map([...complete, ...extra, ...lead].map(work => [work.id, work])).values()].slice(0, 12)
     const cutoff = new Date(Date.parse(today) - 14 * 86_400_000).toISOString().slice(0, 10)
     const recent = [...seasonal, ...pastWorks].filter(work => work.latestAirDate && work.latestAirDate >= cutoff && work.latestAirDate <= today)

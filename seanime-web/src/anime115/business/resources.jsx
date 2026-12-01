@@ -2,7 +2,7 @@
 // Anime115 adaptation for manual resource selection and acquisition.
 import React from 'react'
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
-import { SeaImage } from '@/components/shared/sea-image'
+import { ArtworkImage } from '../artwork'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -75,29 +75,36 @@ export function ResourceModal({work,close,initialDestination='cloud',initialEpis
     const [message,setMessage]=React.useState('')
     const [mobileFilters,setMobileFilters]=React.useState(false)
     const [refreshing,setRefreshing]=React.useState('')
+    const locked=Number.isInteger(initialEpisode)&&initialEpisode>0
+    const scope=locked?{episode:initialEpisode,
+        ...(Number.isInteger(episodeInfo?.season_number)?{season:episodeInfo.season_number}:{}),
+        ...(episodeInfo?.bangumi_episode_id?{episode_id:episodeInfo.bangumi_episode_id}:{})}:{}
     const user=useQuery({queryKey:['local-account'],enabled:false}).data?.user
     const subscriptions=useFollowing(user?.id||'anonymous')
     const invoker=React.useRef(document.activeElement)
     React.useEffect(()=>()=>queueMicrotask(()=>{if(invoker.current?.isConnected)invoker.current.focus()}),[])
-    const resourceKey=['resource-search',user?.id,ident,source,group,page,term]
-    const resourceParams=new URLSearchParams({work_id:ident,source,group,page:String(page),q:term})
+    const resourceKey=['resource-search',user?.id,ident,source,group,page,term,scope.episode,scope.season,scope.episode_id]
+    const resourceParams=new URLSearchParams({work_id:ident,source,group,page:String(page),q:term,...scope})
     const resource=useQuery({queryKey:resourceKey,staleTime:60000,placeholderData:keepPreviousData,retry:false,
         queryFn:({signal})=>lookup('/resource-search?'+resourceParams,{signal})})
-    const inventoryKey=['resource-inventory',user?.id,ident]
+    const inventoryKey=['resource-inventory',user?.id,ident,scope.episode,scope.season,scope.episode_id]
+    const inventoryParams=new URLSearchParams({work_id:ident,...scope})
     const inventory=useQuery({queryKey:inventoryKey,staleTime:25000,retry:false,enabled:!!user,
-        queryFn:({signal})=>lookup('/resource-inventory?work_id='+encodeURIComponent(ident),{signal})})
+        queryFn:({signal})=>lookup('/resource-inventory?'+inventoryParams,{signal})})
     const report=inventory.data
     const login=resource.error?.status===401 || inventory.error?.status===401
     const rows=resource.data?.items||[]
     function visible(values, pack, episodeNumber) {
         return rows.filter(item=>matchesRelease(item,item.release?.group_id||'',values)
             && (pack==='all'||Boolean(item.release?.batch)===(pack==='batch'))
-            && (!episodeNumber || item.release?.episodes?.includes(Number(episodeNumber))))
+            && (locked || !episodeNumber || item.release?.episodes?.includes(Number(episodeNumber))))
     }
     const items=visible(filters,packageType,episode)
     const compare=sorters[sort] || sorters.quality
     items.sort((a,b)=>(Number.isFinite(compare(b))?compare(b):-1)-(Number.isFinite(compare(a))?compare(a):-1))
-    const chosen=items.filter(item=>selected.has(releaseId(item)))
+    const selectable=item=>!item.episode_review_required&&Boolean(releaseId(item))
+    const selectableItems=items.filter(selectable)
+    const chosen=selectableItems.filter(item=>selected.has(releaseId(item)))
     const count=selectedEpisodes(chosen)
     const unknown=chosen.filter(item=>!resourceEpisodes(item).length).length
     const groups=new Map()
@@ -108,23 +115,23 @@ export function ResourceModal({work,close,initialDestination='cloud',initialEpis
     }
     const groupOptions=Object.fromEntries(rows.filter(item=>item.release?.group_id)
         .map(item=>[String(item.release.group_id),item.release.group||'未标注字幕组']))
-    const all=items.length>0 && chosen.length===items.length
+    const all=selectableItems.length>0 && chosen.length===selectableItems.length
     const changing=resource.isPlaceholderData||refreshing==='resources'||!!busy
     const title=displayTitle(work,'home')
 
     function clearSelection() {setSelected(new Set());setError('');setMessage('')}
-    const identity=items.map(releaseId).join(',')
-    React.useEffect(()=>{if(!resource.isPlaceholderData)setSelected(previous=>keepVisibleSelection(previous,items))},
+    const identity=selectableItems.map(releaseId).join(',')
+    React.useEffect(()=>{if(!resource.isPlaceholderData)setSelected(previous=>keepVisibleSelection(previous,selectableItems))},
         [identity,resource.isPlaceholderData])
 
     function applyFilter(values,pack,number) {
         setFilters(values);setPackageType(pack);setEpisode(number);setError('');setMessage('')
-        setSelected(previous=>keepVisibleSelection(previous,visible(values,pack,number)))
+        setSelected(previous=>keepVisibleSelection(previous,visible(values,pack,number).filter(selectable)))
     }
     function changeFilter(key,value) {applyFilter({...filters,[key]:value},packageType,episode)}
     function changeQuery(value) {setTerm(value);setPage(1);clearSelection()}
     function changeSource(value) {setSource(value);setGroup('');setPage(1);setFilters(previous=>({...previous,group_ids:[]}));clearSelection()}
-    function toggle(items) {setSelected(previous=>toggleGroupSelection(previous,items))}
+    function toggle(items) {setSelected(previous=>toggleGroupSelection(previous,items.filter(selectable)))}
     function actionable(item,target) {
         return !resourceInventoryState(item,report,target)
     }
@@ -133,7 +140,7 @@ export function ResourceModal({work,close,initialDestination='cloud',initialEpis
         const release_ids=chosen.map(releaseId).filter(Boolean)
         setError('');setMessage('');setBusy(destination)
         try {
-            const result=await post('/resource-acquisitions',{work_id:ident,provider:source,page,query:term,group,destination,release_ids})
+            const result=await post('/resource-acquisitions',{work_id:ident,provider:source,page,query:term,group,destination,release_ids,...scope})
             setSelected(new Set());setMessage(`已提交 ${result.tasks?.length||0} 项${result.skipped?.length?' · 已跳过 '+result.skipped.length+' 项':''}`)
             void client.invalidateQueries({queryKey:inventoryKey,exact:true})
             void client.invalidateQueries({queryKey:['catalogue','inventory']})
@@ -145,7 +152,7 @@ export function ResourceModal({work,close,initialDestination='cloud',initialEpis
             const key=kind==='resources'?resourceKey:inventoryKey
             await client.cancelQueries({queryKey:key,exact:true})
             const result=kind==='resources'?await lookup('/resource-search?'+resourceParams+'&refresh=1'):
-                await lookup('/resource-inventory',{method:'POST',body:JSON.stringify({work_id:ident})})
+                await lookup('/resource-inventory',{method:'POST',body:JSON.stringify({work_id:ident,...scope})})
             client.setQueryData(key,result)
         } catch(e) {setError(e.message)} finally {setRefreshing('')}
     }
@@ -181,7 +188,8 @@ export function ResourceModal({work,close,initialDestination='cloud',initialEpis
         <div className="grid min-h-0 flex-1 gap-4 overflow-y-auto overscroll-contain md:grid-cols-[minmax(215px,290px)_minmax(0,1fr)] md:overflow-hidden" data-torrent-search-drawer-content data-vaul-no-drag>
             <aside className="min-w-0 space-y-3 rounded-xl border p-3 md:overflow-y-auto" aria-label="搜索条件">
                 {!!episodeInfo&&<div className="relative aspect-video overflow-hidden rounded-lg bg-[--subtle]/30">
-                    {episodeInfo?.still_url ? <SeaImage alt="" src={episodeInfo.still_url} fill className="object-cover" /> : <LuFilm className="absolute left-1/2 top-1/2 size-6 -translate-x-1/2 -translate-y-1/2 text-[--muted]" aria-hidden />}
+                    <LuFilm className="absolute left-1/2 top-1/2 size-6 -translate-x-1/2 -translate-y-1/2 text-[--muted]" aria-hidden />
+                    <ArtworkImage candidates={[episodeInfo?.still_candidates, episodeInfo?.still_url, episodeInfo?.still]} alt="" fill className="object-cover" />
                 </div>}
                 {episodeInfo?.title_zh && <strong className="block text-sm">{episodeInfo.title_zh}</strong>}
                 {episodeInfo?.runtime&&<p className="text-xs text-[--muted]">{episodeInfo.runtime} 分钟</p>}
@@ -194,7 +202,7 @@ export function ResourceModal({work,close,initialDestination='cloud',initialEpis
                     <Filter label="字幕版本" selected={filters.versions} choices={subtitleVersions} change={value=>changeFilter('versions',value)} />
                     {Object.keys(groupOptions).length>0&&<Filter label="字幕组" selected={filters.group_ids} choices={groupOptions} change={value=>changeFilter('group_ids',value)} />}
                     <details className="space-y-2"><summary className="cursor-pointer text-sm">更多筛选</summary>
-                        <TextInput label="集数" type="number" min={1} max={9999} value={episode} onChange={event=>applyFilter(filters,packageType,event.target.value)} />
+                        <TextInput label="集数" type="number" min={1} max={9999} value={episode} disabled={locked} onChange={event=>applyFilter(filters,packageType,event.target.value)} />
                         <Select label="合集" value={packageType} options={options({all:'不限',batch:'仅合集',single:'仅单集'})} onValueChange={value=>applyFilter(filters,value,episode)} />
                         <Filter label="编码" selected={filters.codecs} choices={codecs} change={value=>changeFilter('codecs',value)} />
                         <Filter label="字幕类型" selected={filters.subtitle_modes} choices={subtitleModes} change={value=>changeFilter('subtitle_modes',value)} />
@@ -215,7 +223,7 @@ export function ResourceModal({work,close,initialDestination='cloud',initialEpis
             <section className="min-w-0 space-y-3 md:overflow-y-auto md:overscroll-contain" aria-label="搜索结果">
                 <div className="flex flex-wrap items-center gap-2">
                     <strong>{items.length} 项 · 第 {page} 页</strong>
-                    <Button size="sm" intent="gray-outline" aria-pressed={all} disabled={!items.length||changing} onClick={()=>toggle(items)}>{all?'取消全选':'全选本页'}</Button>
+                    <Button size="sm" intent="gray-outline" aria-pressed={all} disabled={!selectableItems.length||changing} onClick={()=>toggle(items)}>{all?'取消全选':'全选本页'}</Button>
                     <Select aria-label="排序" value={sort} options={options({quality:'质量',...(items.some(item=>item.seeders!==undefined)?{seeders:'做种人数'}:{}),size:'大小',date:'日期',resolution:'分辨率'})} onValueChange={setSort} />
                     <Button size="sm" intent="gray-basic" loading={refreshing==='resources'} disabled={!!refreshing||!!busy} onClick={()=>refresh('resources')}>刷新资源</Button>
                 </div>
@@ -234,12 +242,13 @@ export function ResourceModal({work,close,initialDestination='cloud',initialEpis
                 {Object.entries(resource.data?.status||{}).map(([provider,status])=><p key={provider} className="text-xs text-[--muted]">{providers[provider]} · {status}</p>)}
                 <div className="space-y-4" data-resource-results>
                     {[...groups.values()].map(resultGroup=>{
-                        const allGroup=resultGroup.items.every(item=>selected.has(releaseId(item)))
+                        const groupSelectable=resultGroup.items.filter(selectable)
+                        const allGroup=groupSelectable.length>0&&groupSelectable.every(item=>selected.has(releaseId(item)))
                         const rule=followTarget(resultGroup)
                         return <section key={resultGroup.id} className="space-y-2" aria-label={resultGroup.name} data-resource-group={resultGroup.id}>
                             <div className="flex flex-wrap items-center gap-2">
                                 <h3 className="mr-auto break-words text-sm font-semibold">{resultGroup.name}</h3>
-                                <Button size="xs" intent="gray-outline" aria-pressed={allGroup} disabled={changing}
+                                <Button size="xs" intent="gray-outline" aria-pressed={allGroup} disabled={changing||!groupSelectable.length}
                                     onClick={()=>toggle(resultGroup.items)}>{allGroup?'取消此组':'全选此组'}</Button>
                                 {resultGroup.id&&<Button size="xs" intent="gray-basic" onClick={()=>setFollow(rule)}>{rule.existing?'管理追番':'追番此组'}</Button>}
                             </div>
@@ -247,11 +256,12 @@ export function ResourceModal({work,close,initialDestination='cloud',initialEpis
                                 const id=releaseId(item)
                                 return <Card className="p-0" key={id}>
                                     <label className="flex min-w-0 cursor-pointer items-start gap-3 p-3">
-                                        <input type="checkbox" className="mt-1 size-4 shrink-0" aria-label={'选择 '+item.title} checked={selected.has(id)}
-                                            disabled={changing} onChange={()=>toggle([item])} />
+                                        <input type="checkbox" className="mt-1 size-4 shrink-0" aria-label={'选择 '+item.title} checked={selectable(item)&&selected.has(id)}
+                                            disabled={changing||!selectable(item)} onChange={()=>toggle([item])} />
                                         <span className="min-w-0 flex-1 space-y-1"><strong className="block break-words text-sm">{item.title}</strong><ReleaseInfo release={item.release} />
                                             <span className="flex flex-wrap gap-2 text-xs text-[--muted]">
                                                 {(item.sources||[]).map(name=><Badge key={name} size="sm" intent="gray">{providers[name]}</Badge>)}
+                                                {item.episode_review_required&&<Badge size="sm" intent="gray">集号待核对</Badge>}
                                                 {item===items[0]&&sort==='quality'&&items.length>1&&item.quality_score>0&&<Badge size="sm" intent="gray">最高质量</Badge>}
                                                 {Number.isFinite(item.quality_score)&&<span>{item.quality_score} 分</span>}
                                                 {item.seeders!==undefined&&<span>{item.seeders} 做种</span>}<Size item={item} />

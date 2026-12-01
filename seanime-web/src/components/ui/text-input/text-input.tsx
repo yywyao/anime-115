@@ -56,7 +56,7 @@ export const TextInput = React.forwardRef<HTMLInputElement, TextInputProps>((pro
     const handleOnChange = React.useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
         onValueChange?.(e.target.value)
         onChange?.(e)
-    }, [])
+    }, [onValueChange, onChange])
 
     const togglePasswordVisibility = React.useCallback(() => {
         setShowPassword(prev => !prev)

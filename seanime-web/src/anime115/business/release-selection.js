@@ -55,7 +55,8 @@ export function keepVisibleSelection(selected, resources){
 }
 
 export function resourceEpisodes(resource){
-  return (resource.release?.episodes||[]).filter(number=>Number.isInteger(number)&&number>0&&number<=9999);
+  const episodes=Array.isArray(resource.inventory_episodes)?resource.inventory_episodes:(resource.release?.episodes||[]);
+  return episodes.filter(number=>Number.isInteger(number)&&number>0&&number<=9999);
 }
 
 export function selectedEpisodes(resources){

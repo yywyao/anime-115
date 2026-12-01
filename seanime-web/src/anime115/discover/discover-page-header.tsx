@@ -11,22 +11,21 @@ import React from "react"
 import { LuPause, LuPlay } from "react-icons/lu"
 import type { BrowseWork } from "../browse-data"
 import { BangumiScore } from "../bangumi-score"
+import { ArtworkImage, useArtwork } from "../artwork"
 
 const MotionImage = motion.create(SeaImage)
 const TRANSPARENT_SIDEBAR_BANNER_IMG_STYLE = "lg:w-[calc(100%_+_5rem)] lg:left-[-5rem]"
 export const mediaPath = (work: BrowseWork) => "/detail/" + encodeURIComponent(work.id)
 
 export function MediaPoster({ work, priority = false, className }: { work: BrowseWork; priority?: boolean; className?: string }) {
-    const [failed, setFailed] = React.useState<string[]>([])
-    const src = [work.poster, work.posterFallback].find(url => url && !failed.includes(url))
-    return src ? <SeaImage
-        src={src}
+    return <ArtworkImage
+        candidates={[work.posterCandidates, work.poster, work.posterFallback]}
+        fallback
         alt=""
         fill
         priority={priority}
         className={cn("object-cover object-center", className)}
-        onError={() => setFailed(previous => [...previous, src])}
-    /> : null
+    />
 }
 
 function HeaderCarouselDots({ items, currentIndex, setCurrentIndex, className }: {
@@ -53,6 +52,7 @@ function HeaderCarouselDots({ items, currentIndex, setCurrentIndex, className }:
 
 function BannerImage({ media }: { media: BrowseWork }) {
     const reduced = useReducedMotion()
+    const { src, fail } = useArtwork([media.backdropCandidates, media.backdrop])
     return (
         <div data-discover-page-header-banner-image className={cn(
             "h-[26rem] lg:h-[35rem] w-full flex-none object-cover object-center absolute top-0 bg-[--background] pointer-events-none",
@@ -61,8 +61,8 @@ function BannerImage({ media }: { media: BrowseWork }) {
             <div className="w-full z-[2] absolute bottom-[-10rem] h-[10rem] bg-gradient-to-b from-[--background] via-transparent via-100% to-transparent" />
             <div className="w-full absolute z-[2] top-0 h-[10rem] opacity-50 bg-gradient-to-b from-[--background] to-transparent" />
             <div className="w-full h-full absolute z-[1] overflow-hidden">
-                    {media.backdrop && <MotionImage key={media.id}
-                        src={media.backdrop} alt="" fill priority
+                    {src && <MotionImage key={media.id + src}
+                        src={src} alt="" fill priority onError={fail}
                         initial={{ opacity: reduced ? 1 : 0 }} animate={{ opacity: 1 }}
                         transition={{ duration: reduced ? 0 : 0.65 }}
                         className="object-cover object-center z-[1] transition-all duration-1000"

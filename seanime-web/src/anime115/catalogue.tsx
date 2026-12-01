@@ -1,7 +1,6 @@
 // Search layout adapted from Seanime v3.10.5 app/(main)/search/page.tsx
 // and _components/advanced-search-options.tsx (GPL-3.0), 2026-11-30.
 import { SeaLink } from '@/components/shared/sea-link'
-import { SeaImage } from '@/components/shared/sea-image'
 import { PageWrapper } from '@/components/shared/page-wrapper'
 import { AppLayoutGrid, AppLayoutStack } from '@/components/ui/app-layout'
 import { PageHeader } from '@/components/ui/page-header'
@@ -20,6 +19,7 @@ import { mapWork } from './browse-data'
 import { displayTitle, EmptyState, Notice, Skeleton } from './ui.jsx'
 import { MediaEntryCard } from './discover/discover-trending'
 import { MediaEntryCardContainer, MediaEntryCardTitleSection } from './media/media-entry-card-components'
+import { ArtworkImage } from './artwork'
 
 type Work = {
   id?: number | string; canonical_id?: string; mikan_id?: number | string
@@ -28,6 +28,7 @@ type Work = {
   format?: string; status?: string; tags?: string[]; popularity?: { bangumi_collections?: number; tmdb?: number }; tmdb_id?: number | string
   homePoster?: string; homePosterFallback?: string; mikan_poster_url?: string; poster_url?: string; image?: string
   textlessPoster?: string
+  poster_candidates?: string[]
   genres?: Array<string | { name: string }>; ratings?: Record<string, number>; rating_sources?: Record<string, number>
 }
 type Go = (path: string, options?: { replace?: boolean }) => void
@@ -35,23 +36,17 @@ type Go = (path: string, options?: { replace?: boolean }) => void
 const identity = (work: Work) => String(work.id || work.canonical_id || work.mikan_id || '')
 const unique = (items: Work[]) => [...new Map(items.filter(identity).map(item => [identity(item), item])).values()]
 const display = (work: Work) => displayTitle(work, 'home')
-const artwork = (url?: string) => typeof url === 'string' && /^(https:\/\/|\/(?!\/))/.test(url) ? url : undefined
-
 function Entry({ work, compact = false, eager = false }: {
   work: Work; compact?: boolean; eager?: boolean
 }) {
   const title = display(work)
-  const [failed, setFailed] = useState<string[]>([])
-  const strict = Object.prototype.hasOwnProperty.call(work, 'textlessPoster')
-  const image = (strict ? [work.textlessPoster, '/artwork-placeholder.svg'] : [work.homePoster, work.homePosterFallback, work.mikan_poster_url, work.poster_url, work.image])
-    .map(artwork).find(path => path && !failed.includes(path))
   return <MediaEntryCardContainer className={compact ? 'flex-row items-center gap-3' : ''}>
     <SeaLink href={'/detail/' + encodeURIComponent(identity(work))} aria-label={title}
       className={'relative focus-visible:ring-2 ring-[--brand] ' + (compact ? 'w-16 shrink-0' : 'w-full')}>
       <div data-media-entry-card-body className="media-entry-card__body aspect-[6/8] flex-none rounded-[--radius] object-cover object-center relative overflow-hidden isolate select-none bg-[--paper]">
-        {image && <SeaImage key={image} src={image} alt="" fill priority={eager} decoding="async"
-          className="object-cover object-center group-hover/media-entry-card:scale-110 transition-transform motion-reduce:transition-none"
-          onError={() => setFailed(previous => [...previous, image])} />}
+        <ArtworkImage candidates={[work.poster_candidates, work.textlessPoster, work.homePoster, work.homePosterFallback]}
+          fallback alt="" fill priority={eager} decoding="async"
+          className="object-cover object-center group-hover/media-entry-card:scale-110 transition-transform motion-reduce:transition-none" />
       </div>
     </SeaLink>
     <MediaEntryCardTitleSection title={title} year={compact ? work.year : undefined} />
@@ -182,7 +177,7 @@ export function Person({ id, go }: { id: string; go: Go }) {
   return <PageWrapper className="p-4 sm:p-8 space-y-3">
     <Button intent="gray-basic" onClick={() => go('/search')}>返回搜索</Button>
     {person.isPending && id ? <Skeleton /> : person.data?.result?.name ?
-      <><PageHeader title={person.data.result.name} />{artwork(person.data.result.profile_url) && <SeaImage src={person.data.result.profile_url} alt="" className="w-36 rounded-[--radius]" />}
+      <><PageHeader title={person.data.result.name} /><ArtworkImage candidates={[person.data.result.profile_candidates, person.data.result.profile_url]} alt="" className="w-36 rounded-[--radius]" />
         <p className="whitespace-pre-line">{person.data.result.biography}</p></> :
       <EmptyState title={person.error?.message || '暂无人物资料'} />}
   </PageWrapper>

@@ -10,15 +10,17 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { lazy, Suspense, useEffect, useState } from 'react'
 import { BiDotsVerticalRounded } from 'react-icons/bi'
 import { LuCalendar, LuExternalLink, LuFilm, LuPodcast } from 'react-icons/lu'
-import { browseGenres, mapWork, statusLabel, useSeason } from '../browse-data'
+import { browseGenres, mapWork, statusLabel, useSeason, type BrowseWork } from '../browse-data'
 import { BangumiScore } from '../bangumi-score'
 import { TextInput } from '@/components/ui/text-input'
 import { api, post } from '../api.js'
 import { displayTitle, EmptyState, Notice, Skeleton } from '../ui.jsx'
 import { MediaPageHeader, MediaPageHeaderDetailsContainer } from '../media/media-page-header-components'
 import { MediaEntryCardContainer, MediaEntryCardTitleSection } from '../media/media-entry-card-components'
+import { MediaEntryCard } from '../discover/discover-trending'
 import { CollectionEditor, stateName, useCollectionEntry } from '../collection/collections'
 import { MetadataEditor } from '../metadata-editor'
+import { ArtworkImage, useArtwork } from '../artwork'
 
 type RatingMap = Record<string, number>
 type Work = {
@@ -28,7 +30,7 @@ type Work = {
   external_links?: Record<string,string>
   title_original?: string; year?: number; overviewZh?: string; air_date?: string; first_air_date?: string
   homePoster?: string; homePosterFallback?: string; mikan_poster_url?: string; poster_url?: string
-  textlessPoster?: string; textlessBackdrop?: string
+  textlessPoster?: string; textlessBackdrop?: string; poster_candidates?: string[]; backdrop_candidates?: string[]; logo_candidates?: string[]
   textlessPosterState?: { verified?: boolean; placeholder?: boolean; reason?: string }
   detail_artwork?: { backdrops?: string[]; logos?: string[]; logo_language?: string }
   genres?: Array<string | { name: string }>; ratings?: RatingMap; rating_sources?: RatingMap
@@ -36,16 +38,17 @@ type Work = {
   status?: string; release_season?: string; defaultSeason?: number
   aired_episodes?: number; total_episodes?: number
   seasons?: Array<{ season_number: number; episode_count?: number }>
-  episodes?: Array<{ season_number?: number; episode_number?: number; name?: string; title?: string; title_zh?: string; air_date?: string; still_url?: string; still?: string; still_state?: string; overviewZh?: string; runtime?: number; duration?: number }>
+  episodes?: Array<{ season_number?: number; episode_number?: number; bangumi_episode_number?: number; bangumi_episode_id?: number | string; name?: string; title?: string; title_zh?: string; air_date?: string; still_candidates?: string[]; still_url?: string; still?: string; still_state?: string; overviewZh?: string; runtime?: number; duration?: number }>
   credits?: { cast?: Credit[]; crew?: Credit[] }
   characters?: Character[]
   relations?: Related[]
   recommendations?: Related[]
   production_companies?: Array<{ id?: number; name: string; logo_url?: string }>
 }
-type Credit = { id?: number; name: string; profile_url?: string; character?: string; job?: string; voice_actors?: Array<{ id?: number; name: string; profile_url?: string }> }
-type Character = { id?: number; name: string; role?: string; profile_url?: string; voice_actors?: Array<{ id?: number; name: string; profile_url?: string }> }
-type Related = { id?: string; provider_id?: string; title: string; relation?: string; poster_url?: string; textlessPoster?: string; year?: number }
+type Actor = { id?: number; name: string; profile_url?: string; profile_candidates?: string[] }
+type Credit = Actor & { character?: string; job?: string; voice_actors?: Actor[] }
+type Character = Actor & { role?: string; voice_actors?: Actor[] }
+type Related = { id?: string; provider_id?: string; bangumi_id?: string | null; title: string; relation?: string; poster_url?: string; textlessPoster?: string; homePoster?: string; homePosterFallback?: string; poster_candidates?: string[]; backdrop_candidates?: string[]; ratings?: RatingMap; genres?: string[]; status?: string | null; release_season?: string | null; year?: number; browseWork?: BrowseWork }
 type Episode = NonNullable<Work['episodes']>[number]
 type EpisodePage = { episodes?: Episode[]; page?: number; page_size?: number; total?: number | null; has_more?: boolean; season?: number | null; source?: string; refreshing?: boolean; incomplete?: boolean }
 type Destination = 'cloud' | 'vps' | 'strm'
@@ -54,64 +57,63 @@ type Inventory = { verified?: boolean; expected_episodes?: number[]; aired_episo
 const Resources = lazy(() => import('../business/resources.jsx').then(module => ({ default: module.ResourceModal })))
 const Follow = lazy(() => import('../business/follow-dialog.jsx').then(module => ({ default: module.FollowModal })))
 
-const validImage = (url: unknown): url is string => typeof url === 'string' && /^(https:\/\/|\/(?!\/))/.test(url)
 const titleOf = (work: Work) => displayTitle(work, 'home') || work.title || work.title_original || '未命名作品'
 
 function Cover({ work }: { work: Work }) {
-  const [failed, setFailed] = useState<string[]>([])
-  const strict = Object.prototype.hasOwnProperty.call(work, 'textlessPoster')
-  const cover = (strict ? [work.textlessPoster, '/artwork-placeholder.svg'] : [work.homePoster, work.homePosterFallback, work.mikan_poster_url, work.poster_url])
-    .find(image => validImage(image) && !failed.includes(image))
-  return cover ? <SeaImage data-media-page-header-entry-details-cover-image src={cover} alt="" fill priority className="object-cover object-center" onError={() => setFailed(previous => [...previous, cover])} /> : null
+  return <ArtworkImage data-media-page-header-entry-details-cover-image candidates={[work.poster_candidates, work.textlessPoster, work.homePoster, work.homePosterFallback]} fallback alt="" fill priority className="object-cover object-center" />
 }
 
 function VoiceActors({ actors }: { actors?: Character['voice_actors'] }) {
   if (!actors?.length) return null
-  const names = actors.map(actor => actor.name).join('、')
-  if (actors.length <= 2) return <small className="block text-[--muted]">配音 {names}</small>
-  return <details className="text-xs text-[--muted]">
-    <summary className="cursor-pointer">配音 · {actors.length} 人</summary>
-    <p className="pt-1">{names}</p>
-  </details>
+  return <div className="mt-1 space-y-1">{actors.map((actor, index) => <div key={String(actor.id || actor.name) + index} className="flex items-center gap-1.5 text-xs text-[--muted]">
+    <span className="relative size-7 shrink-0 overflow-hidden rounded-full bg-[--muted]/10"><ArtworkImage data-voice-actor-image candidates={[actor.profile_candidates, actor.profile_url]} fallback alt="" fill className="object-cover" /></span>
+    <span className="min-w-0">配音 {actor.name}</span>
+  </div>)}</div>
 }
 
-const episodeNumber = (episode: Episode) => Number(episode.episode_number)
+const episodeNumber = (episode: Episode) => Number(episode.bangumi_episode_number || episode.episode_number)
 const episodeTitle = (episode: Episode) => {
   const value = String(episode.title_zh || episode.name || episode.title || '').trim()
   return value.replace(new RegExp(`^(第\\s*${episodeNumber(episode)}\\s*集|Episode\\s*${episodeNumber(episode)})$`, 'i'), '').trim()
 }
-const episodeStill = (episode: Episode) => [episode.still_url, episode.still].find(validImage)
-
-function RelatedSection({ title, items, go }: { title: string; items: Related[]; go: Props['go'] }) {
+function RelatedSection({ title, items }: { title: string; items: Related[]; go?: Props['go'] }) {
   return <div className="pt-8 space-y-3"><h3>{title}</h3><div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-4">
     {items.map((item, index) => {
-      const relatedPoster = Object.prototype.hasOwnProperty.call(item, 'textlessPoster')
-        ? (item.textlessPoster || '/artwork-placeholder.svg')
-        : item.poster_url
-      const body = <MediaEntryCardContainer className="h-full">
+      const localWork = item.browseWork || (item.id ? mapWork({
+        id: item.id, title: item.title, homeTitle: item.title,
+        bangumi_id: item.bangumi_id || undefined,
+        poster_candidates: item.poster_candidates, backdrop_candidates: item.backdrop_candidates,
+        textlessPoster: item.textlessPoster, homePoster: item.homePoster, homePosterFallback: item.homePosterFallback,
+        poster_url: item.poster_url, ratings: item.ratings, genres: item.genres,
+        status: item.status || undefined, release_season: item.release_season || undefined, year: item.year,
+      }) : null)
+      if (localWork) {
+        return <div key={String(localWork.id) + index} className="relative">
+          <MediaEntryCard work={localWork} showStatus={false} />
+          {item.relation && item.relation !== 'recommendation' && item.relation !== 'relation' && <span className="pointer-events-none absolute right-2 top-2 z-10 rounded-full bg-black/70 px-2 py-1 text-xs text-white">{item.relation}</span>}
+        </div>
+      }
+      return <div key={String(item.provider_id || item.title) + index}><MediaEntryCardContainer className="h-full">
         <div className="relative overflow-hidden rounded-[--radius] aspect-[6/8] bg-[--muted]/10">
-          {validImage(relatedPoster) && <SeaImage src={relatedPoster} alt="" fill loading="lazy" className="object-cover transition-transform group-hover/media-entry-card:scale-105 motion-reduce:transition-none" />}
+          <ArtworkImage candidates={[item.poster_candidates, item.textlessPoster, item.homePoster, item.homePosterFallback, item.poster_url]} fallback alt="" fill loading="lazy" className="object-cover" />
           <div className="absolute inset-x-0 bottom-0 h-2/5 bg-gradient-to-t from-black/80 to-transparent" />
           {item.relation && item.relation !== 'recommendation' && item.relation !== 'relation' && <span className="absolute right-2 top-2 rounded-full bg-black/70 px-2 py-1 text-xs text-white">{item.relation}</span>}
         </div>
         <MediaEntryCardTitleSection title={item.title} year={item.year} />
-      </MediaEntryCardContainer>
-      const relatedId = item.id
-      return relatedId ? <SeaLink key={String(relatedId) + index} href={'/detail/' + encodeURIComponent(relatedId)} onClick={() => go('/detail/' + encodeURIComponent(relatedId))}>{body}</SeaLink> : <div key={String(item.provider_id || item.title) + index}>{body}</div>
+      </MediaEntryCardContainer></div>
     })}
   </div></div>
 }
 
 function EpisodeArtwork({ episode, className = '' }: { episode: Episode; className?: string }) {
-  const [failed, setFailed] = useState<string>()
-  const still = episodeStill(episode)
-  const placeholder = failed ? '缩略图加载失败' : ({
+  const { src, fail } = useArtwork([episode.still_candidates, episode.still_url, episode.still])
+  const placeholder = ({
     MAPPING_AMBIGUOUS: '剧集映射待核对', NO_STILL: '暂无缩略图',
     UNFETCHED: '缩略图待加载', UPSTREAM_ERROR: '缩略图暂不可用',
   } as Record<string, string>)[episode.still_state || ''] || '暂无缩略图'
   return <div className={'relative aspect-video overflow-hidden rounded-[--radius-md] bg-[--subtle] ' + className}
-    title={still && still !== failed ? undefined : placeholder}>
-    {still && still !== failed ? <SeaImage src={still} alt="" fill loading="lazy" onError={() => setFailed(still)}
+    title={src ? undefined : placeholder}>
+    {src ? <SeaImage key={src} src={src} alt="" fill loading="lazy" onError={fail}
       className="object-cover transition-transform group-hover/card:scale-105 motion-reduce:transition-none" />
       : <><LuFilm aria-hidden="true" className="absolute left-1/2 top-1/2 size-6 -translate-x-1/2 -translate-y-1/2 text-[--muted]" /><span className="sr-only">{placeholder}</span></>}
   </div>
@@ -138,20 +140,22 @@ function EpisodeCard({ episode, owned, verified, onResources, onFiles, signedIn 
   const title = episodeTitle(episode)
   const duration = episode.runtime || episode.duration
   return <article className="group/card relative flex flex-col rounded-[--radius-md] overflow-hidden" data-episode-card-container>
-    <div className="relative isolate overflow-hidden rounded-[--radius-md]">
-      <EpisodeArtwork episode={episode} />
-      <div className="absolute inset-x-0 bottom-0 h-2/5 bg-gradient-to-t from-black/80 to-transparent" />
-      <span className="absolute bottom-2 left-2 rounded bg-black/70 px-2 py-1 text-sm text-white">第 {number} 集</span>
-    </div>
-    <div className="min-w-0 space-y-1 py-2">
-      <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0">{title && <strong className="block truncate" title={title}>{title}</strong>}</div>
-        {verified && <small className={owned ? 'shrink-0 text-green-500' : 'shrink-0 text-[--muted]'}>{owned ? '已入库' : '未入库'}</small>}
-        <EpisodeMenu onResources={onResources} onFiles={onFiles} signedIn={signedIn} />
+    <button type="button" onClick={() => onResources()} aria-label={`查看第 ${number} 集资源`} className="min-w-0 rounded-[--radius-md] text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-[--ring]" data-episode-resource-trigger>
+      <div className="relative isolate overflow-hidden rounded-[--radius-md]">
+        <EpisodeArtwork episode={episode} />
+        <div className="absolute inset-x-0 bottom-0 h-2/5 bg-gradient-to-t from-black/80 to-transparent" />
+        <span className="absolute bottom-2 left-2 rounded bg-black/70 px-2 py-1 text-sm text-white">第 {number} 集</span>
       </div>
-      {(episode.air_date || duration) && <div className="flex flex-wrap gap-x-3 text-sm text-[--muted]">{episode.air_date && <span>{episode.air_date}</span>}{duration && <span>{duration} 分钟</span>}</div>}
-      {episode.overviewZh && <p className="line-clamp-3 text-sm text-[--muted]">{episode.overviewZh}</p>}
-    </div>
+      <div className="min-w-0 space-y-1 py-2 pr-10">
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">{title && <strong className="block truncate" title={title}>{title}</strong>}</div>
+          {verified && <small className={owned ? 'shrink-0 text-green-500' : 'shrink-0 text-[--muted]'}>{owned ? '已入库' : '未入库'}</small>}
+        </div>
+        {(episode.air_date || duration) && <div className="flex flex-wrap gap-x-3 text-sm text-[--muted]">{episode.air_date && <span>{episode.air_date}</span>}{duration && <span>{duration} 分钟</span>}</div>}
+        {episode.overviewZh && <p className="line-clamp-3 text-sm text-[--muted]">{episode.overviewZh}</p>}
+      </div>
+    </button>
+    <div className="absolute bottom-0 right-0 z-[1]" onClick={event => event.stopPropagation()}><EpisodeMenu onResources={onResources} onFiles={onFiles} signedIn={signedIn} /></div>
   </article>
 }
 
@@ -160,20 +164,22 @@ function EpisodeCompactCard({ episode, owned, verified, onResources, onFiles, si
   const title = episodeTitle(episode)
   const duration = episode.runtime || episode.duration
   return <article className="flex min-w-0 gap-3 rounded-[--radius-md] border border-[--border] p-2" data-episode-card-container data-episode-card-compact>
-    <EpisodeArtwork episode={episode} className="w-28 shrink-0 self-start sm:w-36" />
-    <div className="min-w-0 flex-1 space-y-1">
-      <div className="flex items-start justify-between gap-2"><strong className="truncate">第 {number} 集{title && ` · ${title}`}</strong>{verified && <small className={owned ? 'shrink-0 text-green-500' : 'shrink-0 text-[--muted]'}>{owned ? '已入库' : '未入库'}</small>}</div>
-      {(episode.air_date || duration) && <div className="text-xs text-[--muted]">{episode.air_date}{episode.air_date && duration ? ' · ' : ''}{duration ? `${duration} 分钟` : ''}</div>}
-      {episode.overviewZh && <p className="line-clamp-2 text-sm text-[--muted]">{episode.overviewZh}</p>}
-    </div>
-    <EpisodeMenu onResources={onResources} onFiles={onFiles} signedIn={signedIn} />
+    <button type="button" onClick={() => onResources()} aria-label={`查看第 ${number} 集资源`} className="flex min-w-0 flex-1 items-start gap-3 rounded-[--radius-md] text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-[--ring]" data-episode-resource-trigger>
+      <EpisodeArtwork episode={episode} className="w-28 shrink-0 self-start sm:w-36" />
+      <div className="min-w-0 flex-1 space-y-1">
+        <div className="flex items-start justify-between gap-2"><strong className="truncate">第 {number} 集{title && ` · ${title}`}</strong>{verified && <small className={owned ? 'shrink-0 text-green-500' : 'shrink-0 text-[--muted]'}>{owned ? '已入库' : '未入库'}</small>}</div>
+        {(episode.air_date || duration) && <div className="text-xs text-[--muted]">{episode.air_date}{episode.air_date && duration ? ' · ' : ''}{duration ? `${duration} 分钟` : ''}</div>}
+        {episode.overviewZh && <p className="line-clamp-2 text-sm text-[--muted]">{episode.overviewZh}</p>}
+      </div>
+    </button>
+    <div className="shrink-0" onClick={event => event.stopPropagation()}><EpisodeMenu onResources={onResources} onFiles={onFiles} signedIn={signedIn} /></div>
   </article>
 }
 
 export function DetailPage({ id, go, user }: Props) {
   const queries = useQueryClient()
   const detail = useQuery({ queryKey: ['catalogue', 'work', id], enabled: Boolean(id), queryFn: ({ signal }) => api(`/catalog/work/${encodeURIComponent(id)}?episodes=0`, { signal }) as Promise<Work>, refetchInterval: query => query.state.data?.metadata_pending ? 1500 : false })
-  const [resourceOpen, setResourceOpen] = useState<{ episode?: number; destination?: Destination } | null>(null)
+  const [resourceOpen, setResourceOpen] = useState<{ episode?: Episode; destination?: Destination } | null>(null)
   const [followOpen, setFollowOpen] = useState(false)
   const [collectionOpen, setCollectionOpen] = useState(false)
   const [metadataOpen, setMetadataOpen] = useState(false)
@@ -183,7 +189,6 @@ export function DetailPage({ id, go, user }: Props) {
   const collection = useCollectionEntry(user?.id,id)
   const [overviewOpen, setOverviewOpen] = useState(false)
   const [source, setSource] = useState<'115' | 'vps' | 'strm' | 'resources'>(()=>new URLSearchParams(location.search).get('source')==='resources'?'resources':'115')
-  const [failedBackdrops, setFailedBackdrops] = useState<string[]>([])
   const [episodePage, setEpisodePage] = useState(0)
   const [showAllCharacters, setShowAllCharacters] = useState(false)
   const work = detail.data
@@ -209,9 +214,7 @@ export function DetailPage({ id, go, user }: Props) {
   const suggestions = useSeason(work?.year || 0, work?.release_season || '',
     Boolean(relatedVisible && work?.year && work.release_season && !work.recommendations?.length && genres.length >= 2), false)
   const title = work ? titleOf(work) : ''
-  const strictArtwork = Object.prototype.hasOwnProperty.call(work || {}, 'textlessBackdrop')
-  const backdropCandidates = strictArtwork ? [work?.textlessBackdrop] : work?.detail_artwork?.backdrops
-  const backdrop = backdropCandidates?.find(image => validImage(image) && !failedBackdrops.includes(image))
+  const { src: backdrop, fail: failBackdrop } = useArtwork([work?.backdrop_candidates, work?.textlessBackdrop, work?.detail_artwork?.backdrops])
   const overview = (work?.overviewZh || '').replace(/<br\s*\/?\s*>/gi, '\n').replace(/<[^>]*>/g, '').trim()
   if (detail.isPending) return <Skeleton />
   if (!work) return <EmptyState title={detail.error?.message || '作品不存在'} icon="error" />
@@ -231,7 +234,7 @@ export function DetailPage({ id, go, user }: Props) {
   const currentStatus = statusLabel(work.status)
   const episodeCount = work.total_episodes
   const episodePageSize = episodeQuery.data?.page_size || 24
-  const episodeRows = (episodeQuery.data?.episodes || []).filter(item => Number.isInteger(item.episode_number) && Number(item.episode_number) > 0)
+  const episodeRows = (episodeQuery.data?.episodes || []).filter(item => Number.isInteger(episodeNumber(item)) && episodeNumber(item) > 0)
   const episodeTotal = episodeQuery.data?.total
   const currentEpisodePage = episodePage
   const hasNextEpisodes = Boolean(episodeQuery.data?.has_more)
@@ -247,11 +250,11 @@ export function DetailPage({ id, go, user }: Props) {
     const common = item.genres.filter(genre => genres.includes(genre)).length
     return common >= 2 ? [{ item, common }] : []
   }).sort((a,b) => b.common - a.common || (b.item.ratings.bangumi ?? 0) - (a.item.ratings.bangumi ?? 0))
-    .slice(0,12).map(({ item }) => ({ id: item.id, title: item.chineseTitle || item.title, poster_url: item.poster, year: item.year }))
+    .slice(0,12).map(({ item }) => ({ id: item.id, title: item.chineseTitle || item.title, poster_candidates: item.posterCandidates, backdrop_candidates: item.backdropCandidates, poster_url: item.poster, year: item.year, browseWork: item }))
   const destination = source === '115' ? 'cloud' : source
   const directory = destination !== 'resources' ? inventory.data?.owned?.[destination] : undefined
   const seriesFiles = () => go('/library?tab=files&work_id=' + encodeURIComponent(String(work.canonical_id || work.id || id)))
-  const openResources = (episode?: number, target?: Destination) => {
+  const openResources = (episode?: Episode, target?: Destination) => {
     if (!user) { go('/login?next=' + encodeURIComponent('/detail/' + encodeURIComponent(id))); return }
     setResourceOpen({episode, destination:target || (destination==='resources'?'cloud':destination)})
   }
@@ -260,7 +263,7 @@ export function DetailPage({ id, go, user }: Props) {
     setFollowOpen(true)
   }
   return <div className="relative min-h-dvh" data-anime115-detail>
-    <MediaPageHeader backgroundImage={backdrop} onError={() => backdrop && setFailedBackdrops(previous => [...previous, backdrop])}>
+    <MediaPageHeader backgroundImage={backdrop} onError={failBackdrop}>
       <MediaPageHeaderDetailsContainer>
         <div className="flex flex-col lg:flex-row gap-8" data-media-page-header-entry-details>
           <div data-media-page-header-entry-details-cover-image-container className="flex-none aspect-[6/8] max-w-[150px] mx-auto lg:m-0 h-auto sm:max-w-[200px] lg:max-w-[270px] w-full relative rounded-[--radius-md] overflow-hidden bg-[--background] shadow-md block">
@@ -269,7 +272,7 @@ export function DetailPage({ id, go, user }: Props) {
           <div data-media-page-header-entry-details-content className="min-w-0 space-y-2 lg:space-y-3">
             <div className="space-y-2" data-media-page-header-entry-details-title-container>
               <h1 title={title} aria-label={title} className="[text-shadow:_0_1px_10px_rgb(0_0_0_/_20%)] text-[--foreground] font-bold line-clamp-2 pb-1 text-center lg:text-left text-pretty text-[clamp(1.5rem,2.8vw,2.6rem)] leading-tight xl:max-w-[50vw]">{title}</h1>
-              {work.title_original && title !== work.title_original && <p className="text-[--muted] line-clamp-1 font-bold text-md 2xl:text-[1.4rem] text-center lg:text-left xl:max-w-[50vw]">{work.title_original}</p>}
+              <ArtworkImage data-title-logo candidates={[work.logo_candidates, work.detail_artwork?.logo_language === 'ja' ? work.detail_artwork.logos : []]} alt="" className="mx-auto max-h-20 max-w-[min(16rem,75vw)] object-contain lg:mx-0" />
             </div>
             <div className="flex flex-wrap gap-3 lg:gap-4 items-center justify-center lg:justify-start" data-media-page-header-entry-details-more-info>
               {work.aired_episodes !== undefined && <strong>已播 {work.aired_episodes} 集</strong>}
@@ -334,7 +337,7 @@ export function DetailPage({ id, go, user }: Props) {
               const number = episodeNumber(episode)
               const owned = directory?.includes(number)
               const verified = Boolean(directory && (destination !== 'cloud' || inventory.data?.verified))
-              return <CarouselItem key={`${episode.season_number || ''}-${number}`} className="basis-[85%] sm:basis-[55%] lg:basis-1/3"><EpisodeCard episode={episode} owned={owned} verified={verified} signedIn={!!user} onFiles={owned ? seriesFiles : undefined} onResources={target => openResources(number, target)} /></CarouselItem>
+              return <CarouselItem key={`${episode.season_number || ''}-${number}`} className="basis-[85%] sm:basis-[55%] lg:basis-1/3"><EpisodeCard episode={episode} owned={owned} verified={verified} signedIn={!!user} onFiles={owned ? seriesFiles : undefined} onResources={target => openResources(episode, target)} /></CarouselItem>
             })}</CarouselContent>
           </Carousel>
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3" data-entry-episode-grid>
@@ -342,7 +345,7 @@ export function DetailPage({ id, go, user }: Props) {
               const number = episodeNumber(episode)
               const owned = directory?.includes(number)
               const verified = Boolean(directory && (destination !== 'cloud' || inventory.data?.verified))
-              return <EpisodeCompactCard key={`compact-${episode.season_number || ''}-${number}`} episode={episode} owned={owned} verified={verified} signedIn={!!user} onFiles={owned ? seriesFiles : undefined} onResources={target => openResources(number, target)} />
+              return <EpisodeCompactCard key={`compact-${episode.season_number || ''}-${number}`} episode={episode} owned={owned} verified={verified} signedIn={!!user} onFiles={owned ? seriesFiles : undefined} onResources={target => openResources(episode, target)} />
             })}
           </div>
         </> : !episodeQuery.isPending && !episodeQuery.data?.refreshing && !episodeQuery.error && <div className="flex flex-wrap items-center gap-3 text-sm text-[--muted]">
@@ -352,15 +355,16 @@ export function DetailPage({ id, go, user }: Props) {
       </div>
       {!!people.length && <div className="pt-8 space-y-3"><h3>演职员</h3><div className="grid grid-cols-3 sm:grid-cols-5 lg:grid-cols-8 gap-4">
         {people.map((person, index) => <div key={String(person.id || person.name) + index} className="min-w-0">
-          {validImage(person.profile_url) && <SeaImage src={person.profile_url} alt="" className="w-full aspect-[6/8] object-cover rounded-[--radius-md]" />}
+          <div className="relative w-full aspect-[6/8] overflow-hidden rounded-[--radius-md] bg-[--muted]/10"><ArtworkImage candidates={[person.profile_candidates, person.profile_url]} fallback alt="" fill className="object-cover" /></div>
           {person.id ? <SeaLink href={'/person/' + person.id} className="line-clamp-2">{person.name}</SeaLink> : <span className="line-clamp-2">{person.name}</span>}
           {person.character && <small className="block line-clamp-2 text-[--muted]">{person.character}</small>}
-          {!!person.voice_actors?.length && <small className="block line-clamp-2 text-[--muted]">配音：{person.voice_actors.map(actor => actor.name).join('、')}</small>}
+          {person.job && <small className="block text-[--muted]">{person.job}</small>}
+          <VoiceActors actors={person.voice_actors} />
         </div>)}
       </div></div>}
       {!!characters.length && <div className="pt-8 space-y-3"><div className="flex items-center justify-between gap-3"><h3>角色</h3>{characters.length > 12 && <Button size="sm" intent="gray-basic" onClick={() => setShowAllCharacters(value => !value)}>{showAllCharacters ? '收起' : `展开全部（${characters.length}）`}</Button>}</div><div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-4">
         {visibleCharacters.map((character, index) => <div key={String(character.id || character.name) + index} className="min-w-0">
-          {validImage(character.profile_url) ? <SeaImage src={character.profile_url} alt="" className="w-full aspect-square object-cover rounded-[--radius-md]" /> : <div className="w-full aspect-square rounded-[--radius-md] bg-[--muted]/10" />}
+          <div className="relative w-full aspect-square overflow-hidden rounded-[--radius-md] bg-[--muted]/10"><ArtworkImage data-character-image candidates={[character.profile_candidates, character.profile_url]} fallback alt="" fill className="object-cover" /></div>
           <span className="block line-clamp-2">{character.name}</span>
           {character.role && <small className="block text-[--muted]">{character.role}</small>}
           <VoiceActors actors={character.voice_actors} />
@@ -373,7 +377,7 @@ export function DetailPage({ id, go, user }: Props) {
         {similar.length>0 && <RelatedSection title="相关动漫" items={similar} go={go} />}
       </div>}
     </section>
-    {resourceOpen && <Suspense fallback={<Skeleton />}><Resources work={work} episodeInfo={pageEpisodes.find(row=>row.episode_number===resourceOpen.episode)} initialEpisode={resourceOpen.episode} initialDestination={resourceOpen.destination} close={() => setResourceOpen(null)} /></Suspense>}
+    {resourceOpen && <Suspense fallback={<Skeleton />}><Resources work={work} episodeInfo={resourceOpen.episode} initialEpisode={resourceOpen.episode ? episodeNumber(resourceOpen.episode) : undefined} initialDestination={resourceOpen.destination} close={() => setResourceOpen(null)} /></Suspense>}
     {collectionOpen && user && <CollectionEditor uid={user.id} work={{id,title}} close={()=>setCollectionOpen(false)} />}
     {metadataOpen && user?.is_admin && <MetadataEditor workId={id} open={metadataOpen} onClose={()=>setMetadataOpen(false)}
       onSaved={()=>{void detail.refetch();void episodeQuery.refetch()}} />}
