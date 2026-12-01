@@ -2,7 +2,7 @@
 
 **Self-hosted anime automation and media library management for 115 Cloud.**
 
-[![简体中文](https://img.shields.io/badge/Language-简体中文-2563eb?style=flat-square)](README.zh-CN.md) · **English**
+[![简体中文](https://img.shields.io/badge/Language-简体中文-2563eb?style=flat-square)](README.zh-CN.md) 
 
 Anime115 brings anime discovery, multi-source RSS subscriptions, cloud transfers, media organization, VPS downloads and STRM libraries into a single self-hosted workflow. It integrates with Emby, Jellyfin and Plex.
 
