@@ -116,16 +116,24 @@ class CrossReferences:
             record['tvdb_season']=tvdb_season
             for p,ident in ids.items():register(p,ident,record)
         for row in subjects.get('subjects',[]):
-            bid=identifier(row.get('bangumiId'));values=[];episode_only=[]
+            bid=identifier(row.get('bangumiId'));values=[];episode_only=[];ranged=[]
             for t in row.get('targets',[]):
                 # Episode-only specials cannot replace a subject's main season.
                 if t.get('episode') is None:
                     value=target(t.get('type'),t.get('id'),t.get('season'))
                     if value:values.append(value)
                 else:
-                    value=target(t.get('type'),t.get('id'),t.get('season'),t.get('episode'))
-                    if value:episode_only.append(value)
-            record={'ids':{'bangumi':bid},'aliases':[],'targets':unique_targets(values or episode_only),'episode_scope':not values and bool(episode_only),'source':'open-ani/bangumi-tmdb'}
+                    end=t.get('episodeEnd')
+                    if isinstance(end,int) and end>int(t.get('episode') or 0):
+                        value=target(t.get('type'),t.get('id'),t.get('season'))
+                        if value:ranged.append({**value,'episode_start':int(t['episode']),'episode_end':end})
+                    else:
+                        value=target(t.get('type'),t.get('id'),t.get('season'),t.get('episode'))
+                        if value:episode_only.append(value)
+            chosen=values or ranged or episode_only
+            record={'ids':{'bangumi':bid},'aliases':[],'targets':unique_targets(chosen),
+                    'episode_scope':not values and not ranged and bool(episode_only),
+                    'episode_ranges':ranged,'source':'open-ani/bangumi-tmdb'}
             if bid:register('bangumi',bid,record)
     def enrich(self,work):
         out=dict(work);ids={str(k).lower():str(v) for k,v in (work.get('provider_ids') or {}).items() if v}
@@ -186,12 +194,20 @@ class CrossReferences:
             if existing and prior_kind and prior_kind!=kind:
                 out['tmdb_link_conflict']=True;out.pop('tmdb_season',None);return out
             seasons={c['season'] for c in candidates if c['season'] is not None}
+            ranges=[r for row in rows for r in (row.get('episode_ranges') or [])
+                    if r.get('type')==kind and str(r.get('id'))==str(ident)]
+            if len(seasons)>1 and len({r.get('season') for r in ranges if r.get('season') is not None})==1:
+                seasons={ranges[0]['season']}
+            season_level=any(c.get('episode') is None for c in candidates)
             episode_values={(c['type'],c['id'],c.get('season'),c.get('episode')) for c in candidates if c.get('episode') is not None}
             out.pop('tmdb_link_conflict',None)
             out['tmdb_id']=ident;out['provider_ids']={**ids,'tmdb':str(ident)}
             out['media_type']='movie' if kind=='movie' else 'series'
             out['tmdb_mapping']={'type':kind,'id':ident,'season':next(iter(seasons)) if len(seasons)==1 else None,'sources':sorted({c['source'] for c in candidates}),'status':'season_ambiguous' if len(seasons)>1 else 'work_only' if not seasons and kind=='tv' else 'linked'}
-            if episode_values:
+            if len(ranges)==1 and len(seasons)==1:
+                out['tmdb_mapping']['episode_start']=ranges[0]['episode_start']
+                out['tmdb_mapping']['episode_end']=ranges[0]['episode_end']
+            if episode_values and not season_level:
                 out['tmdb_mapping']['status']='episode_scope'
                 if kind=='tv' and len(seasons)==1 and len(episode_values)==1:
                     episode_kind,episode_id,episode_season,episode=next(iter(episode_values))

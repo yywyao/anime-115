@@ -1,23 +1,25 @@
 """Bounded, private artwork cache for already-authorized public image URLs.
 
-The cache intentionally does not proxy arbitrary URLs.  Only HTTPS TMDB image
-paths are accepted, and callers must pass an independently confirmed artwork
-scope.  Binary files live beside the SQLite metadata so database backups stay
-small and stale metadata can be retained when an upstream request fails.
+The cache accepts fixed provider image paths and independently confirmed
+artwork scopes. Binary files live beside SQLite and remain available when an
+upstream refresh fails.
 """
 
 from __future__ import annotations
 
 import hashlib
 import ipaddress
-import mimetypes
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import re
 import socket
 import shutil
+import tempfile
+import threading
 import time
 import urllib.parse
+import urllib.request
 
 from .errors import AppError, ProviderError
 from .http_client import HTTP
@@ -25,7 +27,15 @@ from .http_client import HTTP
 
 _IMAGE_HOST = "image.tmdb.org"
 _IMAGE_PATH = re.compile(r"^/t/p/(?:w92|w154|w185|w342|w500|w780|w1280|original)/[A-Za-z0-9_-]+\.(?:jpe?g|png|webp)$", re.I)
+_BANGUMI_HOST = "lain.bgm.tv"
+_BANGUMI_PATH = re.compile(r"/pic/(cover|crt|person|prsn)/[a-z]/(?:[A-Za-z0-9_-]{1,40}/){0,4}[A-Za-z0-9_-]{1,120}\.(?:jpe?g|png|webp)", re.I)
+_TMDB_SCOPE = r"(?:tv|movie):[0-9]{1,12}(?::s[0-9]{1,4})?(?::e[0-9]{1,5})?"
+_BANGUMI_SCOPE = r"bgm:(?:subject|character|person):[0-9]{1,12}"
+_KINDS = r"(?:poster|backdrop|person|other)"
+_CANDIDATE_KEY = re.compile(rf"{_KINDS}:(?:{_TMDB_SCOPE}|{_BANGUMI_SCOPE}):src:[0-9a-f]{{24}}")
+_LEGACY_KEY = re.compile(rf"(?:episode|{_KINDS}):{_TMDB_SCOPE}")
 _MIME_EXT = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 _MAGIC = {
     "image/jpeg": lambda data: data.startswith(b"\xff\xd8\xff"),
     "image/png": lambda data: data.startswith(b"\x89PNG\r\n\x1a\n"),
@@ -44,6 +54,8 @@ CREATE TABLE IF NOT EXISTS artwork_cache (
 );
 CREATE INDEX IF NOT EXISTS artwork_cache_lru ON artwork_cache(kind,last_accessed);
 CREATE INDEX IF NOT EXISTS artwork_cache_review ON artwork_cache(state,kind,updated_at);
+CREATE INDEX IF NOT EXISTS artwork_cache_file ON artwork_cache(file_name);
+CREATE INDEX IF NOT EXISTS artwork_cache_source ON artwork_cache(source_url,fetched_at);
 CREATE TABLE IF NOT EXISTS artwork_candidates (
  candidate_id TEXT PRIMARY KEY, cache_key TEXT NOT NULL, kind TEXT NOT NULL,
  source_url TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
@@ -67,6 +79,7 @@ class ArtworkCache:
                        "backdrop": 512 * 1024 * 1024,
                        "person": 256 * 1024 * 1024,
                        "other": 256 * 1024 * 1024}
+    CANDIDATE_TTL = 30 * 86400
 
     def __init__(self, store, *, root=None, http=None, budgets=None,
                  max_bytes=12 * 1024 * 1024, retry_seconds=900):
@@ -93,6 +106,11 @@ class ArtworkCache:
         self.budgets = {**self.DEFAULT_BUDGETS, **configured, **(budgets or {})}
         self.max_bytes = max(64 * 1024, int(max_bytes))
         self.retry_seconds = max(30, int(retry_seconds))
+        self._files_lock = threading.RLock()
+        self._queue_lock = threading.Lock()
+        self._queued = set()
+        self._closed = False
+        self._workers = ThreadPoolExecutor(max_workers=6, thread_name_prefix="artwork")
         with self.store.transaction() as connection:
             connection.executescript(SCHEMA)
             # The cache was introduced before explicit artwork review metadata.
@@ -106,7 +124,7 @@ class ArtworkCache:
 
     @staticmethod
     def key(scope, kind):
-        if not isinstance(scope, str) or not re.fullmatch(r"(?:tv|movie):[0-9]+(?::s[0-9]+)?(?::e[0-9]+)?", scope):
+        if not isinstance(scope, str) or not re.fullmatch(_TMDB_SCOPE, scope):
             raise AppError("INVALID_ARTWORK_SCOPE", "图片关联范围无效")
         if kind not in ArtworkCache.DEFAULT_BUDGETS:
             raise AppError("INVALID_ARTWORK_KIND", "图片类型无效")
@@ -117,10 +135,10 @@ class ArtworkCache:
         """Return a canonical TMDB URL, or an empty string if unsafe."""
         if not isinstance(value, str):
             return ""
-        parsed = urllib.parse.urlsplit(value)
         try:
+            parsed = urllib.parse.urlsplit(value)
             port = parsed.port
-        except ValueError:
+        except (UnicodeError, ValueError):
             return ""
         if parsed.scheme != "https" or parsed.hostname != _IMAGE_HOST or parsed.username or parsed.password:
             return ""
@@ -130,6 +148,72 @@ class ArtworkCache:
             return ""
         return urllib.parse.urlunsplit(("https", _IMAGE_HOST, parsed.path, "", ""))
 
+    @staticmethod
+    def candidate_source(scope, kind, value):
+        if kind not in {"poster", "backdrop", "person", "other"} or not isinstance(scope, str):
+            return ""
+        if re.fullmatch(_TMDB_SCOPE, scope):
+            return ArtworkCache.allowed_url(value)
+        if not re.fullmatch(_BANGUMI_SCOPE, scope) or not isinstance(value, str):
+            return ""
+        try:
+            parsed = urllib.parse.urlsplit(value)
+            matched = _BANGUMI_PATH.fullmatch(parsed.path)
+        except (UnicodeError, ValueError):
+            return ""
+        if (parsed.scheme != "https" or parsed.netloc != _BANGUMI_HOST or parsed.query or parsed.fragment
+                or not matched):
+            return ""
+        if scope.startswith("bgm:subject:"):
+            return value if kind == "poster" and matched[1] == "cover" else ""
+        return value if kind == "person" and matched[1] in {"crt", "person", "prsn"} else ""
+
+    @staticmethod
+    def valid_key(cache_key):
+        return isinstance(cache_key, str) and bool(_LEGACY_KEY.fullmatch(cache_key) or _CANDIDATE_KEY.fullmatch(cache_key))
+
+    @staticmethod
+    def _candidate_key(scope, kind, source):
+        return f"{kind}:{scope}:src:{hashlib.sha256(source.encode()).hexdigest()[:24]}"
+
+    def _refresh_candidate(self, key, kind, source):
+        try:
+            self._store(key, kind, source)
+        except (AppError, OSError):
+            pass  # Retained in cache state; the catalogue also offers the source URL.
+        finally:
+            with self._queue_lock:
+                self._queued.discard(key)
+
+    def candidate_url(self, scope, kind, source_url):
+        """Offer cached bytes now and schedule a bounded fetch when needed."""
+        source = self.candidate_source(scope, kind, source_url)
+        if not source or self._closed:
+            return ""
+        key = self._candidate_key(scope, kind, source)
+        row = self.store.one("SELECT * FROM artwork_cache WHERE cache_key=?", (key,))
+        ready = bool(row and self._has_file(row))
+        now = time.time()
+        reopen_blocked = bool(row and row["state"] == "error" and row["error_code"] == "ARTWORK_PRIVATE_ROUTE")
+        if not row or reopen_blocked or (row["next_retry"] <= now and (not ready or row["fetched_at"] + self.CANDIDATE_TTL <= now)):
+            with self._queue_lock:
+                if not self._closed and key not in self._queued and len(self._queued) < 64:
+                    self._queued.add(key)
+                    self._workers.submit(self._refresh_candidate, key, kind, source)
+        return f"/api/artwork/{key}" if ready else ""
+
+    def store_candidate(self, scope, kind, source_url):
+        """Cache one exact provider association without granting textless status."""
+        source = self.candidate_source(scope, kind, source_url)
+        if not source:
+            raise AppError("ARTWORK_SOURCE_NOT_ALLOWED", "图片来源不受支持")
+        return self._store(self._candidate_key(scope, kind, source), kind, source)
+
+    def close(self):
+        with self._queue_lock:
+            self._closed = True
+        self._workers.shutdown(wait=True, cancel_futures=True)
+
     def _path(self, file_name):
         path = (self.root / file_name).resolve()
         root = self.root.resolve()
@@ -137,12 +221,20 @@ class ArtworkCache:
             raise AppError("INVALID_ARTWORK_PATH", "图片缓存路径无效")
         return path
 
-    def _row(self, cache_key, *, stale=True):
-        row = self.store.one("SELECT * FROM artwork_cache WHERE cache_key=?", (cache_key,))
-        if not row or row["state"] not in {"ready", "stale"}:
-            return None
+    def _has_file(self, row):
+        if row["state"] not in {"ready", "stale"} or not row["file_name"]:
+            return False
         path = self._path(row["file_name"])
-        if not path.is_file() or path.stat().st_size != row["size"]:
+        try:
+            return path.is_file() and path.stat().st_size == row["size"]
+        except FileNotFoundError:
+            return False
+
+    def _row(self, cache_key, *, stale=True, public=False):
+        row = self.store.one("SELECT * FROM artwork_cache WHERE cache_key=?", (cache_key,))
+        if not row or not self._has_file(row):
+            return None
+        if public and row["kind"] != "episode" and not row["verified_textless"] and not _CANDIDATE_KEY.fullmatch(cache_key):
             return None
         if not stale and row["next_retry"] and row["next_retry"] > time.time():
             return None
@@ -150,7 +242,7 @@ class ArtworkCache:
         if now-row["last_accessed"]>60:
             with self.store.transaction() as connection:
                 connection.execute("UPDATE artwork_cache SET last_accessed=? WHERE cache_key=?", (now, cache_key))
-        return {**row, "path": path}
+        return {**row, "path": self._path(row["file_name"])}
 
     def get(self, scope, kind, *, stale=True):
         return self._row(self.key(scope, kind), stale=stale)
@@ -172,25 +264,9 @@ class ArtworkCache:
 
     def open_binary(self, cache_key):
         """Open a ready cache item after validating its key and on-disk state."""
-        if not isinstance(cache_key, str) or not re.fullmatch(
-                r"(?:episode|poster|backdrop|person|other):(tv|movie):[0-9]+(?::s[0-9]+)?(?::e[0-9]+)?",
-                cache_key):
+        if not self.valid_key(cache_key):
             raise AppError("INVALID_ARTWORK_KEY", "图片缓存标识无效")
-        row = self.store.one("SELECT * FROM artwork_cache WHERE cache_key=?", (cache_key,))
-        # Episode stills are exact TMDB episode assets.  They are source-
-        # verified by season/episode identity and do not require the poster
-        # textless review gate; poster/backdrop/person assets do.
-        if not row or row["state"] not in {"ready", "stale"} or (
-                row["kind"] != "episode" and not row["verified_textless"]):
-            return None
-        path = self._path(row["file_name"])
-        if not path.is_file() or path.stat().st_size != row["size"]:
-            return None
-        now=time.time()
-        if now-row["last_accessed"]>60:
-            with self.store.transaction() as connection:
-                connection.execute("UPDATE artwork_cache SET last_accessed=? WHERE cache_key=?", (now, cache_key))
-        return {**row, "path": path}
+        return self._row(cache_key, public=True)
 
     def register_candidate(self, scope, kind, source_url):
         """Register an allowlisted candidate for explicit admin review.
@@ -214,7 +290,7 @@ class ArtworkCache:
             )
             connection.execute(
                 "INSERT INTO artwork_cache(cache_key,kind,source_url,file_name,mime_type,size,sha256,state,error_code,fetched_at,last_accessed,next_retry,updated_at,verified_textless,reviewed_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(cache_key) DO UPDATE SET source_url=excluded.source_url,state=CASE WHEN artwork_cache.file_name<>'' THEN artwork_cache.state ELSE 'candidate' END,error_code='',updated_at=excluded.updated_at",
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(cache_key) DO UPDATE SET source_url=excluded.source_url,state='candidate',error_code='',updated_at=excluded.updated_at WHERE artwork_cache.file_name=''",
                 (cache_key, kind, url, "", "", 0, "", "candidate", "", 0, 0, 0, now, 0, 0),
             )
         result=self.public_entry(self.store.one("SELECT * FROM artwork_cache WHERE cache_key=?", (cache_key,))) or {}
@@ -235,7 +311,8 @@ class ArtworkCache:
             args.append(kind)
         result=[]
         for row in self.store.all(
-            "SELECT c.*,a.mime_type,a.size,a.sha256 FROM artwork_candidates c LEFT JOIN artwork_cache a ON a.cache_key=c.cache_key WHERE "
+            "SELECT c.*,a.mime_type,a.size,a.sha256 FROM artwork_candidates c LEFT JOIN artwork_cache a "
+            "ON a.cache_key=c.cache_key AND a.source_url=c.source_url WHERE "
             + " AND ".join(clauses) + " ORDER BY c.created_at DESC", args):
             result.append({"candidate_id":row["candidate_id"],"cache_key":row["cache_key"],"kind":row["kind"],
                            "source_url":row["source_url"],"state":"candidate","mime_type":row.get("mime_type"),
@@ -267,22 +344,20 @@ class ArtworkCache:
 
     def _write(self, file_name, body):
         path = self._path(file_name)
-        temporary = self._path("." + file_name + ".part")
+        if path.is_file() and path.stat().st_size == len(body):
+            return
+        fd, name = tempfile.mkstemp(dir=self.root, prefix=".artwork-", suffix=".part")
+        temporary = Path(name)
         try:
-            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "wb") as output:
                 output.write(body)
                 output.flush()
                 os.fsync(output.fileno())
             os.replace(temporary, path)
             path.chmod(0o600)
-        except FileExistsError:
-            temporary.unlink(missing_ok=True)
-            raise ProviderError("ARTWORK_BUSY", "图片缓存正在写入，请稍后重试")
         except BaseException:
             temporary.unlink(missing_ok=True)
             raise
-        return path
 
     def _validate_body(self, body, content_type):
         mime = (content_type or "").split(";", 1)[0].strip().lower()
@@ -293,16 +368,19 @@ class ArtworkCache:
         return mime
 
     @staticmethod
-    def _assert_public_host():
+    def _assert_public_host(host):
         """Reject a compromised/local DNS answer before opening the image.
 
         The URL allowlist is necessary but not sufficient for SSRF safety: a
         trusted hostname can be mis-resolved by a local DNS override.  We do
         not send credentials to this request, but still refuse private,
         loopback, link-local, multicast, reserved and unspecified addresses.
+        TUN Fake-IP pools (198.18.0.0/15) and explicit HTTPS proxies are allowed.
         """
+        if urllib.request.getproxies().get("https"):
+            return
         try:
-            answers = socket.getaddrinfo(_IMAGE_HOST, 443, type=socket.SOCK_STREAM)
+            answers = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
         except OSError as error:
             raise ProviderError("ARTWORK_DNS_FAILED", "图片来源暂时无法解析") from error
         for answer in answers:
@@ -310,18 +388,21 @@ class ArtworkCache:
                 address = ipaddress.ip_address(answer[4][0])
             except ValueError as error:
                 raise ProviderError("ARTWORK_DNS_FAILED", "图片来源地址无效") from error
+            if address.version == 4 and address in _FAKE_IP_NET:
+                continue
             if (address.is_private or address.is_loopback or address.is_link_local
                     or address.is_multicast or address.is_reserved or address.is_unspecified):
                 raise AppError("ARTWORK_PRIVATE_ROUTE", "图片来源地址不安全")
 
     def _failure(self, cache_key, kind, source_url, code):
         now = time.time()
-        previous = self.store.one("SELECT next_retry FROM artwork_cache WHERE cache_key=?", (cache_key,))
-        delay = self.retry_seconds if not previous else min(self.retry_seconds * 8, max(self.retry_seconds, previous["next_retry"] - now) * 2)
+        previous = self.store.one("SELECT next_retry,updated_at FROM artwork_cache WHERE cache_key=?", (cache_key,))
+        last_delay = previous["next_retry"] - previous["updated_at"] if previous else 0
+        delay = min(self.retry_seconds * 8, max(self.retry_seconds, last_delay * 2))
         with self.store.transaction() as connection:
             connection.execute(
                 "INSERT INTO artwork_cache(cache_key,kind,source_url,file_name,mime_type,size,sha256,state,error_code,fetched_at,last_accessed,next_retry,updated_at,verified_textless,reviewed_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(cache_key) DO UPDATE SET source_url=excluded.source_url,state=CASE WHEN artwork_cache.file_name<>'' THEN 'stale' ELSE 'error' END,error_code=excluded.error_code,next_retry=excluded.next_retry,updated_at=excluded.updated_at",
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(cache_key) DO UPDATE SET source_url=CASE WHEN artwork_cache.file_name<>'' THEN artwork_cache.source_url ELSE excluded.source_url END,state=CASE WHEN artwork_cache.file_name<>'' THEN 'stale' ELSE 'error' END,error_code=excluded.error_code,next_retry=excluded.next_retry,updated_at=excluded.updated_at",
                 (cache_key, kind, source_url, "", "", 0, "", "error", code, 0, now, now + delay, now, 0, 0),
             )
 
@@ -341,23 +422,37 @@ class ArtworkCache:
         if not verified_textless and kind != "episode":
             self._failure(cache_key, kind, url, "ARTWORK_REVIEW_REQUIRED")
             raise AppError("ARTWORK_REVIEW_REQUIRED", "图片尚未完成无字素材核对")
+        return self._store(cache_key, kind, url, verified_textless=verified_textless)
+
+    def _store(self, cache_key, kind, url, *, verified_textless=False):
+        # Reuse already validated bytes when two scopes have the exact same
+        # provider URL. Identity still belongs to the caller, never the URL.
+        with self._files_lock:
+            previous = self.store.one(
+                "SELECT * FROM artwork_cache WHERE source_url=? AND cache_key<>? AND state='ready' AND fetched_at>? ORDER BY fetched_at DESC LIMIT 1",
+                (url, cache_key, time.time() - self.CANDIDATE_TTL),
+            )
+            if previous and self._has_file(previous):
+                self._save(cache_key, kind, url, previous["file_name"], previous["mime_type"], previous["size"],
+                           previous["sha256"], previous["fetched_at"], verified_textless)
+                return self._row(cache_key)
         try:
             # Test/in-process HTTP adapters are deliberately injectable; the
             # production adapter performs DNS safety checks before connecting.
             if isinstance(self.http, HTTP):
-                self._assert_public_host()
-            with self.http.open("GET", url, headers={"Accept": "image/avif,image/webp,image/jpeg,image/png"}) as response:
+                self._assert_public_host(urllib.parse.urlsplit(url).hostname)
+            with self.http.open("GET", url, headers={"Accept": "image/webp,image/jpeg,image/png"}) as response:
                 # The shared HTTP client only permits same-origin redirects.
                 # Artwork is stricter: the final URL must be the exact
                 # allowlisted path we registered, so a same-host redirect
                 # cannot silently turn this cache into a path proxy.
                 final_url = getattr(response, "geturl", lambda: url)()
-                if final_url != url or self.allowed_url(final_url) != url:
+                if final_url != url:
                     raise ProviderError("ARTWORK_REDIRECT", "图片来源发生了不受支持的重定向")
                 declared = response.headers.get_content_type()
                 body = response.read(self.max_bytes + 1)
             mime = self._validate_body(body, declared)
-        except (ProviderError, AppError) as error:
+        except AppError as error:
             self._failure(cache_key, kind, url, getattr(error, "code", "ARTWORK_FETCH_FAILED"))
             raise
         except (OSError, ValueError) as error:
@@ -365,34 +460,50 @@ class ArtworkCache:
             raise ProviderError("ARTWORK_FETCH_FAILED", "图片暂时无法获取") from error
         digest = hashlib.sha256(body).hexdigest()
         file_name = digest + _MIME_EXT[mime]
-        self._write(file_name, body)
+        with self._files_lock:
+            self._write(file_name, body)
+            self._save(cache_key, kind, url, file_name, mime, len(body), digest, time.time(), verified_textless)
+            return self._row(cache_key)
+
+    def _save(self, cache_key, kind, url, file_name, mime, size, digest, fetched_at, verified_textless):
+        previous = self.store.one("SELECT file_name FROM artwork_cache WHERE cache_key=?", (cache_key,))
         now = time.time()
         with self.store.transaction() as connection:
             connection.execute(
                 "INSERT INTO artwork_cache(cache_key,kind,source_url,file_name,mime_type,size,sha256,state,error_code,fetched_at,last_accessed,next_retry,updated_at,verified_textless,reviewed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
-                "ON CONFLICT(cache_key) DO UPDATE SET kind=excluded.kind,source_url=excluded.source_url,file_name=excluded.file_name,mime_type=excluded.mime_type,size=excluded.size,sha256=excluded.sha256,state='ready',error_code='',fetched_at=excluded.fetched_at,last_accessed=excluded.last_accessed,next_retry=0,updated_at=excluded.updated_at,verified_textless=1,reviewed_at=excluded.reviewed_at",
-                (cache_key, kind, url, file_name, mime, len(body), digest, "ready", "", now, now, 0, now,
-                 1 if (verified_textless or kind == "episode") else 0, now if verified_textless else 0),
+                "ON CONFLICT(cache_key) DO UPDATE SET kind=excluded.kind,source_url=excluded.source_url,file_name=excluded.file_name,mime_type=excluded.mime_type,size=excluded.size,sha256=excluded.sha256,state='ready',error_code='',fetched_at=excluded.fetched_at,last_accessed=excluded.last_accessed,next_retry=0,updated_at=excluded.updated_at,verified_textless=excluded.verified_textless,reviewed_at=excluded.reviewed_at",
+                (cache_key, kind, url, file_name, mime, size, digest, "ready", "", fetched_at, now, 0, now,
+                 int(verified_textless), now if verified_textless else 0),
             )
+        if previous and previous["file_name"] != file_name:
+            self._remove_unreferenced(previous["file_name"])
         self.evict(kind)
-        return self.get(scope, kind)
+
+    def _remove_unreferenced(self, file_name):
+        if file_name and not self.store.one("SELECT 1 FROM artwork_cache WHERE file_name=? LIMIT 1", (file_name,)):
+            try:
+                self._path(file_name).unlink(missing_ok=True)
+            except PermissionError:
+                # Windows can keep a recently evicted image open until the
+                # current HTTP response finishes.
+                pass
 
     def evict(self, kind=None):
         kinds = [kind] if kind else list(self.budgets)
-        for current in kinds:
-            rows = self.store.all("SELECT cache_key,file_name,size FROM artwork_cache WHERE kind=? AND state IN ('ready','stale') ORDER BY last_accessed ASC", (current,))
-            total = sum(int(row["size"]) for row in rows)
-            for row in rows:
-                if total <= self.budgets.get(current, self.DEFAULT_BUDGETS["other"]):
-                    break
-                path = self._path(row["file_name"])
-                path.unlink(missing_ok=True)
-                total -= int(row["size"])
-                with self.store.transaction() as connection:
-                    connection.execute("DELETE FROM artwork_cache WHERE cache_key=?", (row["cache_key"],))
+        with self._files_lock:
+            for current in kinds:
+                rows = self.store.all("SELECT file_name,MAX(size) AS size FROM artwork_cache WHERE kind=? AND state IN ('ready','stale') GROUP BY file_name ORDER BY MAX(last_accessed)", (current,))
+                total = sum(row["size"] for row in rows)
+                for row in rows:
+                    if total <= self.budgets[current]:
+                        break
+                    with self.store.transaction() as connection:
+                        connection.execute("DELETE FROM artwork_cache WHERE kind=? AND file_name=?", (current, row["file_name"]))
+                    self._remove_unreferenced(row["file_name"])
+                    total -= row["size"]
 
     def stats(self):
-        rows = self.store.all("SELECT kind,COUNT(*) AS items,COALESCE(SUM(size),0) AS bytes FROM artwork_cache WHERE state IN ('ready','stale') GROUP BY kind")
+        rows = self.store.all("SELECT kind,SUM(aliases) AS items,SUM(size) AS bytes FROM (SELECT kind,COUNT(*) AS aliases,MAX(size) AS size FROM artwork_cache WHERE state IN ('ready','stale') GROUP BY kind,file_name) GROUP BY kind")
         result = {kind: {"items": 0, "bytes": 0, "budget": self.budgets.get(kind, self.DEFAULT_BUDGETS["other"])}
                   for kind in self.DEFAULT_BUDGETS}
         for row in rows:
@@ -429,13 +540,13 @@ class ArtworkCache:
     def clear(self, kind=None):
         """Remove binary cache entries while retaining review candidates."""
         kinds = [kind] if kind else list(self.DEFAULT_BUDGETS)
-        for current in kinds:
-            if current not in self.DEFAULT_BUDGETS:
-                raise AppError("INVALID_ARTWORK_KIND", "图片类型无效")
-            rows = self.store.all("SELECT cache_key,file_name FROM artwork_cache WHERE kind=? AND state IN ('ready','stale','error')", (current,))
-            for row in rows:
-                if row["file_name"]:
-                    self._path(row["file_name"]).unlink(missing_ok=True)
-            with self.store.transaction() as connection:
-                connection.execute("DELETE FROM artwork_cache WHERE kind=? AND state IN ('ready','stale','error')", (current,))
+        with self._files_lock:
+            for current in kinds:
+                if current not in self.DEFAULT_BUDGETS:
+                    raise AppError("INVALID_ARTWORK_KIND", "图片类型无效")
+                rows = self.store.all("SELECT DISTINCT file_name FROM artwork_cache WHERE kind=? AND state IN ('ready','stale','error')", (current,))
+                with self.store.transaction() as connection:
+                    connection.execute("DELETE FROM artwork_cache WHERE kind=? AND state IN ('ready','stale','error')", (current,))
+                for row in rows:
+                    self._remove_unreferenced(row["file_name"])
         return self.stats()

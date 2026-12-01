@@ -37,7 +37,7 @@ class Catalog:
         self._search_index=None;self._updater=None;self._update_stop=threading.Event();self._references=None
         self._public_tmdb=None;self._public_bangumi=None;self._original_titles={};self._live_titles=None
         self._public_logos=None;self._public_season_posters=None
-        self._logo_scopes=None;self._logo_seasons={}
+        self._logo_scopes=None;self._logo_seasons={};self._seed_logo_seasons=None
         self._home_names=None;self._home_posters=None
         self._artwork_cache=None
         self._release_cache=PlanningCache(limit=48)
@@ -65,6 +65,7 @@ class Catalog:
         if self._presentation_updater:self._presentation_updater.join(timeout=9)
         with self._lock:threads=list(self._inflight.values())
         for thread in threads:thread.join(timeout=9)
+        if self._artwork_cache is not None:self._artwork_cache.close()
 
     def background(self,key,callback):
         with self._lock:
@@ -429,7 +430,10 @@ class Catalog:
             if not candidate:continue
             match=None
             matched_by=''
-            for mapping in mappings or []:
+            manual=[mapping for mapping in mappings or [] if mapping.get('manual') and
+                ((str(mapping.get('bangumi_episode_id') or '') and str(mapping.get('bangumi_episode_id'))==str(candidate.get('id')))
+                 or mapping.get('bangumi_episode_number')==candidate['episode_number'])]
+            for mapping in manual or mappings or []:
                 episode_id=str(candidate.get('id') or '')
                 mapping_id=str(mapping.get('bangumi_episode_id') or '')
                 if (mapping_id and episode_id and mapping_id!=episode_id) or (
@@ -440,14 +444,16 @@ class Catalog:
                 if match:
                     matched_by='manual' if mapping.get('manual') else mapping.get('source') or 'exact'
                     break
-            if match is None:
+            if match is None and not manual:
                 match=next((row for row in primary if can_join_episode(row,candidate,season=season)),None)
                 if match:matched_by='dated'
             if match:
                 result.append({**candidate,**{key:value for key,value in match.items() if value not in (None,'')},
+                    'bangumi_episode_id':candidate.get('bangumi_episode_id') or candidate.get('id'),
                     'bangumi_episode_number':candidate['episode_number'],'mapping_source':matched_by})
             else:
-                result.append({**candidate,'still_url':'','still_state':'MAPPING_AMBIGUOUS'})
+                result.append({**candidate,'bangumi_episode_id':candidate.get('bangumi_episode_id') or candidate.get('id'),
+                    'bangumi_episode_number':candidate['episode_number'],'still_url':'','still_state':'MAPPING_AMBIGUOUS'})
         return result
 
     def indexed_episode_targets(self,subject,scope,rows,primary):
@@ -476,6 +482,25 @@ class Catalog:
             metadata.append({'bangumi_episode_id':indexed['bangumi_episode_id'],'bangumi_episode_number':candidate['episode_number'],
                 'tmdb_id':scope[1],'tmdb_season_number':season,'tmdb_episode_number':target['episode'],'source':'open-ani'})
         return targets,metadata
+
+    def save_indexed_episode_mappings(self,work_id,subject,rows):
+        if not work_id or not subject or not rows:return
+        with self.store.transaction() as db:
+            for row in rows:
+                # An explicit user correction suppresses every automatic target
+                # for this subject episode, including a different season target.
+                manual=db.execute("SELECT 1 FROM episode_mappings WHERE work_id=? AND manual=1 AND (bangumi_episode_id=? OR (bangumi_subject_id=? AND bangumi_episode_number=?))",
+                    (work_id,str(row['bangumi_episode_id']),subject,row['bangumi_episode_number'])).fetchone()
+                if manual:continue
+                db.execute("""INSERT INTO episode_mappings
+                    (work_id,bangumi_subject_id,bangumi_episode_id,bangumi_episode_number,
+                     tmdb_id,tmdb_season_number,tmdb_episode_number,source,confidence,manual,updated_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,0,?)
+                    ON CONFLICT(work_id,bangumi_episode_id,tmdb_id,tmdb_season_number,tmdb_episode_number)
+                    DO UPDATE SET source=excluded.source,confidence=excluded.confidence,updated_at=excluded.updated_at
+                    WHERE episode_mappings.manual=0""",
+                    (work_id,subject,str(row['bangumi_episode_id']),row['bangumi_episode_number'],str(row['tmdb_id']),
+                     row['tmdb_season_number'],row['tmdb_episode_number'],row['source'],'verified',time.time()))
 
     def _save_episode_mappings(self,work_id,bangumi_id,tmdb_rows,bangumi_rows,season=None):
         """Persist only exact, non-fuzzy provider episode relations.
@@ -534,6 +559,7 @@ class Catalog:
                         (not value.get('tmdb_id') or mapping.get('tmdb_id') in ('',None) or
                          str(mapping.get('tmdb_id'))==str(value.get('tmdb_id')))),None)
             if match:
+                value['bangumi_episode_id']=match['bangumi_episode_id']
                 value['bangumi_episode_number']=match['bangumi_episode_number']
                 value['mapping_source']='manual'
                 value['mapping_confidence']=match.get('confidence') or 'manual'
@@ -607,13 +633,18 @@ class Catalog:
         total=len(local_rows)
         has_more=offset+page_size<total
         rows=local_rows[offset:offset+page_size]
-        if bangumi_id and episode_scope is None and (not local_rows or not known_total or len(local_rows)<known_total):
+        indexed_episodes=public_episode_mappings(self.store,bangumi_id).get('episodes',[]) if bangumi_id else []
+        provider_total=self.public_overview.episode_total(bangumi_id) if bangumi_id else None
+        allow_bangumi_pages=(episode_scope is None or len(indexed_episodes)>1
+                             or (provider_total or 0)>1 or (detail.get('bangumi_episode_count') or 0)>1)
+        if bangumi_id and allow_bangumi_pages and (not local_rows or not known_total or len(local_rows)<known_total or len(indexed_episodes)>1):
             cached=self.public_overview.cached_episode_page(bangumi_id,offset,page_size)
             if cached:
                 # Keep TMDB stills only when the selected season and episode
                 # relation is exact.  The Bangumi page still controls order.
                 public_rows=cached.get('episodes') or []
                 cross_season,indexed=self.indexed_episode_targets(bangumi_id,scope,public_rows,local_rows)
+                self.save_indexed_episode_mappings(detail.get('id') or str(ident),bangumi_id,indexed)
                 page_rows=self._merge_episode_page([*local_rows,*cross_season],public_rows,selected,[*manual_mappings,*indexed])
                 rows=self.detail_episodes(page_rows)
                 if any(isinstance(item,dict) and (item.get('tmdb_id') or item.get('provider')=='TMDB' or
@@ -622,7 +653,6 @@ class Catalog:
                     self._save_episode_mappings(detail.get('id') or str(ident),bangumi_id,tmdb_source_rows,cached.get('episodes') or [],selected)
                 total=cached['total']
                 source='bangumi'
-            provider_total=self.public_overview.episode_total(bangumi_id)
             if provider_total is not None:total=provider_total
             elif cached and cached.get('total')==1000 and cached.get('source')!='v0':
                 # The legacy subject index is capped at 1000 regular episodes.
@@ -823,7 +853,7 @@ class Catalog:
     def browse_subject(self,work):
         if work.get('tmdb_link_conflict') or (work.get('tmdb_mapping') or {}).get('status')=='multiple_works':
             return ''
-        return self.public_overview.valid_id((work.get('provider_ids') or {}).get('bangumi'))
+        return PublicOverview.valid_id((work.get('provider_ids') or {}).get('bangumi'))
 
     def catalogue_ratings(self,work):
         ids=work.get('provider_ids') or {}
@@ -896,14 +926,28 @@ class Catalog:
         season_data=next((item for item in tmdb.get('seasons') or []
                           if item.get('season_number')==season),{}) if season is not None else {}
         bangumi=self.public_bangumi_data((work.get('provider_ids') or {}).get('bangumi'),cache)
+        bid=self.public_overview.valid_id((work.get('provider_ids') or {}).get('bangumi'))
+        work_seasons=next((item for item in (work.get('seasons') or []) if isinstance(item,dict) and item.get('season_number')==season),{}) if season is not None else {}
+        bgm_detail=self.public_overview.cached_detail(bid) if bid and hasattr(self,'store') else {}
+        bgm_total=self.public_overview.episode_total(bid) if bid and hasattr(self,'store') else None
 
         total=None
         for candidate in (work.get('total_episodes'),work.get('season_episode_count'),
+                          work_seasons.get('episode_count'),
                           season_data.get('episode_count'),
                           tmdb.get('episode_count') if season is None else None,
-                          bangumi.get('total_episodes'),bangumi.get('episode_count')):
+                          work.get('bangumi_episode_count'),bgm_detail.get('eps_count'),
+                          bangumi.get('total_episodes'),bangumi.get('episode_count'),bgm_total):
             total=self._positive_int(candidate)
             if total is not None:break
+        if (work.get('tmdb_mapping') or {}).get('episode_start') and (work.get('tmdb_mapping') or {}).get('episode_end'):
+            start_ep=self._positive_int(work['tmdb_mapping'].get('episode_start'))
+            end_ep=self._positive_int(work['tmdb_mapping'].get('episode_end'))
+            if start_ep and end_ep and end_ep>=start_ep:
+                total=end_ep-start_ep+1
+        if bgm_total and total and bgm_total>total and season==1 and (work.get('tmdb_mapping') or {}).get('status')=='linked':
+            if not tmdb.get('number_of_seasons') or int(tmdb.get('number_of_seasons') or 0)>1:
+                if bgm_total>total*2:total=bgm_total
         if work.get('media_type')=='movie' or (scope and scope[0]=='movie'):
             total=1
 
@@ -928,11 +972,16 @@ class Catalog:
             actual_numbers={number for number,date in dated_numbers if datetime.date.fromisoformat(date)<=today}
             actual_dates=[date for _,date in dated_numbers if datetime.date.fromisoformat(date)<=today]
             # A sparse snapshot is not a count.  Only a contiguous confirmed
-            # history from episode one can establish an aired total.
+            # history from episode one (or the mapped cour start) can establish an aired total.
             if actual_numbers:
-                end=1
-                while end in actual_numbers:end+=1
-                if end-1==max(actual_numbers):aired_count=end-1
+                cour_start=self._positive_int((work.get('tmdb_mapping') or {}).get('episode_start')) or 1
+                start=cour_start if cour_start in actual_numbers else 1
+                if start in actual_numbers:
+                    end=start
+                    while end in actual_numbers:end+=1
+                    if end-1==max(actual_numbers):aired_count=end-start
+        if bgm_total and aired_count and total and total==bgm_total and bgm_total>aired_count*2:
+            aired_count=bgm_total
         if aired_count is None:
             last=tmdb.get('last_episode_to_air')
             last_date=self._verified_date(last.get('air_date')) if isinstance(last,dict) else None
@@ -954,12 +1003,14 @@ class Catalog:
         if isinstance(raw,(int,float)) and not isinstance(raw,bool) and raw>0:popularity['tmdb']=float(raw)
 
         status=work.get('status')
-        tmdb_status=str(tmdb.get('status') or '').lower()
+        tmdb_status=str(work.get('series_status') or tmdb.get('status') or '').lower()
         provider_status={'ended':'FINISHED','released':'FINISHED','canceled':'CANCELLED',
                          'cancelled':'CANCELLED','returning series':'RELEASING'}.get(tmdb_status)
         mapped_status=provider_status if season is None else None
         if mapped_status and status in (None,'UNKNOWN','','NOT_YET_RELEASED'):
             status=mapped_status
+        elif aired_count and total and aired_count>=total and status in (None,'UNKNOWN','','NOT_YET_RELEASED') and (provider_status=='FINISHED' or latest):
+            status='FINISHED' if provider_status=='FINISHED' else 'RELEASING' if provider_status=='RELEASING' else 'FINISHED'
         # A prior first-air date alone is not proof that a planned work aired;
         # keep the uncertainty visible instead of manufacturing RELEASING.
         first=self._verified_date(work.get('air_date') or tmdb.get('first_air_date'))
@@ -1114,22 +1165,31 @@ class Catalog:
                 'cache_key':cache_key,'verified':True,'placeholder':False,
                 'mime_type':row.get('mime_type'),'size':row.get('size')}
 
-    def browse_backdrop(self,work,artwork_cache=None):
+    def browse_backdrop_candidates(self,work,artwork_cache=None):
         scope=self.tmdb_scope(work)
-        if not scope:return ''
-        kind,number,season,episode=scope
+        if not scope:return []
+        kind,number,season,_=scope
         key=self.browse_artwork_key(scope)
         artwork=(self.store.cache_get(key,stale=True) if artwork_cache is None else artwork_cache.get(key)) or {}
         public=self.public_tmdb_data(kind,number)
-        normalize=lambda value:self.metadata.artwork_url(value,'w1280')
-        blocked={normalize(url) for url in artwork.get('excluded_backdrops') or []}
-        gallery=[normalize(url) for url in artwork.get('backdrops') or []]
-        parent=normalize(public.get('backdrop_url'))
-        own=normalize(work.get('backdrop_url'))
-        if kind=='tv' and (season!=1 or episode is not None):
-            # Series artwork is not a match for an explicitly different season or a special.
-            return own if episode is None and own and own!=parent and own not in gallery and own not in blocked else ''
-        return next((url for url in [own,*gallery,parent] if url and url not in blocked),'')
+        normalize=lambda value:Metadata.artwork_url(value,'w1280')
+        blocked={normalize(url) for url in (artwork.get('excluded_backdrops') or []) if normalize(url)}
+        exact=self.store.cache_get(self.tmdb_cache_key('tmdb:v3',scope),stale=True) or {}
+        legacy=work.get('detail_artwork') or {}
+        own=[work.get('backdrop_url'),*(legacy.get('backdrops') or [])]
+        season_rows=[row for row in public.get('seasons') or [] if row.get('season_number')==season]
+        scoped=[exact.get('backdrop_url'),exact.get('backdrop_path')]
+        scoped.extend(row.get('backdrop_url') or row.get('backdrop_path') for row in season_rows)
+        textless=[*(artwork.get('backdrops') or [])]
+        normal=[*(artwork.get('normal_backdrops') or []),public.get('backdrop_url'),public.get('backdrop_path')]
+        preferred=[url for value in [*own,*scoped,*textless] if (url:=normalize(value)) and url not in blocked]
+        if preferred:
+            fallback=[url for value in normal if (url:=normalize(value)) and url not in blocked]
+            return list(dict.fromkeys([*preferred,*fallback]))
+        return list(dict.fromkeys(url for value in normal if (url:=normalize(value)) and url not in blocked))
+
+    def browse_backdrop(self,work,artwork_cache=None):
+        return next(iter(self.browse_backdrop_candidates(work,artwork_cache)),'')
 
     def browse_presentations(self,works):
         rows=list(works)
@@ -1160,7 +1220,7 @@ class Catalog:
         facts=self.browse_facts(work,values)
         return {'id':work['id'],'title':data['homeTitle'],'title_zh':chinese(data['homeTitle']),
                 'homePoster':data['homePoster'],'homePosterFallback':data['homePosterFallback'],
-                **{key:data[key] for key in ('textlessPoster','textlessPosterState','textlessBackdrop','textlessBackdropState')},
+                **{key:data[key] for key in ('textlessPoster','textlessPosterState','textlessBackdrop','textlessBackdropState','poster_candidates','backdrop_candidates','logo_candidates')},
                 'backdrop_url':self.browse_backdrop(work,values),'overviewZh':overview,
                 'ratings':self.catalogue_ratings(work),'status':facts.get('status',work.get('status')),'genres':work.get('genres'),
                 'bangumi_id':bid or None,
@@ -1199,39 +1259,75 @@ class Catalog:
             title=self.metadata.display_title(title,season)
         return title
 
+    def image_candidates(self,scope,kind,urls):
+        """Keep exact provider URLs after local cache URLs for browser fallback."""
+        result=[]
+        for url in urls:
+            if not url:continue
+            cached=self.artwork_cache.candidate_url(scope,kind,url) if hasattr(self,'store') else ''
+            for candidate in (cached,url):
+                if candidate and candidate not in result:result.append(candidate)
+        return result
+
     def home_presentation(self,work,public_covers=None):
         title=self.home_title(work)
         scope=self.tmdb_scope(work)
-        poster=''
-        if scope:
-            key=self.tmdb_cache_key('tmdb:poster-ja:v1',scope[:3])
-            with self._lock:
-                cached=self._home_posters.get(key,('',0))[0]
-            url=cached or self._public_posters.get(self.tmdb_cache_key('',scope[:3]).lstrip(':'),'')
-            poster=self.metadata.artwork_url(url,'w500')
-        # These are existing poster fields, never a banner, backdrop, still or title logo.
-        candidates=[poster]
-        mikan_poster=work.get('mikan_poster_url')
-        original=work.get('poster_url') or work.get('image')
-        if original and original!=mikan_poster and not work.get('tmdb_link_conflict') and original!=work.get('backdrop_url'):
-            candidates.append(original)
+        candidates=[]
         if scope:
             kind,ident,season,_=scope
+            self.public_tmdb_data(kind,ident)  # initializes exact offline artwork indexes
+            key=self.tmdb_cache_key('tmdb:poster-ja:v1',scope[:3])
+            with self._lock:cached=self._home_posters.get(key,('',0))[0]
+            candidates.extend([cached,self._public_posters.get(self.tmdb_cache_key('',scope[:3]).lstrip(':'))])
             public=self.public_tmdb_data(kind,ident)
-            if season is not None:
-                candidates.append(self.metadata.artwork_url(self._public_season_posters.get(f'{ident}:{season}'),'w500'))
-            if kind=='movie' or season==1:
-                candidates.append(self.metadata.artwork_url(public.get('poster_url') or public.get('poster_path'),'w500'))
-        if len({url for url in candidates if url})<2:
-            bid=self.public_overview.valid_id((work.get('provider_ids') or {}).get('bangumi'))
-            if bid:
-                candidates.append(self.public_overview.cached_poster(bid) if public_covers is None else public_covers.get(bid))
-        candidates.append(mikan_poster)
-        candidates=list(dict.fromkeys(url for url in candidates if url))
-        poster,backup=(candidates+['',''])[:2]
+            exact=self.store.cache_get(self.tmdb_cache_key('tmdb:v3',scope),stale=True) or {}
+            candidates.extend([exact.get('poster_url'),exact.get('poster_path')])
+            if kind=='tv':
+                candidates.append(self._public_season_posters.get(f'{ident}:{season}'))
+                candidates.extend(row.get('poster_url') or row.get('poster_path') for row in public.get('seasons') or []
+                                  if row.get('season_number')==season)
+            if kind=='movie' or season==1 or not public.get('number_of_seasons'):
+                candidates.append(public.get('poster_url') or public.get('poster_path'))
+            # A work-local TMDB poster belongs to the already confirmed scope.
+            candidates.append(work.get('poster_url') if work.get('poster_url')!=work.get('backdrop_url') else '')
+        candidates=list(dict.fromkeys(url for value in candidates if (url:=Metadata.artwork_url(value,'w500'))))
+        bid=self.browse_subject(work)
+        if bid:
+            public=self.public_bangumi_data(bid)
+            images=public.get('images') or {}
+            values=[self.public_overview.cached_poster(bid) if public_covers is None else public_covers.get(bid),
+                    *(images.get(key) for key in ('large','medium','common'))]
+            candidates.extend(url for value in values if (url:=self.public_overview.poster_url(value)) and url not in candidates)
+        tmdb_urls=[url for url in candidates if Metadata.artwork_url(url,'w500')]
+        bgm_urls=[url for url in candidates if self.public_overview.poster_url(url)]
         textless_poster=self.textless_artwork(work,'poster')
         textless_backdrop=self.textless_artwork(work,'backdrop')
+        reviewed_poster=[textless_poster['url']] if textless_poster['url'] else []
+        candidates=list(dict.fromkeys([
+            *reviewed_poster,
+            *(self.image_candidates(self._artwork_scope_string(scope),'poster',tmdb_urls) if scope else []),
+            *(self.image_candidates('bgm:subject:'+bid,'poster',bgm_urls) if bid else bgm_urls),
+        ]))
+        poster,backup=(candidates+['',''])[:2]
+        backdrops=list(dict.fromkeys(url for url in (textless_backdrop['url'],*self.browse_backdrop_candidates(work)) if url))
+        logos=[]
+        if scope:
+            public=self.public_tmdb_data(*scope[:2])
+            art=self.store.cache_get(self.browse_artwork_key(scope),stale=True) or {}
+            values=art.get('logos',[]) if art.get('logo_language')=='ja' else []
+            values=[*values,*(self._public_logos.get(f'{scope[0]}:{scope[1]}') or [])]
+            legacy=work.get('detail_artwork') or {}
+            if legacy.get('logo_language')=='ja':values.extend(legacy.get('logos') or [])
+            if work.get('logo_language')=='ja':values.append(work.get('logo_url'))
+            values.extend(Metadata.select_artwork({'logos':work.get('logos') or []})['logos'])
+            logos=self.scoped_logos(work,scope[:2],values,public)
+            logos=list(dict.fromkeys(url for value in logos if (url:=Metadata.artwork_url(value))))
+        if scope:
+            reviewed=[textless_backdrop['url']] if textless_backdrop['url'] else []
+            backdrops=list(dict.fromkeys([*reviewed,*self.image_candidates(self._artwork_scope_string(scope),'backdrop',[url for url in backdrops if Metadata.artwork_url(url,'w1280')])]))
+            logos=self.image_candidates(self._artwork_scope_string(scope),'other',logos)
         return {'homeTitle':title,'homePoster':poster,'homePosterFallback':backup,
+                'poster_candidates':candidates,'backdrop_candidates':backdrops,'logo_candidates':logos,
                 'textlessPoster':textless_poster['url'],'textlessPosterState':textless_poster,
                 'textlessBackdrop':textless_backdrop['url'],'textlessBackdropState':textless_backdrop}
 
@@ -1349,6 +1445,11 @@ class Catalog:
         credits=work.get('credits') or {}
         if not any(credits.values()):credits=public.get('credits') or {}
         result['credits']=self.detail_credits(credits)
+        for group in result['credits'].values():
+            for person in group:
+                person['profile_candidates']=self.image_candidates(self._artwork_scope_string(scope),'person',person.get('profile_candidates') or []) if scope else person.get('profile_candidates') or []
+                for actor in person.get('voice_actors') or []:
+                    actor['profile_candidates']=self.image_candidates(self._artwork_scope_string(scope),'person',actor.get('profile_candidates') or []) if scope else actor.get('profile_candidates') or []
         companies=work.get('production_companies') or public.get('production_companies') or []
         result['production_companies']=self.detail_companies(companies)
 
@@ -1368,8 +1469,8 @@ class Catalog:
                     result['bangumi_episode_count']=cached['eps_count']
                 if not result['relations']:
                     result['relations']=self.detail_related(cached.get('relations') or [],'relation',namespace='bangumi')
-                if not result['characters']:
-                    result['characters']=self.bangumi_characters(cached.get('characters') or [])
+                exact_characters=self.bangumi_characters(cached.get('characters') or [])
+                if exact_characters:result['characters']=exact_characters
                 if self.public_overview.should_refresh_detail(bangumi_id):
                     result['metadata_pending']=True
                     self.queue_public_detail(bangumi_id)
@@ -1388,7 +1489,7 @@ class Catalog:
             row_season=normalized.get('season_number')
             if episode is not None and number!=episode:continue
             value={k:normalized.get(k) for k in ('id','season_number','episode_number','air_date','runtime','duration',
-                'bangumi_episode_number','mapping_source','still_state','tmdb_id') if normalized.get(k) is not None}
+                'bangumi_episode_number','bangumi_episode_id','mapping_source','still_state','tmdb_id') if normalized.get(k) is not None}
             value['title_zh']=normalized.get('title_zh') or normalized.get('name') or normalized.get('title') or ''
             value['title']=normalized.get('title') or normalized.get('name') or ''
             value['overviewZh']=chinese(normalized.get('overviewZh'),overview=True) or Catalog.local_overview(normalized)
@@ -1421,20 +1522,23 @@ class Catalog:
         """
         base=self.tmdb_scope(work or {})
         if not base or base[0] != 'tv':
-            return [{**item,'still_url':'','still_state':'MAPPING_AMBIGUOUS'} for item in (episodes or [])]
+            return [{**item,'still_url':'','still_candidates':[],'still_state':'MAPPING_AMBIGUOUS'} for item in (episodes or [])]
         result=[]
         for item in episodes or []:
             if item.get('still_state')=='MAPPING_AMBIGUOUS':
-                result.append({**item,'still_url':''});continue
+                result.append({**item,'still_url':'','still_candidates':[]});continue
             number=item.get('episode_number')
             season=item.get('season_number') if isinstance(item.get('season_number'),int) else base[2]
-            if not isinstance(number,int) or number<1 or not isinstance(season,int) or season<0:
-                result.append({**item,'still_state':'MAPPING_AMBIGUOUS'});continue
+            if (type(number) is not int or number<1 or type(season) is not int or (season!=base[2] and not (item.get('bangumi_episode_id') and item.get('mapping_source') in {'open-ani','manual'}))
+                    or (base[3] is not None and number!=base[3])
+                    or (item.get('tmdb_id') is not None and str(item['tmdb_id'])!=base[1])):
+                result.append({**item,'still_url':'','still_candidates':[],'still_state':'MAPPING_AMBIGUOUS'});continue
             scope=(base[0],base[1],season,number)
             cache_scope=self._artwork_scope_string(scope)
             cached=self.artwork_cache.get(cache_scope,'episode')
             value=dict(item)
-            raw=value.get('still_url')
+            raw=Metadata.artwork_url(value.get('still_url'),'w780')
+            value['still_url']=raw
             if cached:
                 value['still_url']='/api/artwork/'+urllib.parse.quote(cached['cache_key'],safe='')
                 value['still_cache_key']=cached['cache_key']
@@ -1451,6 +1555,7 @@ class Catalog:
                 else:
                     value['still_state']='UNFETCHED'
                 self.queue_episode_artwork(scope,raw)
+            value['still_candidates']=list(dict.fromkeys(url for url in (value.get('still_url'),raw) if url))
             result.append(value)
         return result
 
@@ -1480,6 +1585,9 @@ class Catalog:
                 item['voice_actors']=[{'id':v.get('id'),'name':v.get('name') or v.get('original_name') or '',
                                        'profile_url':Metadata.artwork_url(v.get('profile_url') or v.get('profile_path'),'w185')}
                                       for v in voices if isinstance(v,dict) and (v.get('name') or v.get('original_name'))]
+                item['profile_candidates']=[item['profile_url']] if item['profile_url'] else []
+                for actor in item['voice_actors']:
+                    actor['profile_candidates']=[actor['profile_url']] if actor['profile_url'] else []
                 result[group].append(item)
         return result
 
@@ -1491,7 +1599,7 @@ class Catalog:
             # them in the cast section and only attach a character image when the
             # exact Bangumi character endpoint supplies one.
             result.append({'id':row.get('id'),'name':row.get('character') or row.get('name') or '',
-                           'profile_url':'','voice_actors':row.get('voice_actors') or []})
+                           'profile_url':'','profile_candidates':[],'voice_actors':row.get('voice_actors') or []})
         return result[:24]
 
     def bangumi_characters(self,rows):
@@ -1511,6 +1619,16 @@ class Catalog:
             role=str(row.get('relation') or '')
             result.append({'id':row.get('id'),'name':name,'role':role if role in roles else '',
                            'profile_url':self.public_overview.image_url(image),'voice_actors':voices})
+        for item in result:
+            item['profile_candidates']=[item['profile_url']] if item['profile_url'] else []
+            for actor in item['voice_actors']:
+                actor['profile_candidates']=[actor['profile_url']] if actor['profile_url'] else []
+        for item in result:
+            if str(item.get('id') or '').isdigit():
+                item['profile_candidates']=self.image_candidates('bgm:character:'+str(item['id']),'person',item['profile_candidates'])
+            for actor in item['voice_actors']:
+                if str(actor.get('id') or '').isdigit():
+                    actor['profile_candidates']=self.image_candidates('bgm:person:'+str(actor['id']),'person',actor['profile_candidates'])
         result.sort(key=lambda item:roles.get(item['role'],5))
         return result[:24]
 
@@ -1537,10 +1655,22 @@ class Catalog:
             strict=self.textless_artwork(local,'poster') if local else {
                 'url':'','cache_key':'','verified':False,'placeholder':True,
                 'reason':'ARTWORK_MAPPING_REQUIRED'}
+            presentation=self.home_presentation(local) if local and hasattr(self,'store') else {}
+            facts=self.browse_facts(local) if local and hasattr(self,'store') else {}
+            rel_scope=f'bgm:subject:{provider_id}' if namespace=='bangumi' else f"{'movie' if row.get('media_type')=='movie' else 'tv'}:{provider_id}"
+            external_posters=self.image_candidates(rel_scope,'poster',[image] if image else [])
             result.append({'id':local.get('id','') if local else '','provider_id':str(provider_id),'title':title,
                            'relation':row.get('relation') or row.get('type_name') or kind,
                            'poster_url':image,'textlessPoster':strict['url'],
+                           'poster_candidates':presentation.get('poster_candidates') or external_posters,
+                           'backdrop_candidates':presentation.get('backdrop_candidates') or [],
+                           'logo_candidates':presentation.get('logo_candidates') or [],
                            'textlessPosterState':strict,
+                           'bangumi_id':self.browse_subject(local) or None if local else None,
+                           'ratings':self.catalogue_ratings(local) if local else {},
+                           'genres':local.get('genres') if local else [],
+                           'status':facts.get('status',local.get('status')) if local else None,
+                           'release_season':local.get('release_season') if local else None,
                            'year':(local or {}).get('year') or (int(released[:4]) if released else None)})
             if len(result)>=18:break
         return result
@@ -1612,6 +1742,8 @@ class Catalog:
         if type(season) is not int or season<0:return None
         episode=mapping.get('episode') if status=='episode_scope' else None
         if status=='episode_scope' and (type(episode) is not int or episode<1):return None
+        if episode is not None and season>0 and str(work.get('format') or '').upper() in {'TV','TV_SHORT','ONA'}:
+            episode=None
         return kind,str(ident),season,episode
 
     def mikan_work(self,rows,bangumi_id=None):
@@ -1744,7 +1876,7 @@ class Catalog:
         if cached.get('title'):out['series_title']=cached['title']
         if cached.get('tmdbTitle'):out['tmdbTitle']=cached['tmdbTitle']
         for field in ['poster_url','backdrop_url','overview','overview_zh','genres','episodes','seasons','credits',
-                      'production_companies','relations','recommendations','known_seasons']:
+                      'production_companies','relations','recommendations','known_seasons','season_episode_count','series_status']:
             if field=='credits' and not any((cached.get('credits') or {}).values()):continue
             if cached.get(field):out[field]=cached[field]
         if out.get('poster_url'):out['image']=out['poster_url']
@@ -1809,7 +1941,9 @@ class Catalog:
         blocked=set(cached.get('excluded_backdrops') or [])
         backdrops=[url for url in cached.get('backdrops',[]) if url not in blocked]
         if not backdrops:
-            legacy=[self.metadata.artwork_url(url,'w1280') for url in (work.get('backdrop_url'),public.get('backdrop_url'))]
+            legacy=[self.metadata.artwork_url(url,'w1280') for url in (
+                *(cached.get('normal_backdrops') or []), work.get('backdrop_url'), public.get('backdrop_url')
+            )]
             backdrops=list(dict.fromkeys(url for url in legacy if url and url not in blocked))
         logos=self.scoped_logos(work,identity,logos,public)
         out['detail_artwork']={'backdrops':backdrops,'logos':logos,'logo_language':'ja' if logos else None,
@@ -1839,20 +1973,31 @@ class Catalog:
             generic=entry.get('generic') or []
             specific=(entry.get('seasons') or {}).get(str(season),[]) if season is not None else []
             return list(dict.fromkeys(url for value in [*specific,*generic] if (url:=self.metadata.artwork_url(value))))
-        if season is None:return []
+        if season is None or not candidates:return []
         known={n for n in work.get('known_seasons') or [] if type(n) is int and n>0}
-        with self._lock:cached=self._logo_seasons.get(ident)
+        known.add(season)
+        public=public or {}
+        if any(n>1 for n in known) or len(known)>1 or int(public.get('number_of_seasons') or 0)>1:return []
+        with self._lock:
+            if self._seed_logo_seasons is None:
+                index={}
+                for row in self.seed_query("SELECT payload FROM works WHERE json_extract(payload,'$.tmdb_id') IS NOT NULL"):
+                    item=json.loads(row['payload'])
+                    linked=self.tmdb_scope(item)
+                    if linked and linked[0]=='tv' and linked[2]>0:
+                        index.setdefault(linked[1],set()).add(linked[2])
+                self._seed_logo_seasons=index
+            seed_cached=self._seed_logo_seasons.get(ident) or set()
+            cached=self._logo_seasons.get(ident)
         if cached is None:
-            rows=self.seed_query("SELECT payload FROM works WHERE CAST(json_extract(payload,'$.tmdb_id') AS TEXT)=?",(ident,))
-            rows+=self.store.all("SELECT payload FROM catalog_works WHERE CAST(json_extract(payload,'$.tmdb_id') AS TEXT)=?",(ident,))
-            cached=set()
+            rows=self.store.all("SELECT payload FROM catalog_works WHERE CAST(json_extract(payload,'$.tmdb_id') AS TEXT)=?",(ident,))
+            cached=set(seed_cached)
             for row in rows:
                 linked=self.tmdb_scope(json.loads(row['payload']))
                 if linked and linked[:2]==identity and linked[2]>0:cached.add(linked[2])
             with self._lock:self._logo_seasons[ident]=cached
-        known.update(cached);known.add(season)
-        public=public or {}
-        if any(n>1 for n in known) or len(known)>1 or int(public.get('number_of_seasons') or 0)>1:return []
+        known.update(cached)
+        if any(n>1 for n in known) or len(known)>1:return []
         return candidates
 
     def person(self,ident):

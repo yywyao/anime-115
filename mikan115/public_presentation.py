@@ -15,7 +15,7 @@ class PublicOverview:
     endpoint = 'https://api.bgm.tv/v0/subjects/'
     poster_hosts = {'lain.bgm.tv', 'lain.bangumi.tv'}
     poster_path = re.compile(r'^/(?:r/[1-9][0-9]*/)?pic/cover(?:/[A-Za-z0-9_-]+)+\.(?:jpg|jpeg|png|webp)$', re.I)
-    image_path = re.compile(r'^/(?:r/[1-9][0-9]*/)?pic/(?:cover|crt)(?:/[A-Za-z0-9_-]+)+\.(?:jpg|jpeg|png|webp)$', re.I)
+    image_path = re.compile(r'^/(?:r/[1-9][0-9]*/)?pic/(?:cover|crt|person|prsn)(?:/[A-Za-z0-9_-]+)+\.(?:jpg|jpeg|png|webp)$', re.I)
 
     def __init__(self, store, http=None, *, ttl=86400, retry_ttl=900):
         self.store = store
@@ -78,11 +78,12 @@ class PublicOverview:
         if not isinstance(value,str):return ''
         try:url=urllib.parse.urlsplit(value)
         except ValueError:return ''
-        if url.scheme!='https' or url.hostname not in cls.poster_hosts or url.username or url.password or url.query or url.fragment:return ''
+        if url.scheme!='https' or url.hostname not in cls.poster_hosts or url.username or url.password or url.fragment:return ''
+        if url.query and not re.fullmatch(r'r=[0-9]{1,16}',url.query):return ''
         try:
             if url.port is not None:return ''
         except ValueError:return ''
-        return value if cls.image_path.fullmatch(url.path) else ''
+        return urllib.parse.urlunsplit((url.scheme,url.netloc,url.path,'','')) if cls.image_path.fullmatch(url.path) else ''
 
     def cached(self, bangumi_id, *, stale=True):
         key=self.cache_key(bangumi_id)
@@ -154,7 +155,7 @@ class PublicOverview:
             if isinstance(duration,str):
                 minutes=re.fullmatch(r'(\d{1,3})(?:\s*m|\s*分钟)',duration.strip(),re.I)
                 duration=int(minutes[1]) if minutes else None
-            normalized.setdefault(int(number),{'id':row.get('id'),'episode_number':int(number),
+            normalized.setdefault(int(number),{'id':row.get('id'),'bangumi_episode_id':row.get('id'),'bangumi_episode_number':int(number),'episode_number':int(number),
                 'title':row.get('name') or '','title_zh':row.get('name_cn') or '',
                 'air_date':row.get('airdate'),'overview':row.get('desc') or '',
                 'duration':duration if type(duration) is int and 0<duration<=999 else None})
@@ -221,7 +222,8 @@ class PublicOverview:
         ident=self.valid_id(bangumi_id)
         if not ident or self.store.cache_get(self.detail_retry_key(ident)) is not None:return False
         cached=self.cached_detail(ident,stale=False)
-        return not cached or not cached.get('complete',True)
+        has_detail_payload=bool(cached and (cached.get('detail_fetched') or cached.get('characters') or cached.get('relations') or cached.get('episodes')))
+        return not cached or cached.get('presentation_version')!=2 or not has_detail_payload or not cached.get('complete',True) or (cached.get('actors_pending',False) and self.store.cache_get('bangumi:actors-retry:v1:'+ident) is None)
 
     def should_refresh(self, bangumi_id, *, need_overview=True, need_poster=False):
         ident=self.valid_id(bangumi_id)
@@ -242,9 +244,12 @@ class PublicOverview:
         for key in ('large','medium','common','small','grid'):
             poster=self.poster_url(images.get(key))
             if poster:break
-        detail={'id':int(ident),'type':data.get('type'),'eps_count':data.get('eps_count'),
+        eps_count=data.get('eps_count')
+        if type(eps_count) is not int or eps_count<=0:
+            eps_count=data.get('eps') if type(data.get('eps')) is int and data['eps']>0 else data.get('total_episodes')
+        detail={'id':int(ident),'type':data.get('type'),'eps_count':eps_count,
                 'relations':data.get('relations') or [],'characters':data.get('characters') or [],
-                'infobox':data.get('infobox') or [],'complete':not isinstance(data.get('eps_count'),int)}
+                'infobox':data.get('infobox') or [],'presentation_version':2,'detail_fetched':False,'complete':False}
         collection=data.get('collection')
         count=collection.get('collect') if isinstance(collection,dict) else None
         if type(count) is int and count>=0:
@@ -255,33 +260,75 @@ class PublicOverview:
         """Fetch one exact subject for relations and verified public metadata."""
         ident=self.valid_id(bangumi_id)
         if not ident:return {}
-        data=self.http.json('GET',self.endpoint+ident,headers={'User-Agent':'Mikan115/1.0 (public catalog)'})
-        if str(data.get('id'))!=ident or data.get('type') not in (None,2):
-            raise ProviderError('BANGUMI_ID_MISMATCH','Bangumi 作品不一致，请重试')
+        fresh=self.store.cache_get(self.detail_key(ident))
+        if isinstance(fresh,dict) and str(fresh.get('id'))==ident and not fresh.get('detail_fetched'):
+            data=fresh
+        else:
+            data=self.http.json('GET',self.endpoint+ident,headers={'User-Agent':'Mikan115/1.0 (public catalog)'})
+            if str(data.get('id'))!=ident or data.get('type') not in (None,2):
+                raise ProviderError('BANGUMI_ID_MISMATCH','Bangumi 作品不一致，请重试')
         headers={'User-Agent':'Mikan115/1.0 (public catalog)'}
         previous=self.cached_detail(ident)
         complete=True
-        def listing(url,*,allow_list=False):
+        actors_pending=False
+        def listing(url,*,allow_list=False,required=True):
             nonlocal complete
             try:
                 value=self.http.json('GET',url,headers=headers,allow_list=allow_list)
             except ProviderError:
-                complete=False
+                if required:complete=False
                 return None
             rows=value if isinstance(value,list) else value.get('data') if isinstance(value,dict) else None
             if isinstance(rows,list):return rows
-            complete=False
+            if required:complete=False
             return None
         subject_url=self.endpoint+ident
         characters=data.get('characters') or listing(subject_url+'/characters',allow_list=True)
+        if characters is not None:
+            enriched=[]
+            old={str(row.get('id')):row for row in previous.get('characters') or [] if isinstance(row,dict)}
+            roles={'主角':1,'配角':2,'客串':3,'闲角':4}
+            ordered=sorted((row for row in characters if isinstance(row,dict)),key=lambda row:roles.get(row.get('relation'),5))
+            for row in ordered[:24]:
+                if not isinstance(row,dict):continue
+                row=dict(row)
+                character_id=self.valid_id(row.get('id'))
+                if character_id and not (row.get('actors') or row.get('voice_actors')) and self.store.cache_get('bangumi:actors-retry:v1:'+ident) is None:
+                    people=listing(self.endpoint.replace('/subjects/','/characters/')+character_id+'/persons',allow_list=True,required=False)
+                    if people is None:
+                        actors_pending=True
+                        self.store.cache_set('bangumi:actors-retry:v1:'+ident,True,900)
+                        row['actors']=old.get(character_id,{}).get('actors') or []
+                    else:
+                        # Character appearances span multiple seasons; only
+                        # this subject's explicit voice relation is accepted.
+                        row['actors']=[person for person in people if isinstance(person,dict)
+                            and str(person.get('subject_id'))==ident]
+                elif character_id and not (row.get('actors') or row.get('voice_actors')):
+                    actors_pending=True
+                    row['actors']=old.get(character_id,{}).get('actors') or []
+                enriched.append(row)
+            characters=enriched
         relations=data.get('relations') or listing(subject_url+'/subjects',allow_list=True)
         episodes=data.get('episodes') or listing(self.endpoint.replace('/subjects/','/episodes')+'?'+
                          urllib.parse.urlencode({'subject_id':ident,'type':0,'limit':24,'offset':0}))
-        return {'id':int(ident),'type':data.get('type'),'eps_count':data.get('eps_count'),
+        images=data.get('images') or {}
+        poster=next((url for key in ('large','medium','common','small','grid') if (url:=self.poster_url(images.get(key)))),'')
+        if poster:self.store.cache_set(self.poster_key(ident),poster,self.ttl)
+        overview=chinese(data.get('summary'),overview=True)
+        if overview:self.store.cache_set(self.cache_key(ident),overview,self.ttl)
+        collection=data.get('collection')
+        count=collection.get('collect') if isinstance(collection,dict) else None
+        if type(count) is int and count>=0:
+            self.store.cache_set(self.facts_key(ident),{'collection':{'collect':count}},86400)
+        eps_count=data.get('eps_count')
+        if type(eps_count) is not int or eps_count<=0:
+            eps_count=data.get('eps') if type(data.get('eps')) is int and data['eps']>0 else data.get('total_episodes')
+        return {'id':int(ident),'type':data.get('type'),'eps_count':eps_count,
                 'relations':relations if relations is not None else previous.get('relations',[]),
                 'characters':characters if characters is not None else previous.get('characters',[]),
                 'episodes':self.episode_rows(episodes) if episodes is not None else previous.get('episodes',[]),
-                'infobox':data.get('infobox') or [],'complete':complete}
+                'infobox':data.get('infobox') or [],'presentation_version':2,'detail_fetched':True,'complete':complete,'actors_pending':actors_pending}
 
     def refresh_detail(self, bangumi_id, *, ttl=86400, retry_ttl=900):
         ident=self.valid_id(bangumi_id)

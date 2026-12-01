@@ -18,6 +18,7 @@ import urllib.parse
 
 from . import releases
 from .alist import Alist
+from .artwork_cache import ArtworkCache
 from .auth import Auth,public_user
 from .batch import Batch
 from .catalog import Catalog
@@ -382,8 +383,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path=='/api/artwork/cache':
                 self.session(admin=True)
                 return self.send_json({'stats':self.app.catalog.artwork_cache_stats(),'ocr':self.app.catalog.artwork_ocr_capability()})
-            m=re.fullmatch(r'/api/artwork/((?:episode|poster|backdrop|person|other):(?:tv|movie):\d+(?::s\d+)?(?::e\d+)?)',path)
-            if m:return self.send_artwork(m[1])
+            if path.startswith('/api/artwork/'):
+                cache_key=path.removeprefix('/api/artwork/')
+                if ArtworkCache.valid_key(cache_key):return self.send_artwork(cache_key)
             if path=='/api/catalog/cards':return self.send_json(self.app.catalog.browse_cards(q.get('ids','').split(',')))
             if path=='/api/calendar/month':
                 session=self.app.auth.session(self.session_token())
@@ -407,9 +409,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path=='/api/resource-search':
                 self.session()
                 return self.send_json(self.app.batch.resource_finder.search(q.get('work_id',''),None,q.get('source','all'),q.get('page','1'),q.get('q',''),
-                    group=q.get('group',''),refresh=q.get('refresh')=='1'))
+                    group=q.get('group',''),refresh=q.get('refresh')=='1',
+                    episode=q.get('episode'),season=q.get('season'),episode_id=q.get('episode_id')))
             if path=='/api/resource-inventory':
-                return self.send_json(self.app.batch.resource_inventory(self.session(),q.get('work_id')))
+                return self.send_json(self.app.batch.resource_inventory(self.session(),q.get('work_id'),
+                    episode=q.get('episode'),season=q.get('season'),episode_id=q.get('episode_id')))
             if path=='/api/favorite':
                 user=self.session();wid=q.get('canonicalId','');found=self.app.store.one('SELECT 1 AS yes FROM favorites WHERE user_id=? AND work_id=?',(user['id'],wid))
                 return self.send_json({'favorite':bool(found),'canonicalId':wid})
@@ -709,8 +713,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path=='/api/library/actions':
                 return self.send_json(self.app.batch.action(user,data),202 if 'digest' in data else 200)
             if path=='/api/resource-inventory':
-                if set(data)!={'work_id'}:raise AppError('INVALID_RELEASES','库存参数无效')
-                return self.send_json(self.app.batch.resource_inventory(user,data['work_id'],refresh=True))
+                if 'work_id' not in data or set(data)-{'work_id','episode','season','episode_id'}:
+                    raise AppError('INVALID_RELEASES','库存参数无效')
+                return self.send_json(self.app.batch.resource_inventory(user,refresh=True,**data))
             if path=='/api/resource-acquisitions':
                 return self.send_json(self.app.batch.acquire_resources(user,data),202)
             if path=='/api/transfers/import':

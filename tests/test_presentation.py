@@ -56,20 +56,24 @@ class LocalizedCatalog(unittest.TestCase):
         self.assertEqual(result['homePoster'],'https://image.tmdb.org/t/p/w500/first.jpg')
 
     def test_sequel_does_not_borrow_first_season_poster_or_lose_its_number(self):
+        cover='https://lain.bgm.tv/pic/cover/l/ab/cd/100.jpg'
+        self.store.cache_set('bangumi:poster:100',cover,60)
         sequel={**self.work,'title_zh_cn':'名侦探光之美少女！','tmdb_season':2,
                 'tmdb_mapping':{**self.work['tmdb_mapping'],'season':2}}
         result=self.catalog.home_presentation(sequel)
         self.assertEqual(result['homeTitle'],'名侦探光之美少女！ · 第 2 季')
-        self.assertEqual(result['homePoster'],self.work['mikan_poster_url'])
+        self.assertEqual(result['homePoster'],cover)
 
     def test_independent_poster_is_preferred_to_a_resource_site_cover(self):
+        cover='https://lain.bgm.tv/pic/cover/l/ab/cd/100.jpg'
+        self.store.cache_set('bangumi:poster:100',cover,60)
         sequel={**self.work,'tmdb_season':2,'poster_url':self.work['mikan_poster_url'],
                 'tmdb_mapping':{**self.work['tmdb_mapping'],'season':2}}
         self.catalog.public_tmdb_data('tv','77')
         self.catalog._public_season_posters={'77:2':'/season-two.jpg'}
-        result=self.catalog.home_presentation(sequel,{})
+        result=self.catalog.home_presentation(sequel)
         self.assertEqual(result['homePoster'],'https://image.tmdb.org/t/p/w500/season-two.jpg')
-        self.assertEqual(result['homePosterFallback'],self.work['mikan_poster_url'])
+        self.assertEqual(result['homePosterFallback'],cover)
 
     def test_detail_accepts_chinese_synopsis_and_suppresses_foreign_one(self):
         wrong={**self.work,'provider_ids':{}}

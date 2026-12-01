@@ -17,7 +17,10 @@ class BangumiHTTP:
 
     def json(self,method,url,**kwargs):
         self.lookups.append(url)
-        ident=int(url.rsplit('/',1)[1])
+        tail=url.split('?',1)[0].rsplit('/',1)[1]
+        if tail in {'characters','persons','relations','subjects'}:return []
+        if tail=='episodes':return {'data':[]}
+        ident=int(tail)
         return {'id':ident,'type':2,'summary':'主角在小镇认识了新的朋友。','images':{
             'large':f'https://lain.bgm.tv/pic/cover/l/00/12/{ident}_cover.jpg'}}
 
@@ -52,7 +55,7 @@ class AutomaticPresentation(unittest.TestCase):
         self.assertTrue(self.http.lookups[0].endswith('/200'))
         self.assertEqual(self.catalog.home_presentation(self.new)['homePoster'],'https://lain.bgm.tv/pic/cover/l/00/12/200_cover.jpg')
         self.assertEqual(self.catalog.work('next-season')['overviewZh'],'主角在小镇认识了新的朋友。')
-        self.assertEqual(len(self.http.lookups),1)
+        self.assertEqual(sum(1 for url in self.http.lookups if url.endswith('/200')),1)
 
     def test_configured_tmdb_warms_all_exact_assets_without_opening_a_page(self):
         self.catalog.save_works([self.new])

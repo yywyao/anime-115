@@ -140,14 +140,24 @@ class Batch:
         return self.queue(user, bid, chosen, rule,destination=destination)
 
     @staticmethod
-    def inventory_key(user, work_id):
-        return user['id'],bool(user.get('is_admin')),work_id
+    def inventory_key(user, work_id, season=None):
+        return user['id'],bool(user.get('is_admin')),work_id,season
 
-    def resource_inventory(self,user,work_id,*,refresh=False):
+    def resource_inventory(self,user,work_id,*,refresh=False,episode=None,season=None,episode_id=None):
         work_id=self.work_id(work_id)
         started=time.perf_counter()
-        (context,snapshot),state=self.preview_inventory.get(self.inventory_key(user,work_id),
-            lambda:self.inventory.snapshot(user,work_id,refresh=refresh),ttl=25,stale=90,refresh=refresh)
+        scoped_context=None
+        if any(value is not None for value in (episode,season,episode_id)):
+            work=self.catalog.local_work(work_id) or self.catalog.work(work_id,include_episodes=False)
+            base=self.inventory.context(work_id,work=work)
+            selection=self.resource_finder.episode_selection(base['work'],episode,season,episode_id)
+            if selection.season is not None and selection.season!=base['season']:
+                scoped_context=self.inventory.season_context(base,selection.season)
+        scoped=bool(scoped_context)
+        options={'context':scoped_context} if scoped else {}
+        key=self.inventory_key(user,work_id,scoped_context['season'] if scoped else None)
+        (context,snapshot),state=self.preview_inventory.get(key,
+            lambda:self.inventory.snapshot(user,work_id,refresh=refresh,**options),ttl=25,stale=90,refresh=refresh)
         return {'scope_key':context['scope_key'],'season':context['season'],
                 'owned':{target:sorted(self.inventory.owned(snapshot,target)) for target in releases.STORAGE_TARGETS},
                 'pending':snapshot['pending'],'verified':snapshot['cloud_verified'],'error':snapshot['error'],
@@ -156,7 +166,7 @@ class Batch:
 
     def acquire_resources(self,user,body):
         """Queue only the releases explicitly selected from a source page."""
-        if set(body)-{'work_id','provider','page','query','group','destination','release_ids'}:
+        if set(body)-{'work_id','provider','page','query','group','destination','release_ids','episode','season','episode_id'}:
             raise AppError('INVALID_RELEASES','资源选择无效')
         ident=self.work_id(body.get('work_id'))
         wanted=self.release_ids(body.get('release_ids'))
@@ -171,18 +181,26 @@ class Batch:
         if destination=='strm':self.strm.require_enabled()
         work=self.catalog.local_work(ident) or self.catalog.work(ident,include_episodes=False)
         mikan_id=work.get('mikan_id') or work.get('mikanBangumiId')
-        candidates,_,_,_,_=self.resource_finder.workset(work,mikan_id,provider,page,query,group=group,recheck=True)
+        coordinates=(body.get('episode'),body.get('season'),body.get('episode_id'))
+        selection=self.resource_finder.episode_selection(work,*coordinates)
+        candidates,_,_,_,_=self.resource_finder.workset(work,mikan_id,provider,page,query,group=group,recheck=True,
+                                                       selection=selection)
         grouped=self.grouped(candidates)
         if any(key not in grouped for key in wanted):
             raise AppError('RESOURCE_NOT_FOUND','资源已变化，请刷新资源',409)
         with self.workflow.connection_lock:
-            context,snapshot=self.inventory.snapshot(user,ident,refresh=True)
+            original=self.inventory.context(ident)
+            if str(original['mikan_id'] or '')!=str(mikan_id or '') or (
+                self.catalog.browse_subject(original['work'])!=self.catalog.browse_subject(work)
+                or self.catalog.tmdb_scope(original['work'])!=self.catalog.tmdb_scope(work)):
+                raise AppError('WORK_SOURCE_MISMATCH','作品关联已变化，请刷新资源',409)
+            if selection!=self.resource_finder.episode_selection(original['work'],*coordinates):
+                raise AppError('INVALID_RESOURCE_EPISODE','剧集关联已变化，请刷新详情',409)
+            scoped=bool(selection and selection.season is not None and selection.season!=original['season'])
+            checked=self.inventory.season_context(original,selection.season) if scoped else original
+            context,snapshot=self.inventory.snapshot(user,ident,refresh=True,context=checked)
             if not snapshot['cloud_verified']:
                 raise AppError('INVENTORY_UNAVAILABLE',snapshot['error'] or '库存核对失败，请重试',409)
-            if str(context['mikan_id'] or '')!=str(mikan_id or '') or (
-                self.catalog.browse_subject(context['work'])!=self.catalog.browse_subject(work)
-                or self.catalog.tmdb_scope(context['work'])!=self.catalog.tmdb_scope(work)):
-                raise AppError('WORK_SOURCE_MISMATCH','作品关联已变化，请刷新资源',409)
             rule=releases.rules({'season':context['season'],'allow_batches':True})
             owned=self.inventory.owned(snapshot,destination)
             hashes={value for file in snapshot[destination] for value in (file['infohash'],file.get('resource_hash')) if value}
@@ -190,6 +208,10 @@ class Batch:
             chosen=[];skipped=[]
             for key in wanted:
                 item=grouped[key]
+                if item['resource'].get('episode_review_required'):
+                    raise AppError('EPISODE_ALIGNMENT_REVIEW','合集集号待核对，请选择其他资源',409)
+                if selection and len({tuple(row['resource'].get('inventory_episodes') or []) for row in item['sources']})!=1:
+                    raise AppError('RESOURCE_CONFLICT','所选来源的集号不一致，请分别核对',409)
                 reason=releases.admit(item,rule)
                 if reason:
                     raise AppError('RESOURCE_FILTER_MISMATCH','所选资源'+reason+'，请重新选择',409)
@@ -202,7 +224,7 @@ class Batch:
                 pending.update(episodes)
             if chosen:
                 result=self.queue(user,ident,chosen,rule,destination=destination,action='manual',context=context,snapshot=snapshot)
-                self.preview_inventory.discard(self.inventory_key(user,ident))
+                self.preview_inventory.discard(self.inventory_key(user,ident,context['season'] if scoped else None))
             else:result={'success':True,'tasks':[],'downloads':[],'destination':destination}
         return {**result,'skipped':skipped}
 

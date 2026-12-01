@@ -76,7 +76,7 @@ class FrontendAndCatalog(unittest.TestCase):
             items=catalog.browse_cards(['catalog~2','catalog~1','42','unknown'])['works']
             self.assertEqual([row['id'] for row in items],['catalog~2','catalog~1'])
             self.assertEqual(items[0]['ratings'],{})
-            self.assertEqual(items[0]['backdrop_url'],'')
+            self.assertEqual(items[0]['backdrop_url'],'https://image.tmdb.org/t/p/w1280/parent.jpg')
             self.assertEqual(items[1]['ratings'],{'bangumi':8.2,'tmdb':8.5})
             with self.assertRaises(AppError):catalog.browse_cards(['catalog~1']*51)
             catalog.close()

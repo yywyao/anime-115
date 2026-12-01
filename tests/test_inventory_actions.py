@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from urllib.request import build_opener
 from mikan115 import releases
@@ -155,6 +156,40 @@ class InventoryActions(Harness):
         self.assertEqual(repeated['tasks'],[])
         self.assertEqual({item['reason'] for item in repeated['skipped']},{'owned','pending'})
         self.assertEqual(self.state.submit_count,1)
+
+    def test_scoped_submission_uses_confirmed_season_for_inventory_and_file_names(self):
+        self.work['provider_ids']={'bangumi':'777','tmdb':77}
+        first=self.own42()
+        with self.store.transaction() as conn:
+            conn.execute('''INSERT INTO episode_mappings(work_id,bangumi_subject_id,bangumi_episode_id,
+                bangumi_episode_number,tmdb_id,tmdb_season_number,tmdb_episode_number,source,confidence,manual,updated_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?)''', ('work-236','777','808',42,'77',2,1,'manual','verified',1,1))
+        body={**self.direct_body(['c'*40]),'episode':42,'season':2,'episode_id':'808'}
+        status,search,_=self.request('GET','/api/resource-search?work_id=236&source=mikan&episode=42&season=2&episode_id=808')
+        self.assertEqual(status,200,search)
+        self.assertEqual([row['infohash'] for row in search['items']],['c'*40])
+        self.assertEqual(search['items'][0]['inventory_episodes'],[1])
+        wrong={**body,'release_ids':['b'*40]}
+        self.assertEqual(self.request('POST','/api/resource-acquisitions',wrong)[1]['code'],'RESOURCE_NOT_FOUND')
+        status,result,_=self.request('POST','/api/resource-acquisitions',body)
+        self.assertEqual(status,202,result)
+        tid=result['tasks'][0]['id']
+        self.assertNotEqual(tid,first)
+        metadata=json.loads(self.store.one('SELECT metadata FROM transfer_naming WHERE transfer_id=?',(tid,))['metadata'])
+        self.assertEqual(metadata['scope_key'],'tmdb:tv:77:s2')
+        self.assertEqual(metadata['acquisition']['episodes'],[1])
+        self.app.workflow.tick()
+        task=self.store.one('SELECT * FROM transfers WHERE id=?',(tid,))
+        self.state.complete(task['alist_task_id'])
+        self.state.files[task['task_cid']][0]['name']='file - 42.mp4'
+        self.app.workflow.poll(tid,True);self.app.organizer.tick();self.app.layout.tick()
+        self.assertIn('S02E01',self.store.one('SELECT name FROM transfer_files WHERE transfer_id=?',(tid,))['name'])
+        status,season_two,_=self.request('GET','/api/resource-inventory?work_id=236&episode=42&season=2&episode_id=808')
+        self.assertEqual(status,200,season_two)
+        status,season_one,_=self.request('GET','/api/resource-inventory?work_id=236')
+        self.assertEqual(status,200,season_one)
+        self.assertEqual(season_two['owned']['cloud'],[1])
+        self.assertEqual(season_one['owned']['cloud'],[42])
 
     def test_manual_vps_and_strm_reuse_cloud_task_separately(self):
         tid=self.own42()

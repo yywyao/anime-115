@@ -7,7 +7,9 @@ import unittest
 from unittest.mock import Mock
 
 from mikan115.errors import AppError, ProviderError
-from mikan115.resource_finder import ResourceFinder
+from mikan115.batch import Batch
+from mikan115 import releases
+from mikan115.resource_finder import EpisodeSelection, ResourceFinder
 from mikan115.store import Store
 
 
@@ -35,6 +37,49 @@ class ResourceFinderCacheTest(unittest.TestCase):
     def pending_garden(self):
         with self.finder._state_lock:
             return [entry[1] for key,entry in self.finder._inflight.items() if key[0]=='garden']
+
+    def test_split_episode_and_confirmed_ranges_use_both_numbering_systems(self):
+        self.catalog.tmdb_scope.return_value=('tv','99',1,None)
+        work={'id':'catalog~77','mikan_id':'42'}
+        with self.store.transaction() as conn:
+            conn.executemany('''INSERT INTO episode_mappings(work_id,bangumi_subject_id,bangumi_episode_id,
+                bangumi_episode_number,tmdb_id,tmdb_season_number,tmdb_episode_number,source,confidence,manual,updated_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?)''', [
+                (work['id'],'77','101',13,'99',2,1,'open-ani','verified',0,1),
+                (work['id'],'77','102',14,'99',2,2,'manual','verified',1,1),
+            ])
+        selection=self.finder.episode_selection(work,'13','2','101')
+        self.assertEqual(selection,EpisodeSelection(13,2,1,(13,14)))
+        def candidate(title):return {'title':title,'release':releases.parse(title),'resource':{}}
+        rows=self.finder.episode_items([candidate(title) for title in
+            ['S01E13','S02E01-E03','EP13-EP14','EP13-EP15','EP16']],selection)
+        self.assertEqual([row['title'] for row in rows],['S02E01-E03','EP13-EP14','EP13-EP15'])
+        self.assertEqual([row['resource'].get('inventory_episodes') for row in rows],[[1,2,3],[1,2],None])
+        self.assertTrue(rows[2]['resource']['episode_review_required'])
+        with self.assertRaises(AppError):self.finder.episode_selection(work,'14','2','101')
+        with self.assertRaises(AppError):self.finder.episode_selection(work,'13','2','200')
+
+    def test_episode_filter_checks_history_before_paging_and_merges_provider_hash(self):
+        old='[组] 动画 S02E01-E03 [1080p]'
+        magnet='magnet:?xt=urn:btih:'+'a'*40
+        row={'resourceHash':'a'*40,'title':old,'magnetUrl':magnet}
+        current={'subgroupId':'10','subgroupName':'组','expandable':True,'resources':[
+            {'resourceHash':f'{n:040x}','title':f'[组] 动画 S02E{n}'} for n in range(60,100)]}
+        older={**current,'resources':[*current['resources'],row]}
+        self.catalog.mikan_resource_snapshot.side_effect=lambda _bid,sg,**_: ([older] if sg else [current],[current],'fresh')
+        self.batch.candidates_from_groups.side_effect=Batch.candidates_from_groups
+        upstream=response()
+        upstream['resources'][0]['title']=old
+        self.http.json.return_value=upstream
+        scope=EpisodeSelection(2,2,2)
+        result=self.finder.workset({'mikan_id':'42'},'42','all',1,'',selection=scope)
+        self.assertEqual([item['key'] for item in result[1]],['a'*40])
+        self.assertEqual(result[1][0]['resource']['sources'],['mikan','garden'])
+        self.assertEqual(result[1][0]['release']['episodes'],[1,2,3])
+        self.assertEqual(self.catalog.mikan_resource_snapshot.call_count,2)
+        self.assertIn('pageSize=100',self.http.json.call_args.args[1])
+        self.finder.workset({'mikan_id':'42'},'42','all',1,'',selection=scope)
+        self.assertEqual(self.catalog.mikan_resource_snapshot.call_count,2)
 
     def test_cold_same_page_requests_coalesce_without_duplicate_provider_calls(self):
         entered=threading.Event();release=threading.Event();self.addCleanup(release.set)

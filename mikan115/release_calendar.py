@@ -45,7 +45,8 @@ class ReleaseCalendar:
             card = cards.get(work['id'],{})
             events.append({'work_id':work['id'],'title':card.get('title') or work.get('title'),'date':day.isoformat(),
                 'time':instant.strftime('%H:%M') if instant else None,'episode':episode.get('episode_number'),
-                'background':card.get('textlessBackdrop') or '',
+                'background':next(iter(card.get('backdrop_candidates') or []),card.get('textlessBackdrop') or ''),
+                **{key:card.get(key) or [] for key in ('poster_candidates','backdrop_candidates','logo_candidates')},
                 'upcoming':instant>datetime.now(timezone.utc) if instant else day>=today})
         self.refresh_episodes(chosen)
         return {'month':month,'today':today.isoformat(),'timezone':zone_name,'events':sorted(events,key=lambda item:

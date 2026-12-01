@@ -39,6 +39,7 @@ class ArtworkCacheTests(unittest.TestCase):
         self.cache = ArtworkCache(self.store, http=self.http, budgets={"episode": 30}, max_bytes=100)
 
     def tearDown(self):
+        self.cache.close()
         self.temp.cleanup()
 
     def test_only_tmdb_https_paths_are_allowed(self):
@@ -129,6 +130,58 @@ class ArtworkCacheTests(unittest.TestCase):
         self.cache.clear("episode")
         self.assertIsNone(self.cache.open_binary("episode:tv:77:s2:e1"))
         self.assertEqual(len(self.cache.review_candidates(kind="poster")), 1)
+
+    def test_exact_poster_fallback_is_persistent_without_granting_textless_review(self):
+        approved_url = "https://image.tmdb.org/t/p/w500/approved.jpg"
+        fallback_url = "https://image.tmdb.org/t/p/w500/japanese.jpg"
+        approved = self.cache.put("tv:77:s2", "poster", approved_url, verified_textless=True)
+        fallback = self.cache.store_candidate("tv:77:s2", "poster", fallback_url)
+        self.assertEqual(fallback["verified_textless"], 0)
+        self.assertEqual(fallback["path"], approved["path"])
+        self.cache.register_candidate("tv:77:s2", "poster", fallback_url)
+        restored = ArtworkCache(self.store, http=self.http)
+        self.addCleanup(restored.close)
+        self.assertEqual(restored.open_binary(approved["cache_key"])["source_url"], approved_url)
+        self.assertEqual(restored.candidate_url("tv:77:s2", "poster", fallback_url), "/api/artwork/" + fallback["cache_key"])
+        self.assertEqual(restored.open_binary(fallback["cache_key"])["source_url"], fallback_url)
+
+    def test_character_and_voice_cache_are_independent_and_share_identical_bytes(self):
+        portrait = "https://lain.bgm.tv/pic/crt/m/19/db/123_abc.jpg"
+        cover = "https://lain.bgm.tv/pic/cover/l/ff/12/50_abc.jpg"
+        character = self.cache.store_candidate("bgm:character:123", "person", portrait)
+        actor = self.cache.store_candidate("bgm:person:123", "person", portrait)
+        poster = self.cache.store_candidate("bgm:subject:50", "poster", cover)
+        self.assertNotEqual(character["cache_key"], actor["cache_key"])
+        self.assertEqual(self.http.urls, [portrait, cover])
+        with self.assertRaises(AppError):
+            self.cache.store_candidate("bgm:person:123", "person", cover)
+        self.cache.clear("person")
+        self.assertTrue(self.cache.open_binary(poster["cache_key"])["path"].is_file())
+
+    def test_exact_candidate_retains_bytes_and_source_during_retry(self):
+        url = "https://image.tmdb.org/t/p/w1280/stage2.jpg"
+        prior = self.cache.store_candidate("tv:77:s2", "backdrop", url)
+
+        class Offline:
+            def open(self, *args, **kwargs):
+                raise ProviderError("UPSTREAM_UNAVAILABLE", "暂时不可用")
+
+        self.cache.http = Offline()
+        with self.assertRaises(ProviderError):
+            self.cache.store_candidate("tv:77:s2", "backdrop", url)
+        self.assertEqual(self.cache.candidate_url("tv:77:s2", "backdrop", url), "/api/artwork/" + prior["cache_key"])
+        self.assertEqual(self.cache.open_binary(prior["cache_key"])["state"], "stale")
+
+    def test_assert_public_host_allows_fake_ip_and_blocks_private_routes(self):
+        from unittest import mock
+        with mock.patch("urllib.request.getproxies", return_value={}):
+            with mock.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("198.18.0.80", 443))]):
+                ArtworkCache._assert_public_host("image.tmdb.org")
+            for ip in ("127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254"):
+                with mock.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", (ip, 443))]):
+                    with self.assertRaises(AppError) as ctx:
+                        ArtworkCache._assert_public_host("image.tmdb.org")
+                    self.assertEqual(ctx.exception.code, "ARTWORK_PRIVATE_ROUTE")
 
 
 if __name__ == "__main__": unittest.main()

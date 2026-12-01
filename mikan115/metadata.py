@@ -93,7 +93,13 @@ class Metadata:
             if language(row)!='ja':continue
             url=cls.artwork_url(row.get('file_path') or row.get('url'))
             if url and url not in logos:logos.append(url)
-        return {'backdrops':backdrops[:5],'logos':logos[:5],'logo_language':'ja' if logos else None}
+        normal=[]
+        for row in sorted((r for r in images.get('backdrops',[]) if isinstance(r,dict)),key=rank,reverse=True):
+            try:landscape=float(row.get('width') or 0)>float(row.get('height') or 0)>0
+            except (TypeError,ValueError):landscape=False
+            url=cls.artwork_url(row.get('file_path') or row.get('url'),'w1280') if landscape else ''
+            if url and url not in normal:normal.append(url)
+        return {'backdrops':backdrops[:5],'normal_backdrops':normal[:8],'logos':logos[:5],'logo_language':'ja' if logos else None}
 
     def artwork(self,media_type,ident):
         kind='movie' if media_type=='movie' else 'tv'

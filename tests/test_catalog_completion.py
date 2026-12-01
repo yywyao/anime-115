@@ -87,6 +87,14 @@ class IdentityRegression(unittest.TestCase):
     def test_episode_scope_with_conflicting_season_does_not_keep_episode(self):
         result=self.make([{'type':'tv','id':77,'season':0,'episode':9},{'type':'tv','id':77,'season':1}]).enrich({'id':'x','provider_ids':{'bangumi':'200'}})
         self.assertEqual(result['tmdb_mapping']['status'],'linked');self.assertNotIn('episode',result['tmdb_mapping']);self.assertEqual(result['tmdb_season'],1)
+
+    def test_ranged_episode_target_stays_linked_and_records_range(self):
+        result=self.make([{'type':'tv','id':306721,'season':1,'episode':1,'episodeEnd':39}]).enrich({'id':'x','provider_ids':{'bangumi':'200'}})
+        self.assertEqual(result['tmdb_mapping']['status'],'linked')
+        self.assertEqual(result['tmdb_mapping']['episode_start'],1)
+        self.assertEqual(result['tmdb_mapping']['episode_end'],39)
+        self.assertNotIn('episode',result['tmdb_mapping'])
+        self.assertEqual(result['tmdb_season'],1)
     def test_corrected_source_identity_drops_stale_original_title_and_score(self):
         index=self.make([{'type':'movie','id':77}]);result=index.enrich({'id':'catalog~999','title':'蜜柑标题','title_original':'错误的特典','ratings':{'mal':8},'provider_ids':{'anilist':'100'}})
         self.assertEqual(result['title_original'],'第二季');self.assertEqual(result['ratings'],{})

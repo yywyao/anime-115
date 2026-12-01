@@ -43,9 +43,9 @@ class Inventory:
             return {}
         return value if isinstance(value,dict) else {}
 
-    def context(self,ident,*,cached_only=False):
+    def context(self,ident,*,cached_only=False,work=None):
         getter=getattr(self.catalog,'local_work',self.catalog.work) if cached_only else self.catalog.work
-        work=getter(str(ident))
+        work=work or getter(str(ident))
         if not work:raise AppError('WORK_NOT_FOUND','作品不在当前目录中',404)
         scope=self.catalog.tmdb_scope(work)
         if scope and scope[0]=='tv' and hasattr(self.catalog,'public_tmdb_data'):
@@ -60,12 +60,27 @@ class Inventory:
                 'work_id':str(work.get('canonical_id') or work.get('id') or ident),'mikan_id':bid,
                 'title':work.get('series_title') or work.get('homeTitle') or work.get('title') or ''}
 
+    def season_context(self,context,season):
+        """Project an independently verified episode's season for inventory."""
+        if season is None or season==context['season']:
+            return context
+        original=context['work']
+        scope=self.catalog.tmdb_scope(original)
+        if not scope or scope[0]!='tv':
+            raise AppError('INVALID_RESOURCE_EPISODE','剧集季度尚未确认',409)
+        work={**original,'tmdb_season':season,
+              'tmdb_mapping':{'id':scope[1],'type':'tv','status':'linked','season':season},
+              'episodes':[row for row in original.get('episodes') or [] if row.get('season_number')==season]}
+        return {**context,'work':work,'season':season,'scope_key':work_scope(self.catalog,work),
+                'source_scope_key':context['scope_key']}
+
     def _tasks(self,user,context,*,cached_only=False):
         rows=self.store.all('''SELECT t.*,n.metadata,n.auto_rename,n.status naming_status FROM transfers t
             LEFT JOIN transfer_naming n ON n.transfer_id=t.id WHERE '''+
             ('1=1' if user.get('is_admin') else 'EXISTS(SELECT 1 FROM transfer_owners o WHERE o.transfer_id=t.id AND o.user_id=?)'),
             () if user.get('is_admin') else (user['id'],))
-        result=[];scopes={context['work_id']:context['scope_key'],context['mikan_id']:context['scope_key']}
+        original_scope=context.get('source_scope_key',context['scope_key'])
+        result=[];scopes={context['work_id']:original_scope,context['mikan_id']:original_scope}
         for row in rows:
             meta=self._metadata(row);ident=str(meta.get('work_id') or row.get('work_id') or '')
             if not ident:continue
@@ -88,9 +103,10 @@ class Inventory:
         parsed['revision']=max(parsed['revision'],original.get('revision',1))
         return parsed
 
-    def snapshot(self,user,ident,*,refresh=False,cached_only=False):
+    def snapshot(self,user,ident,*,refresh=False,cached_only=False,context=None):
         if not cached_only:self.library.migrate_root()
-        context=self.context(ident,cached_only=cached_only);tasks=self._tasks(user,context,cached_only=cached_only);binding=self.store.binding(False)
+        context=context or self.context(ident,cached_only=cached_only)
+        tasks=self._tasks(user,context,cached_only=cached_only);binding=self.store.binding(False)
         account=str(binding['account_uid']) if binding else 'unbound'
         cache_key=f'inventory:v1:{user["id"]}:{account}:{context["scope_key"]}'
         signature=hashlib.sha256(json.dumps([(t['id'],t['state'],t['updated_at']) for t,_ in tasks],sort_keys=True).encode()).hexdigest()
@@ -157,7 +173,7 @@ class Inventory:
                     if exists and eps:local.append({'transfer_id':task['id'],'file_id':file['file_id'],'infohash':task['infohash'],
                                                    'resource_hash':meta.get('resource_hash',''),'episodes':eps,'release':self._release(file,meta),'title':task['title']})
                 elif row['status'] in {'QUEUED','DOWNLOADING'}:pending_vps.update(eps)
-        _,expected,aired=self.library._catalog_episodes(context['mikan_id']) if not cached_only and context['mikan_id'].isdigit() else (None,[],[])
+        _,expected,aired=self.library._catalog_episodes(context['mikan_id']) if not cached_only and 'source_scope_key' not in context and context['mikan_id'].isdigit() else (None,[],[])
         if not expected:
             selected=context['season']
             episodes=context['work'].get('episodes') or []
