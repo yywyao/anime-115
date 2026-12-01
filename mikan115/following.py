@@ -138,6 +138,9 @@ class RSS:
         if item.get('provider','mikan')=='mikan' and item.get('bangumi_id'):
             if context['mikan_id'] and str(item['bangumi_id'])!=context['mikan_id']:
                 item['binding_error']='作品不匹配';return item
+        elif item.get('provider')=='garden':
+            if not item.get('garden_subject_id') or item['garden_subject_id']!=self.catalog.browse_subject(context['work']):
+                item['binding_error']='Bangumi 作品不匹配';return item
         elif not actual:
             reason=bound_reason(item,context,self.catalog)
             if reason:item['binding_error']=reason;return item

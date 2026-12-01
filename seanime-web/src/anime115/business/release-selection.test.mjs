@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {filterGroups,releaseId,toggleGroupSelection} from './release-selection.js';
+import {filterGroups,keepVisibleSelection,releaseId,resourceInventoryState,selectedEpisodes,toggleGroupSelection} from './release-selection.js';
 
 const resource=(id,resolution,version)=>({
   resourceHash:id.repeat(40),release:{resolution,version},
@@ -47,4 +47,22 @@ test('group select-all deduplicates stable IDs and excludes invalid IDs',()=>{
   const rows=[resource('a','1080p','chs'),resource('a','1080p','chs'),{resourceHash:'invalid'}];
   assert.deepEqual([...toggleGroupSelection(new Set(),rows)],['a'.repeat(40)]);
   assert.equal(releaseId({resourceHash:'A'.repeat(40)}),'a'.repeat(40));
+});
+
+test('a changed filter preserves visible selection and cannot restore hidden choices',()=>{
+  const rows=groups.flatMap(group=>group.resources);
+  const all=toggleGroupSelection(new Set(),rows);
+  const retained=keepVisibleSelection(all,rows.filter(row=>row.release.resolution==='1080p'));
+  assert.equal(retained.size,3);
+  assert.equal(keepVisibleSelection(retained,rows),retained);
+  assert.deepEqual([...toggleGroupSelection(retained,rows.filter(row=>row.release.resolution==='1080p'))],[]);
+});
+
+test('overlapping releases count each episode once and separate each destination',()=>{
+  const pack={release:{episodes:[2,3,4]}}, single={release:{episodes:[3]}};
+  assert.equal(selectedEpisodes([pack,single,{release:{episodes:[]}}]),3);
+  const inventory={owned:{cloud:[2,3],vps:[]},pending:{cloud:[],vps:[4]}};
+  assert.equal(resourceInventoryState(pack,inventory,'cloud'),'partial');
+  assert.equal(resourceInventoryState(pack,inventory,'vps'),'pending');
+  assert.equal(resourceInventoryState(single,inventory,'strm'),'');
 });

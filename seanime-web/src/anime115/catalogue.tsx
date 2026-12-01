@@ -8,54 +8,43 @@ import { PageHeader } from '@/components/ui/page-header'
 import { Button, IconButton } from '@/components/ui/button'
 import { Select } from '@/components/ui/select'
 import { TextInput } from '@/components/ui/text-input'
-import { useQuery } from '@tanstack/react-query'
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import { useEffect, useMemo, useState } from 'react'
 import type { FormEvent } from 'react'
-import { BiGridAlt, BiListUl, BiSearch, BiTrash } from 'react-icons/bi'
+import { BiGridAlt, BiListUl, BiPlus, BiSearch, BiTrash } from 'react-icons/bi'
 import { FaRegStar, FaSortAmountDown } from 'react-icons/fa'
 import { LuCompass } from 'react-icons/lu'
 import { TbSwords } from 'react-icons/tb'
 import { api } from './api.js'
-import { browseGenres, ratingSources, sourceScore } from './browse-data'
-import type { RatingSource } from './browse-data'
+import { mapWork } from './browse-data'
 import { displayTitle, EmptyState, Notice, Skeleton } from './ui.jsx'
-import { MediaEntryCardContainer, MediaEntryCardOverlay, MediaEntryCardTitleSection } from './media/media-entry-card-components'
+import { MediaEntryCard } from './discover/discover-trending'
+import { MediaEntryCardContainer, MediaEntryCardTitleSection } from './media/media-entry-card-components'
 
 type Work = {
   id?: number | string; canonical_id?: string; mikan_id?: number | string
-  title?: string; homeTitle?: string; tmdbTitle?: string; year?: number
+  bangumiId?: string | number; bangumi_id?: string | number; provider_ids?: Record<string, string | number>
+  title?: string; homeTitle?: string; tmdbTitle?: string; year?: number; release_season?: string; season?: string
+  format?: string; status?: string; tags?: string[]; popularity?: { bangumi_collections?: number; tmdb?: number }; tmdb_id?: number | string
   homePoster?: string; homePosterFallback?: string; mikan_poster_url?: string; poster_url?: string; image?: string
+  textlessPoster?: string
   genres?: Array<string | { name: string }>; ratings?: Record<string, number>; rating_sources?: Record<string, number>
 }
 type Go = (path: string, options?: { replace?: boolean }) => void
 
 const identity = (work: Work) => String(work.id || work.canonical_id || work.mikan_id || '')
 const unique = (items: Work[]) => [...new Map(items.filter(identity).map(item => [identity(item), item])).values()]
-const labels = (work: Work) => browseGenres(work.genres)
 const display = (work: Work) => displayTitle(work, 'home')
 const artwork = (url?: string) => typeof url === 'string' && /^(https:\/\/|\/(?!\/))/.test(url) ? url : undefined
 
-function Scores({ work }: { work: Work }) {
-  const values = work.ratings || work.rating_sources || {}
-  const logos: Record<RatingSource, string> = { tmdb: 'tmdb-official.svg', bangumi: 'bangumi-official.png', mal: 'mal-official.svg' }
-  const scores = (Object.keys(logos) as RatingSource[]).flatMap(key => {
-    const score = sourceScore(values, key)
-    return score === undefined ? [] : [{ key, score, name: ratingSources[key], logo: logos[key] }]
-  })
-  if (!scores.length) return null
-  return <div className="flex flex-wrap items-center gap-x-4 gap-y-1" aria-label="评分">
-    {scores.map(({ key, score, name, logo }) => <span className="inline-flex items-center gap-1 leading-none text-sm" key={key} aria-label={name + ' 评分 ' + score}>
-      <img src={'/provider-logos/' + logo} alt="" className="h-3.5 w-auto max-w-12 object-contain" /><strong>{score.toFixed(1)}</strong>
-    </span>)}
-  </div>
-}
-
-function Entry({ work, compact = false, scores = false, eager = false }: {
-  work: Work; compact?: boolean; scores?: boolean; eager?: boolean
+function Entry({ work, compact = false, eager = false }: {
+  work: Work; compact?: boolean; eager?: boolean
 }) {
   const title = display(work)
   const [failed, setFailed] = useState<string[]>([])
-  const image = [work.homePoster, work.homePosterFallback, work.mikan_poster_url, work.poster_url, work.image].map(artwork).find(path => path && !failed.includes(path))
+  const strict = Object.prototype.hasOwnProperty.call(work, 'textlessPoster')
+  const image = (strict ? [work.textlessPoster, '/artwork-placeholder.svg'] : [work.homePoster, work.homePosterFallback, work.mikan_poster_url, work.poster_url, work.image])
+    .map(artwork).find(path => path && !failed.includes(path))
   return <MediaEntryCardContainer className={compact ? 'flex-row items-center gap-3' : ''}>
     <SeaLink href={'/detail/' + encodeURIComponent(identity(work))} aria-label={title}
       className={'relative focus-visible:ring-2 ring-[--brand] ' + (compact ? 'w-16 shrink-0' : 'w-full')}>
@@ -66,40 +55,61 @@ function Entry({ work, compact = false, scores = false, eager = false }: {
       </div>
     </SeaLink>
     <MediaEntryCardTitleSection title={title} year={compact ? work.year : undefined} />
-    {scores && <MediaEntryCardOverlay overlay={<div className="px-1.5 py-1 w-fit rounded-md bg-[--background]/90"><Scores work={work} /></div>} />}
   </MediaEntryCardContainer>
 }
 
-function MediaGrid({ items, compact = false, scores = false }: { items: Work[]; compact?: boolean; scores?: boolean }) {
+function MediaGrid({ items, compact = false }: { items: Work[]; compact?: boolean }) {
   return <div className={compact ? 'grid grid-cols-1 md:grid-cols-2 gap-3' : 'grid grid-cols-2 min-[768px]:grid-cols-3 min-[1080px]:grid-cols-4 min-[1320px]:grid-cols-5 min-[1750px]:grid-cols-6 min-[1850px]:grid-cols-7 min-[2000px]:grid-cols-8 gap-4'} data-media-card-grid>
-    {items.map((work, index) => <Entry work={work} key={identity(work)} compact={compact} scores={scores} eager={index < 4} />)}
+    {items.map((work, index) => {
+      const presentation = mapWork(work)
+      return !compact && presentation ? <MediaEntryCard work={presentation} key={identity(work)} priority={index < 4} showStatus={false} /> :
+        <Entry work={work} key={identity(work)} compact={compact} eager={index < 4} />
+    })}
   </div>
 }
+
+type SearchResponse = { results?: Work[]; count?: number; next_offset?: number | null }
 
 export function Search({ go, query }: { go: Go; query: string }) {
   const [text, setText] = useState(query)
   const [debounced, setDebounced] = useState(query)
   const [genre, setGenre] = useState('')
-  const [minimum, setMinimum] = useState(0)
+  const [year, setYear] = useState('')
+  const [season, setSeason] = useState('')
+  const [format, setFormat] = useState('')
+  const [status, setStatus] = useState('')
+  const [tag, setTag] = useState('')
+  const [minimum, setMinimum] = useState('')
+  const [maximum, setMaximum] = useState('')
   const [sort, setSort] = useState('match')
-  const [source, setSource] = useState<RatingSource>('bangumi')
   const [compact, setCompact] = useState(false)
   useEffect(() => { setText(query); setDebounced(query) }, [query])
   useEffect(() => { const timer = setTimeout(() => setDebounced(text.trim()), 300); return () => clearTimeout(timer) }, [text])
-  useEffect(() => setGenre(''), [debounced])
-  const search = useQuery({
-    queryKey: ['catalogue', 'search', debounced], enabled: Boolean(debounced),
-    queryFn: ({ signal }) => api('/search?q=' + encodeURIComponent(debounced), { signal }) as Promise<{ results?: Work[]; refreshing?: boolean }>,
-    refetchInterval: result => result.state.data?.refreshing ? 1000 : false,
+  const hasFilters = Boolean(genre || year || season || format || status || tag.trim() || minimum || maximum || sort !== 'match')
+  const filterParams = useMemo(() => {
+    const params = new URLSearchParams()
+    if (debounced) params.set('q', debounced)
+    for (const [key, value] of Object.entries({ genre, year, season, format, status, tag: tag.trim(), min_score: minimum, max_score: maximum, sort })) {
+      if (value) params.set(key, value)
+    }
+    return params.toString()
+  }, [debounced, genre, year, season, format, status, tag, minimum, maximum, sort])
+  const search = useInfiniteQuery({
+    queryKey: ['catalogue', 'search', filterParams], enabled: Boolean(debounced || hasFilters),
+    queryFn: ({ signal, pageParam }) => api('/search?' + filterParams + '&limit=25&offset=' + pageParam, { signal }) as Promise<SearchResponse>,
+    initialPageParam: 0,
+    getNextPageParam: page => page.next_offset ?? undefined,
   })
-  const results = search.data?.results || []
-  const filtered = useMemo(() => {
-    const score = (work: Work) => sourceScore(work.ratings || work.rating_sources, source) ?? 0
-    const rows = unique(results.filter(work => score(work) >= minimum && (!genre || labels(work).includes(genre))))
-    if (sort === 'score') return rows.sort((a, b) => score(b) - score(a))
-    if (sort === 'year') return rows.sort((a, b) => (b.year || 0) - (a.year || 0))
-    return rows
-  }, [results, minimum, genre, sort, source])
+  const ranking = useInfiniteQuery({
+    queryKey: ['catalogue', 'bangumi-japanese-ranking'], enabled: !debounced && !hasFilters,
+    queryFn: ({ signal, pageParam }) => api('/search?ranking=bangumi-japanese&limit=25&offset=' + pageParam, { signal }) as Promise<SearchResponse>,
+    initialPageParam: 0,
+    getNextPageParam: page => page.next_offset ?? undefined,
+    staleTime: 300_000,
+  })
+  const showingRanking = !debounced && !hasFilters
+  const listing = showingRanking ? ranking : search
+  const results = useMemo(() => unique(listing.data?.pages.flatMap(page => page.results || []) || []), [listing.data])
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const value = text.trim()
@@ -109,10 +119,9 @@ export function Search({ go, query }: { go: Go; query: string }) {
   function reset() {
     setText('')
     setDebounced('')
-    setGenre('')
+    setGenre(''); setYear(''); setSeason(''); setFormat(''); setStatus(''); setTag('')
     setSort('match')
-    setSource('bangumi')
-    setMinimum(0)
+    setMinimum(''); setMaximum('')
     go('/search', { replace: true })
   }
   return <PageWrapper data-search-page-container className="space-y-6 px-4 md:p-8 pt-0 pb-10">
@@ -120,7 +129,7 @@ export function Search({ go, query }: { go: Go; query: string }) {
       <SeaLink href="/discover"><Button leftIcon={<LuCompass className="text-xl" />} rounded intent="gray-outline" size="md">发现动漫</Button></SeaLink>
     </div>
     <div data-search-page-title className="text-center xl:text-left">
-      <div data-advanced-search-page-title-container><h2 data-advanced-search-page-title className="line-clamp-2">{debounced || '搜索'}</h2></div>
+      <div data-advanced-search-page-title-container><h2 data-advanced-search-page-title className="line-clamp-2">{debounced || (showingRanking ? 'Bangumi 日本标签排行' : '搜索')}</h2></div>
     </div>
     <AppLayoutGrid cols={6} spacing="lg">
       <AppLayoutStack data-advanced-search-options-container className="px-4 xl:px-0 space-y-3">
@@ -129,26 +138,38 @@ export function Search({ go, query }: { go: Go; query: string }) {
             <TextInput type="search" aria-label="搜索动漫" placeholder="搜索动漫" leftAddon={<BiSearch />} value={text} onChange={event => setText(event.target.value)} />
           </form>
           <Select className="w-full" aria-label="排序" value={sort} onValueChange={setSort} leftAddon={<FaSortAmountDown />}
-            options={[{ value: 'match', label: '按相关度' }, { value: 'score', label: '按评分' }, { value: 'year', label: '按年份' }]} />
+            options={[{ value: 'match', label: '按相关度' }, { value: 'rating', label: '按 Bangumi 评分' }, { value: 'popularity', label: '按热度' }, { value: 'year', label: '按年份' }]} />
         </div>
         <div data-advanced-search-options-content className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-1 gap-4 lg:gap-3 items-end xl:items-start">
+          <Select aria-label="形式" value={format} onValueChange={setFormat} className="w-full" placeholder="全部形式"
+            options={[{ value: 'TV', label: 'TV' }, { value: 'MOVIE', label: '剧场版' }, { value: 'OVA', label: 'OVA' }, { value: 'ONA', label: 'ONA' }, { value: 'SPECIAL', label: '特别篇' }, { value: 'MUSIC', label: '音乐' }]} />
+          <Select aria-label="年份" value={year} onValueChange={setYear} className="w-full" placeholder="全部年份"
+            options={Array.from({ length: Math.max(1, new Date().getFullYear() - 2011 + 2) }, (_, index) => String(new Date().getFullYear() + 1 - index)).map(value => ({ value, label: value }))} />
+          <Select aria-label="季度" value={season} onValueChange={setSeason} className="w-full" placeholder="全部季度"
+            options={[{ value: '春', label: '春季' }, { value: '夏', label: '夏季' }, { value: '秋', label: '秋季' }, { value: '冬', label: '冬季' }]} />
+          <Select aria-label="播出状态" value={status} onValueChange={setStatus} className="w-full" placeholder="全部状态"
+            options={[{ value: 'NOT_YET_RELEASED', label: '未开播' }, { value: 'RELEASING', label: '播出中' }, { value: 'FINISHED', label: '已完结' }, { value: 'DELAYED', label: '延期' }, { value: 'PAUSED', label: '休播' }, { value: 'UNKNOWN', label: '未知' }]} />
           <Select aria-label="分类" value={genre} onValueChange={setGenre} className="w-full" placeholder="全部分类" leftAddon={<TbSwords />}
-            options={[...new Set(results.flatMap(labels))].sort().map(label => ({ label, value: label }))} />
-          <Select aria-label="评分来源" value={source} onValueChange={value => setSource(value as RatingSource)} className="w-full"
-            options={Object.entries(ratingSources).map(([value, label]) => ({ value, label }))} />
-          <Select aria-label="评分" value={String(minimum)} onValueChange={value => setMinimum(Number(value))} className="w-full" leftAddon={<FaRegStar />}
-            options={[{ value: '0', label: '全部评分' }, ...[9, 8, 7, 6, 5].map(score => ({ value: String(score), label: score + ' 分以上' }))]} />
+            options={[...new Set(['动作', '冒险', '喜剧', '剧情', '奇幻', '科幻', '悬疑', '恐怖', '爱情', '日常', '校园', '运动', '音乐', '机战', '魔法少女', '心理'])].map(label => ({ label, value: label }))} />
+          <TextInput aria-label="标签" placeholder="标签" value={tag} onChange={event => setTag(event.target.value)} />
+          <Select aria-label="最低评分" value={minimum} onValueChange={setMinimum} className="w-full" leftAddon={<FaRegStar />} placeholder="最低评分"
+            options={[9, 8, 7, 6, 5].map(score => ({ value: String(score), label: score + ' 分以上' }))} />
+          <Select aria-label="最高评分" value={maximum} onValueChange={setMaximum} className="w-full" placeholder="最高评分"
+            options={[10, 9, 8, 7, 6, 5, 4, 3, 2, 1].map(score => ({ value: String(score), label: score === 10 ? '最高评分' : score + ' 分以下' }))} />
         </div>
         <div className="flex gap-2">
           <IconButton intent={compact ? 'gray-basic' : 'gray'} aria-label="海报" aria-pressed={!compact} onClick={() => setCompact(false)} icon={<BiGridAlt />} />
           <IconButton intent={compact ? 'gray' : 'gray-basic'} aria-label="列表" aria-pressed={compact} onClick={() => setCompact(true)} icon={<BiListUl />} />
-          <IconButton intent="gray-basic" aria-label="清空" disabled={!text && !genre && !minimum && sort === 'match' && source === 'bangumi'} onClick={reset} icon={<BiTrash />} />
+          <IconButton intent="gray-basic" aria-label="重置筛选" disabled={!text && !hasFilters} onClick={reset} icon={<BiTrash />} />
         </div>
       </AppLayoutStack>
       <div data-search-page-list className="col-span-5 min-w-0">
-        {search.error && <Notice error={search.error.message} />}
-        {debounced && search.isPending && <Skeleton poster />}
-        {debounced && search.data && (filtered.length ? <MediaGrid items={filtered} compact={compact} scores /> : !search.data.refreshing && <EmptyState title="未找到作品" />)}
+        {listing.isPending && <Skeleton poster />}
+        {listing.error && <Notice error={listing.error.message} />}
+        {listing.data && (results.length ? <MediaGrid items={results} compact={compact} /> : <EmptyState title="未找到作品" />)}
+        {listing.hasNextPage && <div className="flex justify-center pt-4">
+          <Button intent="gray-outline" rounded leftIcon={<BiPlus aria-hidden="true" />} loading={listing.isFetchingNextPage} onClick={() => void listing.fetchNextPage()}>加载更多</Button>
+        </div>}
       </div>
     </AppLayoutGrid>
   </PageWrapper>

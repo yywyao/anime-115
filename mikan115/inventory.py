@@ -18,8 +18,10 @@ def work_scope(catalog,work):
         kind,ident,season,_=scope
         if kind=='movie':return 'tmdb:movie:'+str(ident)
         return f'tmdb:tv:{ident}:s{season}'
-    bid=str(work.get('mikan_id') or work.get('bangumiId') or '')
-    return 'mikan:'+bid if bid.isdigit() else ''
+    bid=str(work.get('mikan_id') or work.get('mikanBangumiId') or '')
+    if bid.isdigit():return 'mikan:'+bid
+    subject=catalog.browse_subject(work)
+    return 'bangumi:'+subject if subject else ''
 
 
 class Inventory:
@@ -51,7 +53,7 @@ class Inventory:
             seasons=[entry for entry in parent.get('seasons',[]) if entry.get('season_number')==scope[2]]
             if len(seasons)==1 and type(seasons[0].get('episode_count')) is int:
                 work={**work,'season_episode_count':seasons[0]['episode_count'],'series_status':parent.get('status')}
-        bid=str(work.get('mikan_id') or work.get('bangumiId') or (str(ident) if str(ident).isdigit() else ''))
+        bid=str(work.get('mikan_id') or work.get('mikanBangumiId') or (str(ident) if str(ident).isdigit() else ''))
         key=work_scope(self.catalog,work)
         if not key:raise AppError('WORK_REQUIRED','请先选择作品',409)
         return {'work':work,'scope_key':key,'season':scope[2] if scope and scope[0]=='tv' else None,

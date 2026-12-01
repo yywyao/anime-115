@@ -181,5 +181,20 @@ class FrontendAndCatalog(unittest.TestCase):
             self.assertTrue(result['has_more'])
             self.assertEqual(result['source'],'bangumi')
 
+    def test_long_series_keeps_continuation_beyond_truncated_legacy_index(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);catalog=Catalog(Store(root/'state'),Config(root=root,data=root/'state'))
+            catalog.work=lambda ident,include_episodes=True:{'id':ident,'provider_ids':{'bangumi':'975'}}
+            overview=catalog.public_overview
+            overview.store.cache_set(overview.episode_page_key('975',984,24),{'id':975,'total':1000,
+                'episodes':[{'episode_number':number} for number in range(985,1001)]},60)
+            overview.store.cache_set(overview.episode_page_key('975',1008,24),{'id':975,'total':1155,'episodes':[]},60)
+            overview.store.cache_set('bangumi:episodes-backoff:975',True,60)
+            partial=catalog.work_episodes('catalog~one-piece',page=42,page_size=24)
+            self.assertTrue(partial['incomplete'])
+            self.assertTrue(partial['has_more'])
+            self.assertEqual((partial['episodes'][-1]['episode_number'],partial['total']),(1000,1155))
+            catalog.close()
+
 
 if __name__=='__main__':unittest.main()

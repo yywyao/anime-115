@@ -123,3 +123,50 @@ class InventoryActions(Harness):
         plan=self.app.batch.action(self.user,body)
         self.assertEqual(plan['selected_episodes'],[])
         self.assertIn('质量未提升',plan['excluded'])
+
+    def direct_body(self,selected,destination='cloud'):
+        groups=self.catalog.resources('236')['groups']
+        self.catalog.mikan_resource_snapshot=lambda *args,**kwargs:(groups,groups,'fresh')
+        return {'work_id':'236','provider':'mikan','release_ids':selected,'destination':destination}
+
+    def test_manual_selection_is_authenticated_and_never_expands_empty_or_changed_ids(self):
+        endpoint='/api/resource-acquisitions'
+        body=self.direct_body([])
+        self.assertEqual(self.request('POST',endpoint,body,csrf=False)[0],403)
+        self.assertEqual(self.request('POST',endpoint,body)[0],400)
+        body['release_ids']=['f'*40]
+        self.assertEqual(self.request('POST',endpoint,body)[1]['code'],'RESOURCE_NOT_FOUND')
+        self.assertEqual(self.store.all('SELECT * FROM transfers'),[])
+
+    def test_manual_submission_rechecks_and_skips_owned_and_pending(self):
+        self.own42()
+        endpoint='/api/resource-acquisitions'
+        body=self.direct_body(['b'*40,'c'*40])
+        status,inv,_=self.request('GET','/api/resource-inventory?work_id=236')
+        self.assertEqual(status,200,inv)
+        self.assertEqual(inv['owned']['cloud'],[42])
+        self.assertEqual(self.request('GET','/api/resource-inventory?work_id=236',client=build_opener())[0],401)
+        status,result,_=self.request('POST',endpoint,body)
+        self.assertEqual(status,202,result)
+        self.assertEqual(len(result['tasks']),1)
+        self.assertEqual(result['skipped'],[{'release_id':'c'*40,'reason':'owned'}])
+        status,repeated,_=self.request('POST',endpoint,body)
+        self.assertEqual(status,202,repeated)
+        self.assertEqual(repeated['tasks'],[])
+        self.assertEqual({item['reason'] for item in repeated['skipped']},{'owned','pending'})
+        self.assertEqual(self.state.submit_count,1)
+
+    def test_manual_vps_and_strm_reuse_cloud_task_separately(self):
+        tid=self.own42()
+        endpoint='/api/resource-acquisitions'
+        status,result,_=self.request('POST',endpoint,self.direct_body(['c'*40],'vps'))
+        self.assertEqual(status,202,result)
+        self.assertEqual(result['tasks'][0]['id'],tid)
+        self.app.library.tick()
+        path=self.store.one('SELECT target_path FROM library_items')['target_path']
+        self.assertEqual(Path(path).read_bytes(),PAYLOAD)
+        self.store.set_setting('strm_origin','https://example.invalid')
+        status,result,_=self.request('POST',endpoint,self.direct_body(['c'*40],'strm'))
+        self.assertEqual(status,202,result)
+        self.assertEqual(self.store.one('SELECT transfer_id FROM strm_queue')['transfer_id'],tid)
+        self.assertEqual(self.state.submit_count,1)

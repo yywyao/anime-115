@@ -2,13 +2,14 @@ import React from "react"
 import { api, post, errorText, usePolling } from "./api.js"
 import { ConnectionSettings } from "./business/connection-settings.jsx"
 import { FollowManager as BusinessFollowing, FollowingRuntimeSettings, RenameButton } from "./business/tracking.jsx"
-import { FollowCalendar } from "./business/follow-calendar.jsx"
 import { MediaSettings } from "./business/media-settings.jsx"
 import { ResourceLimitsSettings } from "./business/resource-limits-settings.jsx"
 import { ServiceSettings } from "./business/service-settings.jsx"
 import { SupportSettings } from "./business/support-settings.jsx"
 import { UpdateSettings } from "./business/update-settings.jsx"
 import { MetadataSettings } from "./business/metadata-settings.jsx"
+import { ArtworkSettings } from "./business/artwork-settings.jsx"
+import { OpenSourceLicenses } from "./settings/open-source-licenses"
 import { TimezoneSettings } from "./business/timezone-settings.jsx"
 import { MagnetImportForm } from "./business/magnet-import.jsx"
 import { Card } from "@/components/ui/card"
@@ -21,7 +22,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { PageWrapper } from "@/components/shared/page-wrapper"
 import { SettingsCard, SettingsNavCard } from "./settings/settings-card"
-import { BrowseSchedule } from "./discover/browse-schedule"
+import { ReleaseCalendar } from "./discover/release-calendar"
 
 const STATUS = { NEW: "等待中", SUBMITTING: "提交中", SUBMIT_UNKNOWN: "待核实", CLOUD_DOWNLOADING: "转存中", WAITING_FILES: "同步中", FILES_READY: "已完成", AUTH_REQUIRED: "需更新 CK", FAILED: "失败", CANCELED: "已停止", PAUSED: "已暂停" }
 const statusIntent = state => state === "FILES_READY" ? "success" : ["FAILED", "AUTH_REQUIRED"].includes(state) ? "alert" : "gray"
@@ -162,9 +163,7 @@ export function Following({ user, go, embedded = false }) { return <PageWrapper 
 
 export function Calendar({ user }) {
     return <PageWrapper className="space-y-6 p-4 sm:p-8">
-        <PageHeader title="日历" />
-        {user && <FollowCalendar defaultOpen />}
-        <BrowseSchedule />
+        <ReleaseCalendar user={user} />
     </PageWrapper>
 }
 
@@ -175,8 +174,8 @@ export function Settings({ user, go }) {
     const [tab, setTab] = React.useState("account"); const [connection, setConnection] = React.useState(null); const [message, setMessage] = React.useState(""); const [error, setError] = React.useState(""); const [oldPassword, setOldPassword] = React.useState(""); const [newPassword, setNewPassword] = React.useState(""); const [busy, setBusy] = React.useState(false)
     React.useEffect(() => { if (!isAdmin) { setTab("account"); return } const controller = new AbortController(); api("/settings/connection", { signal: controller.signal }).then(setConnection).catch(() => {}); return () => controller.abort() }, [isAdmin])
     async function changePassword(event) { event.preventDefault(); setBusy(true); setError(""); try { await post("/auth/password/change", { old_password: oldPassword, new_password: newPassword }); setMessage("密码已更新，请重新登录"); setOldPassword(""); setNewPassword("") } catch (e) { setError(e.message) } finally { setBusy(false) } }
-    const content = { account: <div className="space-y-4"><SettingsSection><h2 className="mb-4 text-lg font-semibold">账号</h2><p className="mb-4 text-sm text-[--muted]">{user?.username || ""}</p><form className="max-w-lg space-y-3" onSubmit={changePassword}><input className="w-full rounded-lg border bg-transparent p-2" type="password" value={oldPassword} onChange={event => setOldPassword(event.target.value)} placeholder="当前密码" required /><input className="w-full rounded-lg border bg-transparent p-2" type="password" minLength={12} value={newPassword} onChange={event => setNewPassword(event.target.value)} placeholder="新密码" required /><Button type="submit" size="sm" intent="gray-outline" loading={busy}>修改密码</Button></form></SettingsSection><TimezoneSettings /></div>, services: <div className="space-y-4"><ServiceSettings service="alist" onConnection={value => setConnection(value?.connection || value)} /><ServiceSettings service="sonarr" /><ConnectionSettings connection={connection} onChange={setConnection} /><MetadataSettings /></div>, media: <div className="space-y-4"><MediaSettings /></div>, system: <div className="space-y-4"><FollowingRuntimeSettings /><ResourceLimitsSettings /><UpdateSettings /><SupportSettings /></div> }[tab]
-    const tabs = isAdmin ? [["account", "账号"], ["services", "服务连接"], ["media", "媒体库"], ["system", "系统"]] : [["account", "账号"]]
+    const content = tab === "licenses" ? <OpenSourceLicenses /> : tab === "artwork" ? <ArtworkSettings /> : { account: <div className="space-y-4"><SettingsSection><h2 className="mb-4 text-lg font-semibold">账号</h2><p className="mb-4 text-sm text-[--muted]">{user?.username || ""}</p><form className="max-w-lg space-y-3" onSubmit={changePassword}><input className="w-full rounded-lg border bg-transparent p-2" type="password" value={oldPassword} onChange={event => setOldPassword(event.target.value)} placeholder="当前密码" required /><input className="w-full rounded-lg border bg-transparent p-2" type="password" minLength={12} value={newPassword} onChange={event => setNewPassword(event.target.value)} placeholder="新密码" required /><Button type="submit" size="sm" intent="gray-outline" loading={busy}>修改密码</Button></form></SettingsSection><TimezoneSettings /></div>, services: <div className="space-y-4"><ServiceSettings service="alist" onConnection={value => setConnection(value?.connection || value)} /><ServiceSettings service="sonarr" /><ConnectionSettings connection={connection} onChange={setConnection} /><MetadataSettings /></div>, media: <div className="space-y-4"><MediaSettings /></div>, system: <div className="space-y-4"><FollowingRuntimeSettings /><ResourceLimitsSettings /><UpdateSettings /><SupportSettings /></div> }[tab]
+    const tabs = isAdmin ? [["account", "账号"], ["services", "服务连接"], ["media", "媒体库"], ["artwork", "图片缓存"], ["system", "系统"], ["licenses", "开源许可"]] : [["account", "账号"], ["licenses", "开源许可"]]
     return <PageWrapper className="mx-auto max-w-6xl space-y-4 p-4 sm:p-8"><PageHeader title="设置" />{(error || message) && <p role={error ? "alert" : "status"} className="rounded-lg border p-3 text-sm">{error || message}</p>}<Tabs value={tab} onValueChange={setTab} variant="pill" className="grid gap-4 lg:grid-cols-[220px,1fr]"><TabsList className="h-fit flex-wrap justify-start lg:grid lg:content-start"><SettingsNavCard><div className="overflow-x-none overflow-y-hidden rounded-[--radius-md] space-y-1 lg:space-y-3 lg:block"><Card className="bg-transparent border-transparent"><div className="space-y-2 p-0 w-full"><h4 className="text-xl font-bold text-center">设置</h4></div></Card><Card className="block border-0 bg-transparent lg:border lg:bg-[--paper] overflow-clip p-1">{tabs.map(([value, label]) => <TabsTrigger key={value} value={value} className="group text-base font-medium w-fit lg:w-full border-0 data-[state=active]:bg-[--subtle] data-[state=active]:text-white py-0 h-9 lg:justify-start px-3 transition-all duration-200 hover:bg-[--subtle]/50 rounded-lg">{label}</TabsTrigger>)}</Card></div></SettingsNavCard></TabsList><div>{content}</div></Tabs></PageWrapper>
 }
 

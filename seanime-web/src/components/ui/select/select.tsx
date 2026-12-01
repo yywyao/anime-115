@@ -150,7 +150,7 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>((props, r
         }
         _setValue(value)
         onValueChange?.(value)
-    }, [])
+    }, [onValueChange])
 
     React.useEffect(() => {
         if (!defaultValue || !isFirst.current) {
@@ -191,7 +191,7 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>((props, r
                             SelectAnatomy.root(),
                             className,
                         )}
-                        aria-label={basicFieldProps.name || "选择"}
+                        aria-label={typeof basicFieldProps.label === "string" ? basicFieldProps.label : basicFieldProps.name || "选择"}
                         {...rest}
                     >
                         <SelectPrimitive.Value placeholder={placeholder} />

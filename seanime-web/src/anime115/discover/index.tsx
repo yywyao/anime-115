@@ -8,11 +8,11 @@ import { AnimatePresence, motion } from "motion/react"
 import React from "react"
 import { TbReportSearch } from "react-icons/tb"
 import type { BrowseData } from "../browse-data"
-import { BrowseSchedule } from "./browse-schedule"
+import { ReleaseCalendar } from "./release-calendar"
 import { DiscoverPageHeader } from "./discover-page-header"
 import { CatalogueError, DiscoverTrending } from "./discover-trending"
 
-export function SeanimeDiscoverPage({ data }: { data: BrowseData }) {
+export function SeanimeDiscoverPage({ data, user }: { data: BrowseData; user: { id: number } | null }) {
     const [pageType, setPageType] = React.useState<"anime" | "schedule">("anime")
 
     return (
@@ -25,7 +25,7 @@ export function SeanimeDiscoverPage({ data }: { data: BrowseData }) {
                 className="p-4 sm:p-8 space-y-10 pb-10 relative z-[4]"
                 data-discover-page-container
             >
-                <div className="lg:absolute w-full lg:-top-10 left-0 flex gap-4 p-4 items-center justify-center flex-wrap"
+                <div className={`${data.featured.length||data.loading?'lg:absolute lg:-top-10':''} w-full left-0 flex gap-4 p-4 items-center justify-center flex-wrap`}
                     data-discover-page-header-tabs-container>
                     <div className="max-w-fit border rounded-full overflow-hidden" data-discover-page-header-tabs-inner-container>
                         <StaticTabs className="h-full py-0"
@@ -54,7 +54,7 @@ export function SeanimeDiscoverPage({ data }: { data: BrowseData }) {
                         {!data.loading && !data.seasonal.length && !data.error && <p role="status" className="text-[--muted]">暂无本季作品</p>}
                     </PageWrapper>}
                     {pageType === "schedule" && <PageWrapper key="schedule" className="relative 2xl:order-first pb-10 pt-4 space-y-8">
-                        <BrowseSchedule />
+                        <ReleaseCalendar user={user} />
                     </PageWrapper>}
                 </AnimatePresence>
             </motion.div>
@@ -64,6 +64,7 @@ export function SeanimeDiscoverPage({ data }: { data: BrowseData }) {
 
 export function SeanimeHomeScreen({ data, user }: { data: BrowseData; user: { is_admin: boolean } | null }) {
     const personal = [
+        { title: "我的收藏", items: data.collections },
         { title: "正在追番", items: data.following },
         { title: "今日更新", items: data.todayUpdates },
         { title: "最近入库", items: data.recentLibrary },

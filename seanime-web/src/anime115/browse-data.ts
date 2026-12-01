@@ -5,11 +5,19 @@ export { browseGenres, genreLabel } from './catalogue-genres.js'
 
 export type WorkRecord = {
     id?: string | number
+    bangumiId?: string | number
+    bangumi_id?: string | number
+    provider_ids?: Record<string, string | number>
+    tmdb_id?: string | number
     title?: string
     title_zh?: string
     homeTitle?: string
     homePoster?: string
     homePosterFallback?: string
+    textlessPoster?: string
+    textlessBackdrop?: string
+    textlessPosterState?: { verified?: boolean; placeholder?: boolean; reason?: string }
+    textlessBackdropState?: { verified?: boolean; placeholder?: boolean; reason?: string }
     poster_url?: string
     image?: string
     overviewZh?: string
@@ -30,10 +38,13 @@ export type WorkRecord = {
 
 export type BrowseWork = {
     id: string
+    bangumiId?: string
+    tmdbId?: string
     title: string
     chineseTitle?: string
     poster?: string
     posterFallback?: string
+    posterState?: WorkRecord['textlessPosterState']
     backdrop?: string
     overview?: string
     genres: string[]
@@ -49,6 +60,7 @@ export type BrowseWork = {
     airedEpisodes?: number
     totalEpisodes?: number
     popularity?: WorkRecord['popularity']
+    collectionProgress?: number
 }
 
 export type BrowseData = {
@@ -63,6 +75,7 @@ export type BrowseData = {
     todayUpdates: BrowseWork[]
     managed: BrowseWork[]
     recentLibrary: BrowseWork[]
+    collections: BrowseWork[]
     highRated: BrowseWork[]
     previous: BrowseWork[]
     loading: boolean
@@ -73,6 +86,7 @@ export type BrowseData = {
 type SeasonResponse = { works: WorkRecord[]; refreshing?: boolean }
 type Subscription = { enabled: boolean; lifecycle?: string; work_id?: string }
 type Transfer = { work_id?: string; state: string }
+type Collection = { work_id?: string; state?: string; progress?: number; collected?: number[] }
 type FollowEvent = {
     work: { id: string }
     state: string
@@ -109,19 +123,30 @@ function artwork(value?: string) {
     return typeof value === 'string' && /^(https:\/\/|\/(?!\/))/.test(value) ? value : undefined
 }
 
+const neutralArtwork = '/artwork-placeholder.svg'
+
 export function mapWork(work: WorkRecord): BrowseWork | null {
     const title = work.homeTitle || work.title
     if (!work.id || !title) return null
     const ratings = Object.fromEntries((Object.keys(ratingSources) as RatingSource[])
         .map(key => [key, sourceScore(work.ratings, key)] as const).filter(([, value]) => value !== undefined))
     const scoreSource = (Object.keys(ratingSources) as RatingSource[]).find(key => ratings[key] !== undefined)
-    const images = [...new Set([work.homePoster, work.homePosterFallback, work.poster_url, work.image].map(artwork).filter(Boolean))]
+    const hasVerifiedProjection = Object.prototype.hasOwnProperty.call(work, 'textlessPoster')
+    const images = hasVerifiedProjection
+        ? [artwork(work.textlessPoster) || neutralArtwork]
+        : [...new Set([work.homePoster, work.homePosterFallback, work.poster_url, work.image].map(artwork).filter(Boolean))]
+    const backdrop = hasVerifiedProjection
+        ? artwork(work.textlessBackdrop)
+        : artwork(work.detail_artwork?.backdrops?.[0] || work.backdrop_url)
     return {
         id: String(work.id),
+        bangumiId: String(work.provider_ids?.bangumi || work.bangumi_id || '') || undefined,
+        tmdbId: String(work.tmdb_id || work.provider_ids?.tmdb || '') || undefined,
         title, chineseTitle: work.title_zh,
         poster: images[0],
         posterFallback: images[1],
-        backdrop: artwork(work.detail_artwork?.backdrops?.[0] || work.backdrop_url),
+        posterState: work.textlessPosterState,
+        backdrop,
         overview: work.overviewZh,
         genres: browseGenres(work.genres),
         scoreSource,
@@ -193,7 +218,7 @@ export function useBrowseData(userId?: number, selection?: { year: number; seaso
     const provider = inSeasonBangumi.length >= 3 ? 'bangumi_collections' : 'tmdb'
     const popular = (provider === 'tmdb' ? seasonal.filter(work => popularity(work, provider) > 0) : inSeasonBangumi)
         .sort((a, b) => popularity(b, provider) - popularity(a, provider)).slice(0, 24)
-    const hasCompleteArt = (work: BrowseWork) => Boolean(work.poster && work.backdrop && work.overview && work.chineseTitle)
+    const hasCompleteArt = (work: BrowseWork) => Boolean(work.posterState?.verified && work.backdrop && work.overview && work.chineseTitle)
     const favourites = (a: BrowseWork, b: BrowseWork) =>
         popularity(b, provider) - popularity(a, provider) ||
         Number(b.status === 'RELEASING') - Number(a.status === 'RELEASING') ||
@@ -203,7 +228,9 @@ export function useBrowseData(userId?: number, selection?: { year: number; seaso
     const next = useSeason(quarter === 3 ? year + 1 : year, seasonNames[(quarter + 1) % 4], !selection && selected.isSuccess, false)
     const pastWorks = (previous.data?.works || []).map(mapWork).filter((work): work is BrowseWork => Boolean(work?.poster))
     const extra = pastWorks.filter(hasCompleteArt).sort(favourites)
-    const featured = [...new Map([...complete, ...extra].map(work => [work.id, work])).values()].slice(0, 12)
+    const withMetadata = seasonal.filter(work => work.chineseTitle && work.overview).sort(favourites)
+    const lead = withMetadata.length ? withMetadata : [...seasonal].sort(favourites)
+    const featured = [...new Map([...complete, ...extra, ...lead].map(work => [work.id, work])).values()].slice(0, 12)
     const cutoff = new Date(Date.parse(today) - 14 * 86_400_000).toISOString().slice(0, 10)
     const recent = [...seasonal, ...pastWorks].filter(work => work.latestAirDate && work.latestAirDate >= cutoff && work.latestAirDate <= today)
         .sort((a,b) => b.latestAirDate!.localeCompare(a.latestAirDate!)).slice(0, 24)
@@ -226,6 +253,12 @@ export function useBrowseData(userId?: number, selection?: { year: number; seaso
         queryFn: ({ signal }) => api('/transfers?page=1&scope=mine&published=1', { signal }) as Promise<{ tasks: Transfer[] }>,
         enabled: Boolean(userId),
     })
+    const collections = useQuery({
+        queryKey: ['collections', userId],
+        queryFn: ({ signal }) => api('/collections', { signal }) as Promise<{ items?: Collection[] }>,
+        enabled: Boolean(userId),
+        staleTime: 60_000,
+    })
     const calendar = useQuery({
         queryKey: ['home-calendar', userId],
         queryFn: ({ signal }) => api('/subscriptions/calendar?page=1&view=home', { signal }) as Promise<{ items: FollowEvent[]; timezone: string }>,
@@ -235,6 +268,7 @@ export function useBrowseData(userId?: number, selection?: { year: number; seaso
         .filter(row => row.enabled && !['archived','completed','review'].includes(row.lifecycle || ''))
         .map(row => row.work_id))].filter((id): id is string => Boolean(id)).slice(0, 12)
     const libraryIds = [...new Set((library.data?.tasks || []).filter(row => row.state === 'FILES_READY').map(row => row.work_id))].filter((id): id is string => Boolean(id)).slice(0, 12)
+    const collectionIds = [...new Set((collections.data?.items || []).filter(row => row.state !== 'removed' && row.state !== 'dropped').map(row => row.work_id))].filter((id): id is string => Boolean(id)).slice(0, 24)
     const entries = (calendar.data?.items || []).filter(row => row.state !== 'archived')
     const timezone = calendar.data?.timezone || 'UTC+08:00'
     const localToday = publicationDay(new Date(), timezone)
@@ -242,9 +276,15 @@ export function useBrowseData(userId?: number, selection?: { year: number; seaso
         .sort((a,b) => Date.parse(b.latest!.published_at!) - Date.parse(a.latest!.published_at!)).map(row => row.work.id)
     const managed = entries.filter(row => row.verified && (row.owned?.length || row.missing?.length)).map(row => row.work.id)
     const known = new Map(catalogue.map(work => [work.id, work]))
-    const cards = useCatalogueCards(userId ? [...subscriptionIds, ...libraryIds, ...entries.map(row => row.work.id)].filter(id => !known.get(id)?.poster) : [])
+    const cards = useCatalogueCards(userId ? [...subscriptionIds, ...libraryIds, ...collectionIds, ...entries.map(row => row.work.id)].filter(id => !known.get(id)?.poster) : [])
     cards.data?.forEach(work => known.set(work.id, work))
-    const available = (ids: string[]) => userId ? [...new Set(ids)].map(id => known.get(id)).filter((work): work is BrowseWork => Boolean(work)) : []
+    const collectionProgress = new Map((collections.data?.items || []).map(row => [String(row.work_id || ''), Number(row.progress || 0)]))
+    const available = (ids: string[]) => userId ? [...new Set(ids)].map(id => {
+        const work = known.get(id)
+        if (!work) return undefined
+        const progress = collectionProgress.get(id)
+        return progress === undefined ? work : { ...work, collectionProgress: progress }
+    }).filter((work): work is BrowseWork => Boolean(work)) : []
 
     return {
         featured, seasonal, recent, recentlyPremiered, upcoming, popular,
@@ -254,6 +294,7 @@ export function useBrowseData(userId?: number, selection?: { year: number; seaso
         todayUpdates: available(todayUpdates),
         managed: available(managed),
         recentLibrary: available(libraryIds),
+        collections: available(collectionIds),
         loading: selected.isPending,
         error: selected.error?.message,
         retry: () => { void selected.refetch() },

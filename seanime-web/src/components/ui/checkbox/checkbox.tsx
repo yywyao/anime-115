@@ -131,7 +131,7 @@ export const Checkbox = React.forwardRef<HTMLButtonElement, CheckboxProps>((prop
     const handleOnValueChange = React.useCallback((value: boolean) => {
         _setValue(value)
         onValueChange?.(value)
-    }, [])
+    }, [onValueChange])
 
     React.useEffect(() => {
         if (!defaultValue || !isFirst.current) {

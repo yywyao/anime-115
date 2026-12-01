@@ -20,7 +20,7 @@ const rootRoute = createRootRoute({
 
 const paths = [
   '/', '/home', '/discover', '/search', '/detail/$id', '/library/$id', '/person/$id',
-  '/calendar', '/schedule', '/library', '/files', '/following', '/requests', '/transfers',
+  '/calendar', '/schedule', '/library', '/files', '/following', '/collections', '/requests', '/transfers',
   '/settings', '/admin', '/login', '/setup',
 ]
 const routeTree = rootRoute.addChildren(paths.map(path => createRoute({

@@ -20,6 +20,7 @@ class FeedSource:
     kind:str='external'
     mikan_id:str=''
     group_id:str='0'
+    subject_id:str=''
 
     @property
     def key(self):return 'feed:'+hashlib.sha256(self.url.encode()).hexdigest()[:24]
@@ -29,7 +30,7 @@ def local_name(tag):return tag.rsplit('}',1)[-1].casefold()
 
 
 class FeedSources:
-    names={'mikan':'蜜柑','dmhy':'动漫花园','nyaa':'Nyaa','acgrip':'ACG.RIP'}
+    names={'mikan':'蜜柑计划','garden':'Anime Garden','dmhy':'动漫花园','nyaa':'Nyaa','acgrip':'ACG.RIP'}
     def __init__(self,config,catalog,http=None):
         self.config,self.catalog=config,catalog;self.http=http or HTTP(timeout=12)
 
@@ -71,6 +72,12 @@ class FeedSources:
             q={'bangumiId':bid,**({'subgroupid':group} if group!='0' else {})}
             return FeedSource('mikan',base+'/RSS/Bangumi?'+urllib.parse.urlencode(q),'bangumi',bid,group)
         if port not in (None,443) or p.fragment:raise AppError('INVALID_FEED','RSS 地址无效')
+        if p.hostname in {'api.animes.garden','www.animes.garden','animes.garden'}:
+            params=self._query(p,['subject'] if p.path=='/feed.xml' else [])
+            subject=params.get('subject','')
+            if p.path!='/feed.xml' or not re.fullmatch(r'[1-9][0-9]{0,11}',subject):
+                raise AppError('INVALID_FEED','请使用 Anime Garden 的单部作品 RSS 链接')
+            return FeedSource('garden','https://api.animes.garden/feed.xml?'+urllib.parse.urlencode(params),subject_id=subject)
         if p.hostname in {'share.dmhy.org','dmhy.org','www.dmhy.org'}:
             if p.path not in {'/topics/rss/rss.xml','/topics/list','/topics/list/','/'}:raise AppError('INVALID_FEED','请使用动漫花园搜索或 RSS 链接')
             q=self._query(p,['keyword','sort_id','team_id','order'])
@@ -96,6 +103,10 @@ class FeedSources:
         if provider=='mikan':
             if not bid.isdigit():raise AppError('MIKAN_SOURCE_REQUIRED','此作品尚未关联蜜柑，请选择其他来源',409)
             return self.normalize(self.config.mikan_url+'/RSS/Bangumi?'+urllib.parse.urlencode({'bangumiId':bid,**({'subgroupid':group_id} if group_id!='0' else {})}))
+        if provider=='garden':
+            subject=self.catalog.browse_subject(work)
+            if not subject:raise AppError('BANGUMI_SOURCE_REQUIRED','此作品尚未关联 Bangumi',409)
+            return self.normalize('https://api.animes.garden/feed.xml?'+urllib.parse.urlencode({'subject':subject}))
         if provider=='dmhy':return self.normalize('https://share.dmhy.org/topics/rss/rss.xml?'+urllib.parse.urlencode({'keyword':title,'sort_id':'2'}))
         if provider=='nyaa':
             names=work.get('aliases') or []
@@ -142,12 +153,13 @@ class FeedSources:
             values={};urls=[]
             for node in item.iter():
                 name=local_name(node.tag);text=html.unescape(''.join(node.itertext()).strip())
-                if name in {'title','guid','id','link','pubdate','published','updated','infohash'}:values.setdefault(name,text)
+                if name in {'title','guid','id','link','pubdate','published','updated','infohash','subjectid'}:values.setdefault(name,text)
                 for attr in ('url','href'):
                     if node.attrib.get(attr):urls.append(html.unescape(node.attrib[attr]))
                 if text.startswith('magnet:?'):urls.append(text)
                 urls.extend(html.unescape(m) for m in re.findall(r'''(?:href|url)=["'](magnet:\?[^"']+)["']''',text,re.I))
             title=values.get('title','RSS 资源')[:500];magnets={}
+            if source.provider=='garden' and values.get('subjectid')!=source.subject_id:continue
             if re.fullmatch('[a-fA-F0-9]{40}',values.get('infohash','')):urls.append('magnet:?xt=urn:btih:'+values['infohash'])
             for url in urls:
                 if url.startswith('magnet:?'):
@@ -170,5 +182,6 @@ class FeedSources:
             resource_hash=episode.rsplit('/',1)[-1] if episode else next(iter(magnets),'')
             out.append({'key':hashlib.sha256(identity.encode()).hexdigest(),'legacy_key':hashlib.sha256(guid.encode()).hexdigest(),'source_key':source.key,
                 'resource_hash':resource_hash,'infohash':next(iter(magnets),''),'title':title,'magnet':magnet,'torrent':torrent,'episode_path':episode,
-                'bangumi_id':source.mikan_id,'provider':source.provider,'published_at':published,'release':release})
+                'bangumi_id':source.mikan_id,'provider':source.provider,'published_at':published,'release':release,
+                **({'garden_subject_id':source.subject_id} if source.provider=='garden' else {})})
         return out

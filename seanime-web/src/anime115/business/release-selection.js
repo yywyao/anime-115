@@ -27,7 +27,7 @@ export function matchesRelease(resource,groupId,filters){
     &&(!filters.versions.length||filters.versions.includes(release.version||'unknown'))
     &&(!filters.codecs?.length||filters.codecs.includes(release.codec||'unknown'))
     &&(!filters.subtitle_modes?.length||filters.subtitle_modes.includes(release.subtitle_mode||'unknown'))
-    &&(!(Number(filters.quality_min_score)>0)||Number(release.quality_score||0)>=Number(filters.quality_min_score));
+    &&(!(Number(filters.quality_min_score)>0)||Number(resource.quality_score ?? release.quality_score ?? 0)>=Number(filters.quality_min_score));
 }
 
 export function filterGroups(groups,filters){
@@ -46,4 +46,29 @@ export function toggleGroupSelection(selected,resources){
     else next.add(id);
   }
   return next;
+}
+
+export function keepVisibleSelection(selected, resources){
+  const visible=new Set(resources.map(releaseId).filter(Boolean));
+  const remaining=[...selected].filter(id=>visible.has(id));
+  return remaining.length===selected.size?selected:new Set(remaining);
+}
+
+export function resourceEpisodes(resource){
+  return (resource.release?.episodes||[]).filter(number=>Number.isInteger(number)&&number>0&&number<=9999);
+}
+
+export function selectedEpisodes(resources){
+  return new Set(resources.flatMap(resourceEpisodes)).size;
+}
+
+export function resourceInventoryState(item, inventory, target){
+  const episodes=resourceEpisodes(item);
+  if(!episodes.length||!inventory)return '';
+  const owned=inventory.owned?.[target]||[];
+  const pending=inventory.pending?.[target]||[];
+  if(episodes.every(episode=>owned.includes(episode)))return 'owned';
+  if(episodes.some(episode=>pending.includes(episode)))return 'pending';
+  if(episodes.some(episode=>owned.includes(episode)))return 'partial';
+  return '';
 }

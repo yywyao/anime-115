@@ -27,6 +27,7 @@ const Person = catalogue('Person')
 const Calendar = operations('Calendar')
 const Library = lazy(() => import('./library-view').then(module => ({ default: module.LibraryView })))
 const Following = operations('Following')
+const MyLists = lazy(() => import('./collection/collections').then(module => ({ default: module.MyLists })))
 const Tasks = operations('Transfers')
 const Settings = operations('Settings')
 const Admin = operations('Admin')
@@ -38,7 +39,7 @@ type Auth = { user: User | null; loading: boolean; error: string; accept: (sessi
 
 function BrowseRoute({ user, home }: { user: User | null; home?: boolean }) {
   const data = useBrowseData(home ? user?.id : undefined)
-  return home ? <Home data={data} user={user} /> : <Discover data={data} />
+  return home ? <Home data={data} user={user} /> : <Discover data={data} user={user} />
 }
 
 const authKey = ['local-account']
@@ -136,7 +137,7 @@ export function Application() {
   if (path === '/login' || path === '/setup') return <SignIn go={go} />
   const browse = path === '/home' || path === '/discover'
 
-  const guarded = ['/following', '/library', '/requests', '/settings', '/admin'].includes(path)
+  const guarded = ['/following', '/collections', '/library', '/requests', '/settings', '/admin'].includes(path)
   let content: ReactNode
   if (guarded && auth.loading) content = <Skeleton />
   else if (guarded && auth.error) content = <><Notice error={auth.error} /><Button onClick={auth.refresh}>重试</Button></>
@@ -148,6 +149,7 @@ export function Application() {
   else if (path === '/calendar') content = <Calendar go={go} user={user} />
   else if (path === '/library' && user) content = <Library go={go} user={user} />
   else if (path === '/following') content = <Following go={go} user={user} />
+  else if (path === '/collections' && user) content = <MyLists user={user} />
   else if (path === '/requests') content = <Tasks go={go} user={user} />
   else if (path === '/settings') content = <Settings go={go} user={user} />
   else if (path === '/admin') content = user?.is_admin ? <Admin go={go} user={user} /> : <EmptyState title="需要管理员权限" icon="error" />

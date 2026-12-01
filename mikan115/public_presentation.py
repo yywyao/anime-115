@@ -124,6 +124,25 @@ class PublicOverview:
         value=self.store.cache_get(key,stale=stale) if key else None
         return value if isinstance(value,dict) and str(value.get('id'))==str(self.valid_id(bangumi_id)) else {}
 
+    def episode_total(self,bangumi_id):
+        """Use the explicit regular-episode count from the paginated provider."""
+        ident=self.valid_id(bangumi_id)
+        if not ident:return None
+        total=self.store.cache_get('bangumi:episodes-total:v1:'+ident,stale=True)
+        if type(total) is int:return total
+        # Older versions stored only the page totals. A value above the
+        # legacy index ceiling could only have come from the v0 response.
+        row=self.store.one("""SELECT MAX(CAST(json_extract(payload,'$.total') AS INTEGER)) AS n
+            FROM catalog_cache WHERE key LIKE ? AND json_extract(payload,'$.total')>1000""",
+            ('bangumi:episodes:'+ident+':%',))
+        return row['n'] if row else None
+
+    def should_fetch_episode_page(self, ident, offset, limit, *, minimum=0):
+        cached=self.cached_episode_page(ident,offset,limit,stale=False)
+        if cached and cached.get('source')=='v0':return False
+        if cached and cached.get('total',0)>=minimum and cached.get('total')!=1000:return False
+        return self.store.cache_get('bangumi:episodes-backoff:'+ident) is None
+
     @staticmethod
     def episode_rows(rows):
         normalized={}
@@ -160,16 +179,17 @@ class PublicOverview:
             self.store.cache_set(key,rows,86400)
             return rows
 
-    def fetch_episode_page(self, bangumi_id, offset=0, limit=24):
+    def fetch_episode_page(self, bangumi_id, offset=0, limit=24, *, minimum=0):
         """Read one exact Bangumi subject episode page without loading the full series."""
         ident=self.valid_id(bangumi_id)
         if not ident:return {'id':'','episodes':[],'total':0}
         offset=max(0,int(offset));limit=max(1,min(200,int(limit)))
         cached=self.cached_episode_page(ident,offset,limit,stale=False)
-        if cached:return cached
+        if cached and not self.should_fetch_episode_page(ident,offset,limit,minimum=minimum):return cached
         query=urllib.parse.urlencode({'subject_id':ident,'type':0,'limit':limit,'offset':offset})
         retry_key='bangumi:episodes-backoff:'+ident
         rows=None
+        source='v0'
         if self.store.cache_get(retry_key) is None:
             try:
                 value=self.http.json('GET',self.endpoint.replace('/subjects/','/episodes')+'?'+query,
@@ -178,9 +198,13 @@ class PublicOverview:
                     raise ProviderError('BANGUMI_EPISODES_INVALID','Bangumi 剧集资料格式不正确')
                 rows=self.episode_rows(value['data'][:limit])
                 total=value.get('total')
-                total=total if type(total) is int and total>=0 else offset+len(rows)
+                if type(total) is int and total>=0:
+                    self.store.cache_set('bangumi:episodes-total:v1:'+ident,total,86400)
+                else:
+                    total=offset+len(rows)
             except ProviderError:self.store.cache_set(retry_key,True,900)
         if rows is None:
+            source='legacy-index'
             try:index=self.fetch_episode_index(ident)
             except ProviderError:
                 stale=self.cached_episode_page(ident,offset,limit)
@@ -188,7 +212,7 @@ class PublicOverview:
                 raise
             total=len(index)
             rows=index[offset:offset+limit]
-        result={'id':int(ident),'offset':offset,'limit':limit,
+        result={'id':int(ident),'offset':offset,'limit':limit,'source':source,
                 'total':total,'episodes':rows}
         self.store.cache_set(self.episode_page_key(ident,offset,limit),result,86400)
         return result

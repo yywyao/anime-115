@@ -33,7 +33,9 @@ class HTTP:
             return self.opener.open(req,timeout=self.timeout)
         except urllib.error.HTTPError as e:
             e.close()
-            raise ProviderError('UPSTREAM_HTTP_ERROR','上游请求失败，请检查连接状态',uncertain=method not in ('GET','HEAD'))
+            error = ProviderError('UPSTREAM_HTTP_ERROR','上游请求失败，请检查连接状态',uncertain=method not in ('GET','HEAD'))
+            error.provider_status = e.code
+            raise error from None
         except (TimeoutError,socket.timeout,urllib.error.URLError,ConnectionError,OSError):
             raise ProviderError('UPSTREAM_UNAVAILABLE','上游连接超时或暂时不可用',uncertain=method not in ('GET','HEAD'))
 

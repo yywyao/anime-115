@@ -3,17 +3,20 @@ import {api,post} from './api.js';
 import {Modal,Notice} from './ui.jsx';
 import {RulesEditor,ReleaseInfo,initialRules,refreshFollows} from './tracking.jsx';
 
-const providers={mikan:'蜜柑',dmhy:'动漫花园',nyaa:'Nyaa',acgrip:'ACG.RIP'};
+const providers={mikan:'蜜柑计划',garden:'Anime Garden'};
+const providerOptions={...providers,dmhy:'动漫花园',nyaa:'Nyaa',acgrip:'ACG.RIP'};
+const readOnlyHistory=new Set(['dmhy','nyaa','acgrip']);
 const workId=work=>String(work?.canonical_id||work?.id||work?.mikan_id||'');
 const workTitle=work=>work?.homeTitle||work?.title||work?.series_title||'';
 
-export function FollowModal({work={},subscription,initialGroups=[],initialRules:inherited={},sourceGroupId='0',initialProvider='mikan',rssOnly=false,close,onSaved}){
+export function FollowModal({work={},subscription,initialGroups=[],initialRules:inherited={},sourceGroupId='0',initialProvider='mikan',rssOnly=false,destinationOverride='',close,onSaved}){
  const {useState,useEffect,useRef}=React;
  const initialGroup=String(subscription?.subgroup_id||sourceGroupId||'0');
  const [selected,setSelected]=useState(subscription?.work||work),[query,setQuery]=useState(''),[results,setResults]=useState([]),[seasons,setSeasons]=useState(null);
  const [provider,setProvider]=useState(subscription&&!['bangumi','personal'].includes(subscription.source_kind)?subscription.source_kind:initialProvider);
  const [url,setUrl]=useState(''),[useUrl,setUseUrl]=useState(rssOnly),[options,setOptions]=useState(null),[allGroups,setAllGroups]=useState([]);
- const [rule,setRule]=useState(()=>({...initialRules,...(subscription?.rules||inherited),...(!subscription&&initialGroups.length?{group_ids:initialGroups}:{}),...(initialGroup!=='0'?{group_ids:[initialGroup]}:{})}));
+ const destination=destinationOverride?{storage_target:destinationOverride,download_to_vps:destinationOverride==='vps'}:{};
+ const [rule,setRule]=useState(()=>({...initialRules,...(subscription?.rules||inherited),...destination,...(!subscription&&initialGroups.length?{group_ids:initialGroups}:{}),...(initialGroup!=='0'?{group_ids:[initialGroup]}:{})}));
  const [preview,setPreview]=useState(null),[history,setHistory]=useState(null),[includeExisting,setIncludeExisting]=useState(false);
  const [busy,setBusy]=useState(''),[error,setError]=useState(''),[login,setLogin]=useState(false),[tmdb,setTmdb]=useState(false),sequence=useRef(0),ruleTouched=useRef(false);
  const ident=workId(selected),fixedGroup=String(options?.source_subgroup_id||initialGroup||'0');
@@ -26,7 +29,7 @@ export function FollowModal({work={},subscription,initialGroups=[],initialRules:
   const c=new AbortController();let active=true;setBusy('options');setError('');
   const timer=setTimeout(async()=>{try{
    const result=subscription?await api(`/subscriptions/${subscription.id}/options`,{signal:c.signal}):await api('/subscriptions/options',{method:'POST',body:JSON.stringify(data()),signal:c.signal});
-   if(active){setOptions(result);if(!ident&&result.work_id)setSelected(result.work);if(!subscription&&!ruleTouched.current&&result.global_rules)setRule(()=>({...initialRules,...result.global_rules,...inherited,...(initialGroups.length?{group_ids:initialGroups}:{}),...(initialGroup!=='0'?{group_ids:[initialGroup]}:{})}));
+   if(active){setOptions(result);if(!ident&&result.work_id)setSelected(result.work);if(!subscription&&!ruleTouched.current&&result.global_rules)setRule(()=>({...initialRules,...result.global_rules,...inherited,...destination,...(initialGroups.length?{group_ids:initialGroups}:{}),...(initialGroup!=='0'?{group_ids:[initialGroup]}:{})}));
     const season=result.work?.tmdb_season??null;setRule(r=>({...r,season,group_ids:result.source_subgroup_id&&result.source_subgroup_id!=='0'?[result.source_subgroup_id]:r.group_ids}));}
   }catch(e){if(active&&e.name!=='AbortError')fail(e);}finally{if(active)setBusy('');}},200);
   return()=>{active=false;clearTimeout(timer);c.abort();};
@@ -59,6 +62,7 @@ export function FollowModal({work={},subscription,initialGroups=[],initialRules:
     {!rssOnly&&<label className="m115-inline"><input type="checkbox" checked={useUrl} onChange={event=>setUseUrl(event.target.checked)}/>使用 RSS 链接</label>}
     {useUrl&&<label>RSS 或搜索链接<input type="url" value={url} onChange={e=>setUrl(e.target.value)} autoComplete="off" spellCheck="false" placeholder="https://…"/></label>}
    </div>}
+  {subscription&&readOnlyHistory.has(subscription.source_kind)&&<p className="text-sm text-[--muted]">{providerOptions[subscription.source_kind]}</p>}
   {options?.work_required&&<Notice>请选择对应动漫</Notice>}
   {options&&!options.source_required&&!options.work_required&&<>
    <RulesEditor value={rule} onChange={v=>{ruleTouched.current=true;setRule(v)}} groups={options.groups||[]} allGroups={provider==='mikan'?allGroups:[]} fixedGroupId={fixedGroup!=='0'?fixedGroup:null}/>

@@ -129,7 +129,7 @@ def rules(value=None):
         values=out[key]
         if not isinstance(values,list) or len(values)>limit or any(not isinstance(v,str) or len(v)>100 for v in values):raise AppError('INVALID_RULES','筛选条件过长')
         out[key]=list(dict.fromkeys(v.strip() for v in values if v.strip()))
-    if any(not re.fullmatch(r'(?:\d+|(?:dmhy|nyaa|acgrip):[A-Za-z0-9_-]{1,64})',v)
+    if any(not re.fullmatch(r'(?:\d+|(?:garden|dmhy|nyaa|acgrip):[A-Za-z0-9_-]{1,64})',v)
            for v in out['group_ids']+out['group_priority']):raise AppError('INVALID_GROUP','字幕组标识无效')
     if any(set(out[key])-set(tokens) for key,tokens in vocab.items()):raise AppError('INVALID_RULES','资源偏好无效')
     if out['dedupe'] not in {'episode','episode_version','hash'}:raise AppError('INVALID_RULES','去重方式无效')

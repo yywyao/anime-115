@@ -10,6 +10,7 @@ import mimetypes
 import os
 from pathlib import Path
 import re
+import shutil
 import secrets
 import sqlite3
 import threading
@@ -38,6 +39,10 @@ from .releases import VERSIONS
 from .diagnostics import Diagnostics
 from .notifications import Notifications
 from .follow_calendar import FollowCalendar
+from .collections import Collections
+from .release_calendar import ReleaseCalendar
+from .resource_finder import ResourceFinder
+from .bangumi_ranking import BangumiJapaneseRanking
 from .episode_alignment import evaluate as evaluate_numbering
 from . import naming_templates
 from .media import MediaServerManager, NfoWriter, StrmManager, _url as media_url
@@ -71,7 +76,11 @@ class Application:
         self.inventory.reconcile=self.reconciler
         self.inventory.strm=self.strm_library
         self.calendar=FollowCalendar(self.store,self.inventory)
+        self.collections=Collections(self.store,self.catalog)
+        self.release_calendar=ReleaseCalendar(self.store,self.catalog,self.collections)
+        self.bangumi_ranking=BangumiJapaneseRanking(self.store)
         self.batch=Batch(self.catalog,self.workflow,self.library,self.inventory)
+        self.batch.resource_finder=ResourceFinder(self.store,self.catalog,self.batch)
         self.rss.inventory=self.inventory
         self.rss.strm=self.strm_library
         self.batch.strm=self.strm_library
@@ -168,6 +177,7 @@ class Application:
         if self.reconcile_worker:self.reconcile_worker.join(timeout=2)
         self.rss.close()
         self.updates.close()
+        self.batch.resource_finder.close()
         if hasattr(self.catalog,'close'):self.catalog.close()
 
 
@@ -342,7 +352,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path=='/api/homepage':
                 data=self.app.catalog.schedule();items=[x for g in data['days'] for x in g['items']]
                 return self.send_json({'works':items,'count':len(items),'source':data['source']})
-            if path=='/api/search':return self.send_json(self.app.catalog.search(q.get('q','')))
+            if path=='/api/search':
+                if q.get('ranking')=='bangumi-japanese':return self.send_json(self.search_japanese_ranking(q))
+                filters={key:q[key] for key in ('format','year','season','status','genre','tag','min_score','max_score','sort') if key in q}
+                limit,offset=q.get('limit','100'),q.get('offset','0')
+                if not re.fullmatch(r'[1-9][0-9]{0,2}',limit) or not re.fullmatch(r'[0-9]{1,5}',offset):
+                    raise AppError('INVALID_PAGE','搜索页码无效')
+                return self.send_json(self.app.catalog.search(q.get('q',''),limit=min(100,int(limit)),offset=int(offset),**filters))
             if path=='/api/discovery/rankings':raise AppError('ROUTE_REMOVED','功能已移除',410)
             if path.startswith('/api/bangumi/'):
                 ident=path[len('/api/bangumi/'):]
@@ -351,12 +367,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send_json(self.app.catalog.work(ident))
             if path.startswith('/api/catalog/work/'):
                 ident=path[len('/api/catalog/work/'):]
+                if ident.endswith('/metadata'):
+                    self.session(admin=True)
+                    return self.send_json(self.app.catalog.metadata_mapping(ident.removesuffix('/metadata')))
                 if ident.endswith('/episodes'):
                     ident=ident[:-len('/episodes')].rstrip('/')
                     return self.send_json(self.app.catalog.work_episodes(ident,page=q.get('page','1'),
                         page_size=q.get('page_size','24'),season=q.get('season')))
-                return self.send_json(self.app.catalog.work(ident,include_episodes=q.get('episodes')!='0'))
+                work=self.app.catalog.work(ident,include_episodes=q.get('episodes')!='0')
+                return self.send_json({**work,'external_links':self.work_links(work)})
+            if path=='/api/artwork/review-candidates':
+                self.session(admin=True)
+                return self.send_json({'candidates':self.app.catalog.artwork_review_candidates(scope=q.get('scope'),kind=q.get('kind'))})
+            if path=='/api/artwork/cache':
+                self.session(admin=True)
+                return self.send_json({'stats':self.app.catalog.artwork_cache_stats(),'ocr':self.app.catalog.artwork_ocr_capability()})
+            m=re.fullmatch(r'/api/artwork/((?:episode|poster|backdrop|person|other):(?:tv|movie):\d+(?::s\d+)?(?::e\d+)?)',path)
+            if m:return self.send_artwork(m[1])
             if path=='/api/catalog/cards':return self.send_json(self.app.catalog.browse_cards(q.get('ids','').split(',')))
+            if path=='/api/calendar/month':
+                session=self.app.auth.session(self.session_token())
+                return self.send_json(self.app.release_calendar.list(q.get('month',''),q.get('view','all'),session['user'] if session else None))
+            if path=='/api/bangumi-account':return self.send_json(self.app.collections.status(self.session()['id']))
+            if path=='/api/collections':
+                uid=self.session()['id']
+                if 'work_id' in q:return self.send_json(self.app.collections.entry(uid,q['work_id']))
+                if 'page' in q:return self.send_json(self.app.collections.browse(uid,term=q.get('q',''),
+                    state=q.get('state','all'),order=q.get('order','recent'),page=q['page']))
+                return self.send_json({'items':self.app.collections.list(uid)})
             if path=='/api/catalog/inventory':
                 user=self.session()
                 if 'ids' in q:return self.send_json(self.app.inventory.presentations(user,q['ids'].split(',')))
@@ -366,6 +404,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path.startswith('/api/catalog/series/'):return self.send_json(self.app.catalog.work('series:'+path.rsplit('/',1)[1]))
             if path=='/api/resources':
                 self.session();return self.send_json(self.app.catalog.resources(q.get('work_id',''),q.get('bangumi_id'),q.get('subgroup_id')))
+            if path=='/api/resource-search':
+                self.session()
+                return self.send_json(self.app.batch.resource_finder.search(q.get('work_id',''),None,q.get('source','all'),q.get('page','1'),q.get('q',''),
+                    group=q.get('group',''),refresh=q.get('refresh')=='1'))
+            if path=='/api/resource-inventory':
+                return self.send_json(self.app.batch.resource_inventory(self.session(),q.get('work_id')))
             if path=='/api/favorite':
                 user=self.session();wid=q.get('canonicalId','');found=self.app.store.one('SELECT 1 AS yes FROM favorites WHERE user_id=? AND work_id=?',(user['id'],wid))
                 return self.send_json({'favorite':bool(found),'canonicalId':wid})
@@ -511,6 +555,43 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path.startswith('/api/auth/') and path not in ('/api/auth/logout','/api/auth/password/change'):
                 raise AppError('ROUTE_REMOVED','请使用本地账号登录',410)
             user=self.session(csrf=True)
+            m=re.fullmatch(r'/api/catalog/work/([\w:~.-]{1,100})/(metadata|episodes/refresh)',path)
+            if m:
+                self.session(admin=True)
+                if m[2]=='metadata':return self.send_json(self.app.catalog.update_metadata_mapping(m[1],data))
+                return self.send_json(self.app.catalog.refresh_work_episode_images(m[1],season=data.get('season')))
+            if path=='/api/artwork/cache/budget':
+                self.session(admin=True)
+                if set(data)!={'kind','mib'} or type(data['mib']) is not int or not 1<=data['mib']<=32768:
+                    raise AppError('INVALID_ARTWORK','图片容量参数无效')
+                return self.send_json(self.app.catalog.configure_artwork_cache_budget(data['kind'],data['mib']*1048576))
+            if path=='/api/artwork/cache/clear':
+                self.session(admin=True)
+                if set(data)-{'kind'}:raise AppError('INVALID_ARTWORK','图片参数无效')
+                return self.send_json(self.app.catalog.clear_artwork_cache(data.get('kind')))
+            if path=='/api/artwork/candidates/discover':
+                self.session(admin=True)
+                if set(data)!={'work_id','kind'} or not isinstance(data['work_id'],str) or not re.fullmatch(r'[\w:~.-]{1,100}',data['work_id']):
+                    raise AppError('INVALID_ARTWORK','图片参数无效')
+                return self.send_json({'items':self.app.catalog.discover_artwork_candidates(data['work_id'],data['kind'])})
+            if path=='/api/artwork/candidates/approve':
+                self.session(admin=True)
+                if set(data)!={'candidate_id'}:raise AppError('INVALID_ARTWORK','图片候选无效')
+                return self.send_json(self.app.catalog.approve_artwork_candidate_id(data['candidate_id']))
+            if path=='/api/bangumi-account':
+                if set(data)=={'token'}:return self.send_json(self.app.collections.bind(user['id'],data['token']))
+                if data=={'unlink':True}:return self.send_json(self.app.collections.unbind(user['id']))
+                raise AppError('INVALID_BANGUMI_ACCOUNT','Bangumi 设置无效')
+            if path=='/api/collections/pull':
+                return self.send_json(self.app.collections.pull(user['id'],data.get('offset',0)))
+            if path=='/api/collections':
+                ident=data.get('work_id')
+                action=data.get('action','save')
+                if action=='remove':return self.send_json(self.app.collections.remove(user['id'],ident))
+                if action in ('push','use_bangumi'):
+                    return self.send_json(self.app.collections.synchronize(user['id'],ident,use_bangumi=action=='use_bangumi'))
+                if action=='save':return self.send_json(self.app.collections.save(user['id'],ident,data))
+                raise AppError('INVALID_COLLECTION','收藏操作无效')
             if path=='/api/subscriptions/calendar':
                 return self.send_json(self.app.calendar.set_timezone(user,data.get('timezone')))
             if path=='/api/auth/logout':
@@ -627,6 +708,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send_json(naming_templates.preview(config))
             if path=='/api/library/actions':
                 return self.send_json(self.app.batch.action(user,data),202 if 'digest' in data else 200)
+            if path=='/api/resource-inventory':
+                if set(data)!={'work_id'}:raise AppError('INVALID_RELEASES','库存参数无效')
+                return self.send_json(self.app.batch.resource_inventory(user,data['work_id'],refresh=True))
+            if path=='/api/resource-acquisitions':
+                return self.send_json(self.app.batch.acquire_resources(user,data),202)
             if path=='/api/transfers/import':
                 return self.send_json(self.app.magnet_import.plan(user,data),202 if 'digest' in data else 200)
             if path=='/api/library/downloads':
@@ -734,13 +820,53 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not user:raise AppError('STRM_NOT_FOUND','STRM 文件不可用',404)
         self.send_download(user,record['transfer_id'],record['file_id'],inline=True,expected_size=record['size'])
 
+    def work_links(self,work):
+        ids=work.get('provider_ids') or {}
+        links={}
+        if (work.get('tmdb_mapping') or {}).get('status')!='multiple_works':
+            for source,pattern in {'bangumi':'https://bgm.tv/subject/{}','mal':'https://myanimelist.net/anime/{}',
+                    'anilist':'https://anilist.co/anime/{}','anidb':'https://anidb.net/anime/{}'}.items():
+                ident=str(ids.get(source) or '')
+                if re.fullmatch(r'[1-9]\d{0,11}',ident):links[source]=pattern.format(ident)
+        scope=self.app.catalog.tmdb_scope(work)
+        if scope:
+            kind,ident,season,episode=scope
+            url=f'https://www.themoviedb.org/{kind}/{ident}'
+            if kind=='tv' and season is not None:url+=f'/season/{season}'
+            if episode is not None:url+=f'/episode/{episode}'
+            links['tmdb']=url
+        return links
+
+    def search_japanese_ranking(self,query):
+        limit,offset=(query.get(key,default) for key,default in (('limit','25'),('offset','0')))
+        if not re.fullmatch(r'[1-9][0-9]{0,2}',limit) or not re.fullmatch(r'[0-9]{1,3}',offset):
+            raise AppError('INVALID_PAGE','榜单页码无效')
+        ranking=self.app.bangumi_ranking
+        catalogue=self.app.catalog
+        snapshot=ranking.snapshot(background=catalogue.background)
+        ids=[row['bangumiId'] for row in snapshot['results']]
+        candidates=catalogue.seed_rows("WHERE CAST(json_extract(payload,'$.provider_ids.bangumi') AS TEXT) IN ("
+            +','.join('?' for _ in ids)+')',ids,700)
+        result=ranking.entries(catalogue.browse_unique(row for row in candidates if catalogue.browse_subject(row)),
+            limit=int(limit),offset=int(offset),snapshot=snapshot)
+        public=[row for row in result['results'] if str(row['id']).startswith('public:bangumi:')]
+        if public:
+            missing=catalogue.seed_rows('WHERE id IN ('+','.join('?' for _ in public)+')',[r['id'] for r in public],len(public))
+            existing={row['id'] for row in missing}
+            catalogue.save_works([row for row in public if row['id'] not in existing])
+        projected=catalogue.browse_presentations(result['results'])
+        result['results']=[{**row,'source_position':source['source_position'],'bangumi_rank':source['bangumi_rank']}
+                           for row,source in zip(projected,result['results'])]
+        return result
+
     def send_static(self,path):
         if '..' in path.split('/') or '\\' in path or '\0' in path:raise AppError('NOT_FOUND','页面不存在',404)
         root=self.app.config.root
-        is_asset=path.startswith(('/assets/','/static/','/provider-logos/'))
+        is_asset=path.startswith(('/assets/','/static/','/provider-logos/')) or path=='/artwork-placeholder.svg'
         if path.startswith('/assets/'):target=root/'static'/path.lstrip('/')
         elif path.startswith('/static/'):target=root/path.lstrip('/')
         elif path.startswith('/provider-logos/'):target=root/'static'/path.lstrip('/')
+        elif path=='/artwork-placeholder.svg':target=root/'static/artwork-placeholder.svg'
         else:target=root/'templates/index.html'
         target=target.resolve()
         allowed_root=(root/'static').resolve() if is_asset else (root/'templates').resolve()
@@ -760,6 +886,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Type',mime+('; charset=utf-8' if mime.startswith('text/') else ''))
         self.send_header('Content-Length',str(len(raw)));self.end_headers()
         if self.command!='HEAD':self.wfile.write(raw)
+
+    def send_artwork(self,key):
+        entry=self.app.catalog.artwork_cache_file(key)
+        if not entry:raise AppError('ARTWORK_NOT_FOUND','图片暂不可用',404)
+        try:image=entry['path'].open('rb')
+        except FileNotFoundError:raise AppError('ARTWORK_NOT_FOUND','图片暂不可用',404) from None
+        with image:
+            etag='"'+entry['sha256']+'"'
+            cache='public, max-age=900, must-revalidate'
+            if self.headers.get('If-None-Match')==etag:
+                self.send_response(304);self.headers_common(cache);self.send_header('ETag',etag);self.end_headers();return
+            self.send_response(200);self.headers_common(cache);self.send_header('ETag',etag)
+            self.send_header('Content-Type',entry['mime_type']);self.send_header('Content-Length',str(entry['size']))
+            self.end_headers()
+            if self.command!='HEAD':shutil.copyfileobj(image,self.wfile,65536)
 
     def send_download(self,user,tid,fid,inline=False,expected_size=None):
         range_header=self.headers.get('Range')

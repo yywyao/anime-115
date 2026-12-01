@@ -9,26 +9,34 @@ import { StaticTabs } from '@/components/ui/tabs'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { lazy, Suspense, useEffect, useState } from 'react'
 import { BiDotsVerticalRounded } from 'react-icons/bi'
-import { LuCalendar, LuFilm, LuPodcast } from 'react-icons/lu'
+import { LuCalendar, LuExternalLink, LuFilm, LuPodcast } from 'react-icons/lu'
 import { browseGenres, mapWork, statusLabel, useSeason } from '../browse-data'
+import { BangumiScore } from '../bangumi-score'
 import { TextInput } from '@/components/ui/text-input'
-import { api } from '../api.js'
+import { api, post } from '../api.js'
 import { displayTitle, EmptyState, Notice, Skeleton } from '../ui.jsx'
 import { MediaPageHeader, MediaPageHeaderDetailsContainer } from '../media/media-page-header-components'
 import { MediaEntryCardContainer, MediaEntryCardTitleSection } from '../media/media-entry-card-components'
+import { CollectionEditor, stateName, useCollectionEntry } from '../collection/collections'
+import { MetadataEditor } from '../metadata-editor'
 
 type RatingMap = Record<string, number>
 type Work = {
   id?: number | string; canonical_id?: string; mikan_id?: number | string; title?: string; homeTitle?: string; tmdbTitle?: string
+  bangumiId?: string | number; bangumi_id?: string | number; provider_ids?: Record<string, string | number>
+  tmdb_mapping?: { type?: string; id?: number | string; season?: number; status?: string }; tmdb_link_conflict?: boolean
+  external_links?: Record<string,string>
   title_original?: string; year?: number; overviewZh?: string; air_date?: string; first_air_date?: string
   homePoster?: string; homePosterFallback?: string; mikan_poster_url?: string; poster_url?: string
+  textlessPoster?: string; textlessBackdrop?: string
+  textlessPosterState?: { verified?: boolean; placeholder?: boolean; reason?: string }
   detail_artwork?: { backdrops?: string[]; logos?: string[]; logo_language?: string }
   genres?: Array<string | { name: string }>; ratings?: RatingMap; rating_sources?: RatingMap
   metadata_pending?: boolean
   status?: string; release_season?: string; defaultSeason?: number
   aired_episodes?: number; total_episodes?: number
   seasons?: Array<{ season_number: number; episode_count?: number }>
-  episodes?: Array<{ season_number?: number; episode_number?: number; name?: string; title?: string; title_zh?: string; air_date?: string; still_url?: string; still?: string; overviewZh?: string; runtime?: number; duration?: number }>
+  episodes?: Array<{ season_number?: number; episode_number?: number; name?: string; title?: string; title_zh?: string; air_date?: string; still_url?: string; still?: string; still_state?: string; overviewZh?: string; runtime?: number; duration?: number }>
   credits?: { cast?: Credit[]; crew?: Credit[] }
   characters?: Character[]
   relations?: Related[]
@@ -37,11 +45,11 @@ type Work = {
 }
 type Credit = { id?: number; name: string; profile_url?: string; character?: string; job?: string; voice_actors?: Array<{ id?: number; name: string; profile_url?: string }> }
 type Character = { id?: number; name: string; role?: string; profile_url?: string; voice_actors?: Array<{ id?: number; name: string; profile_url?: string }> }
-type Related = { id?: string; provider_id?: string; title: string; relation?: string; poster_url?: string; year?: number }
+type Related = { id?: string; provider_id?: string; title: string; relation?: string; poster_url?: string; textlessPoster?: string; year?: number }
 type Episode = NonNullable<Work['episodes']>[number]
-type EpisodePage = { episodes?: Episode[]; page?: number; page_size?: number; total?: number; has_more?: boolean; season?: number | null; source?: string; refreshing?: boolean }
+type EpisodePage = { episodes?: Episode[]; page?: number; page_size?: number; total?: number | null; has_more?: boolean; season?: number | null; source?: string; refreshing?: boolean; incomplete?: boolean }
 type Destination = 'cloud' | 'vps' | 'strm'
-type Props = { id: string; go: (path: string, options?: { replace?: boolean }) => void; user?: { id: number } | null }
+type Props = { id: string; go: (path: string, options?: { replace?: boolean }) => void; user?: { id: number; is_admin?: boolean } | null }
 type Inventory = { verified?: boolean; expected_episodes?: number[]; aired_episodes?: number[]; owned?: Record<string, number[]>; pending?: Record<string, number[]> }
 const Resources = lazy(() => import('../business/resources.jsx').then(module => ({ default: module.ResourceModal })))
 const Follow = lazy(() => import('../business/follow-dialog.jsx').then(module => ({ default: module.FollowModal })))
@@ -49,21 +57,11 @@ const Follow = lazy(() => import('../business/follow-dialog.jsx').then(module =>
 const validImage = (url: unknown): url is string => typeof url === 'string' && /^(https:\/\/|\/(?!\/))/.test(url)
 const titleOf = (work: Work) => displayTitle(work, 'home') || work.title || work.title_original || '未命名作品'
 
-function Scores({ ratings }: { ratings?: RatingMap }) {
-  const map = ratings || {}
-  const entries = [['tmdb', 'TMDB', 'tmdb-official.svg'], ['bangumi', 'Bangumi', 'bangumi-official.png'], ['mal', 'MAL', 'mal-official.svg']] as const
-  const visible = entries.filter(([key]) => Number(map[key]) > 0)
-  if (!visible.length) return null
-  return <div className="flex flex-wrap items-center gap-x-4 gap-y-1" aria-label="评分">
-    {visible.map(([key, name, logo]) => <span className="inline-flex items-center gap-1 text-sm leading-none" key={key} aria-label={`${name} ${map[key]}`}>
-      <img src={`/provider-logos/${logo}`} alt="" className="h-3.5 w-auto max-w-12 object-contain" /><strong>{Number(map[key]).toFixed(1)}</strong>
-    </span>)}
-  </div>
-}
-
 function Cover({ work }: { work: Work }) {
   const [failed, setFailed] = useState<string[]>([])
-  const cover = [work.homePoster, work.homePosterFallback, work.mikan_poster_url, work.poster_url].find(image => validImage(image) && !failed.includes(image))
+  const strict = Object.prototype.hasOwnProperty.call(work, 'textlessPoster')
+  const cover = (strict ? [work.textlessPoster, '/artwork-placeholder.svg'] : [work.homePoster, work.homePosterFallback, work.mikan_poster_url, work.poster_url])
+    .find(image => validImage(image) && !failed.includes(image))
   return cover ? <SeaImage data-media-page-header-entry-details-cover-image src={cover} alt="" fill priority className="object-cover object-center" onError={() => setFailed(previous => [...previous, cover])} /> : null
 }
 
@@ -87,9 +85,12 @@ const episodeStill = (episode: Episode) => [episode.still_url, episode.still].fi
 function RelatedSection({ title, items, go }: { title: string; items: Related[]; go: Props['go'] }) {
   return <div className="pt-8 space-y-3"><h3>{title}</h3><div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-4">
     {items.map((item, index) => {
+      const relatedPoster = Object.prototype.hasOwnProperty.call(item, 'textlessPoster')
+        ? (item.textlessPoster || '/artwork-placeholder.svg')
+        : item.poster_url
       const body = <MediaEntryCardContainer className="h-full">
         <div className="relative overflow-hidden rounded-[--radius] aspect-[6/8] bg-[--muted]/10">
-          {validImage(item.poster_url) && <SeaImage src={item.poster_url} alt="" fill loading="lazy" className="object-cover transition-transform group-hover/media-entry-card:scale-105 motion-reduce:transition-none" />}
+          {validImage(relatedPoster) && <SeaImage src={relatedPoster} alt="" fill loading="lazy" className="object-cover transition-transform group-hover/media-entry-card:scale-105 motion-reduce:transition-none" />}
           <div className="absolute inset-x-0 bottom-0 h-2/5 bg-gradient-to-t from-black/80 to-transparent" />
           {item.relation && item.relation !== 'recommendation' && item.relation !== 'relation' && <span className="absolute right-2 top-2 rounded-full bg-black/70 px-2 py-1 text-xs text-white">{item.relation}</span>}
         </div>
@@ -104,10 +105,15 @@ function RelatedSection({ title, items, go }: { title: string; items: Related[];
 function EpisodeArtwork({ episode, className = '' }: { episode: Episode; className?: string }) {
   const [failed, setFailed] = useState<string>()
   const still = episodeStill(episode)
-  return <div className={'relative aspect-video overflow-hidden rounded-[--radius-md] bg-[--subtle] ' + className}>
+  const placeholder = failed ? '缩略图加载失败' : ({
+    MAPPING_AMBIGUOUS: '剧集映射待核对', NO_STILL: '暂无缩略图',
+    UNFETCHED: '缩略图待加载', UPSTREAM_ERROR: '缩略图暂不可用',
+  } as Record<string, string>)[episode.still_state || ''] || '暂无缩略图'
+  return <div className={'relative aspect-video overflow-hidden rounded-[--radius-md] bg-[--subtle] ' + className}
+    title={still && still !== failed ? undefined : placeholder}>
     {still && still !== failed ? <SeaImage src={still} alt="" fill loading="lazy" onError={() => setFailed(still)}
       className="object-cover transition-transform group-hover/card:scale-105 motion-reduce:transition-none" />
-      : <LuFilm aria-hidden="true" className="absolute left-1/2 top-1/2 size-6 -translate-x-1/2 -translate-y-1/2 text-[--muted]" />}
+      : <><LuFilm aria-hidden="true" className="absolute left-1/2 top-1/2 size-6 -translate-x-1/2 -translate-y-1/2 text-[--muted]" /><span className="sr-only">{placeholder}</span></>}
   </div>
 }
 
@@ -169,8 +175,14 @@ export function DetailPage({ id, go, user }: Props) {
   const detail = useQuery({ queryKey: ['catalogue', 'work', id], enabled: Boolean(id), queryFn: ({ signal }) => api(`/catalog/work/${encodeURIComponent(id)}?episodes=0`, { signal }) as Promise<Work>, refetchInterval: query => query.state.data?.metadata_pending ? 1500 : false })
   const [resourceOpen, setResourceOpen] = useState<{ episode?: number; destination?: Destination } | null>(null)
   const [followOpen, setFollowOpen] = useState(false)
+  const [collectionOpen, setCollectionOpen] = useState(false)
+  const [metadataOpen, setMetadataOpen] = useState(false)
+  const [refreshMessage, setRefreshMessage] = useState('')
+  const [refreshError, setRefreshError] = useState('')
+  const [refreshBusy, setRefreshBusy] = useState(false)
+  const collection = useCollectionEntry(user?.id,id)
   const [overviewOpen, setOverviewOpen] = useState(false)
-  const [source, setSource] = useState<'115' | 'vps' | 'strm' | 'resources'>('115')
+  const [source, setSource] = useState<'115' | 'vps' | 'strm' | 'resources'>(()=>new URLSearchParams(location.search).get('source')==='resources'?'resources':'115')
   const [failedBackdrops, setFailedBackdrops] = useState<string[]>([])
   const [episodePage, setEpisodePage] = useState(0)
   const [showAllCharacters, setShowAllCharacters] = useState(false)
@@ -197,19 +209,34 @@ export function DetailPage({ id, go, user }: Props) {
   const suggestions = useSeason(work?.year || 0, work?.release_season || '',
     Boolean(relatedVisible && work?.year && work.release_season && !work.recommendations?.length && genres.length >= 2), false)
   const title = work ? titleOf(work) : ''
-  const backdrop = work?.detail_artwork?.backdrops?.find(image => validImage(image) && !failedBackdrops.includes(image))
+  const strictArtwork = Object.prototype.hasOwnProperty.call(work || {}, 'textlessBackdrop')
+  const backdropCandidates = strictArtwork ? [work?.textlessBackdrop] : work?.detail_artwork?.backdrops
+  const backdrop = backdropCandidates?.find(image => validImage(image) && !failedBackdrops.includes(image))
   const overview = (work?.overviewZh || '').replace(/<br\s*\/?\s*>/gi, '\n').replace(/<[^>]*>/g, '').trim()
   if (detail.isPending) return <Skeleton />
   if (!work) return <EmptyState title={detail.error?.message || '作品不存在'} icon="error" />
   const ratings = work.ratings || work.rating_sources
+  const providerLinks = Object.entries(work.external_links || {}).filter(([,link])=>link.startsWith('https://'))
+  const platformNames: Record<string,string> = {bangumi:'Bangumi',tmdb:'TMDB',mal:'MyAnimeList',anilist:'AniList',anidb:'AniDB'}
+  async function refreshEpisodeImages() {
+    if(refreshBusy)return
+    setRefreshMessage('');setRefreshError('');setRefreshBusy(true)
+    try {
+      const result=await post(`/catalog/work/${encodeURIComponent(id)}/episodes/refresh`)
+      await queries.invalidateQueries({queryKey:['catalogue','work-episodes',id]})
+      setRefreshMessage(result.stills ? `已核对 ${result.stills} 张缩略图` : '上游暂无缩略图')
+    } catch (error) {setRefreshError((error as Error).message)} finally {setRefreshBusy(false)}
+  }
   const date = work.air_date || work.first_air_date || (work.year ? String(work.year) : '')
   const currentStatus = statusLabel(work.status)
   const episodeCount = work.total_episodes
   const episodePageSize = episodeQuery.data?.page_size || 24
   const episodeRows = (episodeQuery.data?.episodes || []).filter(item => Number.isInteger(item.episode_number) && Number(item.episode_number) > 0)
-  const episodeTotal = episodeQuery.data?.total || 0
-  const episodePages = Math.max(1, Math.ceil(episodeTotal / episodePageSize))
-  const currentEpisodePage = Math.min(episodePage, episodePages - 1)
+  const episodeTotal = episodeQuery.data?.total
+  const currentEpisodePage = episodePage
+  const hasNextEpisodes = Boolean(episodeQuery.data?.has_more)
+  const episodePages = typeof episodeTotal === 'number' ? Math.max(1, Math.ceil(episodeTotal / episodePageSize)) :
+    currentEpisodePage+1+Number(hasNextEpisodes)
   const pageEpisodes = episodeRows
   const characters = work.characters || []
   const visibleCharacters = showAllCharacters ? characters : characters.slice(0, 12)
@@ -250,9 +277,13 @@ export function DetailPage({ id, go, user }: Props) {
               {date && <span className="inline-flex items-center gap-2"><LuCalendar aria-hidden="true" />{date}{work.release_season && ' · ' + work.release_season + '季'}</span>}
               {currentStatus && <span className="inline-flex items-center gap-2 text-brand-700 dark:text-brand-300"><LuPodcast aria-hidden="true" />{currentStatus}</span>}
             </div>
-            <div className="flex flex-wrap items-center justify-center gap-3 lg:justify-start"><Scores ratings={ratings} />{genres.map(label => <span className="text-[--muted] font-medium" key={label}>{label}</span>)}</div>
+            <div className="flex flex-wrap items-center justify-center gap-3 lg:justify-start"><BangumiScore score={ratings?.bangumi} bangumiId={String(work.bangumiId || work.bangumi_id || work.provider_ids?.bangumi || '') || undefined} />{genres.map(label => <span className="text-[--muted] font-medium" key={label}>{label}</span>)}</div>
             {!!work.production_companies?.length && <p className="text-sm text-[--muted] text-center lg:text-left">{work.production_companies.map(entry => entry.name).join(' · ')}</p>}
             {overview && <button type="button" className={`max-w-3xl text-left text-[--muted] hover:text-[--foreground] ${overviewOpen ? 'whitespace-pre-line' : 'line-clamp-3'}`} onClick={() => setOverviewOpen(value => !value)} aria-expanded={overviewOpen}>{overview}</button>}
+            <div className="flex flex-wrap items-center justify-center gap-2 lg:justify-start" aria-label="作品操作">
+              {user && <Button size="sm" intent="gray-outline" rounded onClick={()=>setCollectionOpen(true)}>{collection.data?.collected ? `${stateName(collection.data.state) || '已收藏'} · ${collection.data.progress} 集` : '添加收藏'}</Button>}
+              {providerLinks.map(([provider,link])=> <a key={provider} className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-xs font-medium text-[--muted] hover:text-[--foreground]" href={link} target="_blank" rel="noreferrer">{platformNames[provider]} <LuExternalLink aria-hidden /></a>)}
+            </div>
           </div>
         </div>
       </MediaPageHeaderDetailsContainer>
@@ -262,6 +293,8 @@ export function DetailPage({ id, go, user }: Props) {
         <DropdownMenu trigger={<IconButton intent="gray-subtle" aria-label="更多操作" icon={<BiDotsVerticalRounded />} />}>
           <DropdownMenuItem onSelect={() => openResources()}>查看资源</DropdownMenuItem>
           <DropdownMenuItem onSelect={openFollow}>添加追番</DropdownMenuItem>
+          {user?.is_admin && <DropdownMenuItem onSelect={()=>setMetadataOpen(true)}>元数据</DropdownMenuItem>}
+          {user?.is_admin && <DropdownMenuItem disabled={refreshBusy} onSelect={() => void refreshEpisodeImages()}>重新获取剧集图片</DropdownMenuItem>}
         </DropdownMenu>
         <StaticTabs className="w-auto flex-wrap justify-end" aria-label="作品资源" items={(['115', 'vps', 'strm', 'resources'] as const).map(key => ({
           name: key === '115' ? '115' : key === 'vps' ? 'VPS' : key === 'strm' ? 'STRM' : '资源',
@@ -274,12 +307,17 @@ export function DetailPage({ id, go, user }: Props) {
         {user && directory && <p className="text-sm text-[--muted]">{destination === 'cloud' && !inventory.data?.verified ? '115 库存待核对' : `已入库 ${directory.length} 集`}</p>}
         {source !== 'resources' && (episodeQuery.isPending || episodeQuery.data?.refreshing) && !episodeRows.length && <Skeleton count={2} />}
         {episodeQuery.error && <><Notice error={episodeQuery.error.message} /><Button size="sm" intent="gray-outline" onClick={() => episodeQuery.refetch()}>重试</Button></>}
-        {source === 'resources' ? <Button onClick={() => openResources()} intent="gray-outline">转存至 115</Button> : episodeRows.length ? <>
+        {source!=='resources' && episodeQuery.data?.incomplete && <p role="status" className="text-sm text-[--muted]">
+          {episodeQuery.data.refreshing ? '正在补充剧集资料…' : '本页部分剧集资料暂不可用'}
+        </p>}
+        {refreshMessage && <p role="status" className="text-sm text-[--muted]">{refreshMessage}</p>}
+        {refreshError && <Notice error={refreshError} />}
+        {source === 'resources' ? <Button onClick={() => openResources()} intent="gray-outline">选择资源</Button> : episodeRows.length ? <>
           {episodePages > 1 && <div className="flex flex-wrap items-center justify-between gap-3 text-sm text-[--muted]" aria-label="剧集分页">
             <span>第 {episodeNumber(pageEpisodes[0])}–{episodeNumber(pageEpisodes[pageEpisodes.length-1])} 集</span>
             <div className="flex flex-wrap gap-2">
               <Button size="sm" intent="gray-outline" disabled={currentEpisodePage === 0} onClick={() => setEpisodePage(page => Math.max(0, page - 1))}>上一页</Button>
-              <Button size="sm" intent="gray-outline" disabled={currentEpisodePage >= episodePages - 1} onClick={() => setEpisodePage(page => Math.min(episodePages - 1, page + 1))}>下一页</Button>
+              <Button size="sm" intent="gray-outline" disabled={!hasNextEpisodes} onClick={() => setEpisodePage(page => page + 1)}>下一页</Button>
               <form className="flex gap-2" onSubmit={event => {
                 event.preventDefault()
                 const wanted=Number(new FormData(event.currentTarget).get('page'))
@@ -335,7 +373,10 @@ export function DetailPage({ id, go, user }: Props) {
         {similar.length>0 && <RelatedSection title="相关动漫" items={similar} go={go} />}
       </div>}
     </section>
-    {resourceOpen && <Suspense fallback={<Skeleton />}><Resources work={work} initialEpisode={resourceOpen.episode} initialDestination={resourceOpen.destination} close={() => setResourceOpen(null)} /></Suspense>}
+    {resourceOpen && <Suspense fallback={<Skeleton />}><Resources work={work} episodeInfo={pageEpisodes.find(row=>row.episode_number===resourceOpen.episode)} initialEpisode={resourceOpen.episode} initialDestination={resourceOpen.destination} close={() => setResourceOpen(null)} /></Suspense>}
+    {collectionOpen && user && <CollectionEditor uid={user.id} work={{id,title}} close={()=>setCollectionOpen(false)} />}
+    {metadataOpen && user?.is_admin && <MetadataEditor workId={id} open={metadataOpen} onClose={()=>setMetadataOpen(false)}
+      onSaved={()=>{void detail.refetch();void episodeQuery.refetch()}} />}
     {followOpen && <Suspense fallback={<Skeleton />}><Follow work={work} subscription={undefined}
       onSaved={() => { void queries.invalidateQueries({ queryKey:['home-subscriptions'] }) }} close={() => setFollowOpen(false)} /></Suspense>}
     {detail.error && <Notice error={detail.error.message} />}

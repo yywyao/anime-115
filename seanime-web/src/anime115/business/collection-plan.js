@@ -1,5 +1,3 @@
-export function selectionBody(selected){return selected===null?{}:{release_ids:[...selected]};}
-export function effectiveSelection(selected,plan){return selected===null?new Set((plan?.items||[]).map(item=>item.release_id)):selected;}
 export function episodeRanges(values){
  const numbers=[...new Set(values||[])].sort((a,b)=>a-b),parts=[];
  for(let i=0;i<numbers.length;i++){

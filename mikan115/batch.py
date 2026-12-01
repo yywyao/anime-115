@@ -2,10 +2,12 @@
 import hashlib
 import json
 import re
+import time
 import urllib.parse
 
 from . import releases
 from .errors import AppError
+from .planning_cache import PlanningCache
 from .torrent import torrent_magnet
 from .workflow import normalize_magnet
 
@@ -16,6 +18,7 @@ class Batch:
         self.workflow = workflow
         self.library = library
         self.inventory=inventory
+        self.preview_inventory=PlanningCache(limit=72)
 
     @staticmethod
     def source_id(value):
@@ -23,14 +26,24 @@ class Batch:
             raise AppError('INVALID_SOURCE', '请选择蜜柑作品')
         return str(value)
 
+    @staticmethod
+    def work_id(value):
+        if not isinstance(value,str) or not re.fullmatch(r'[\w:~.-]{1,100}',value):
+            raise AppError('WORK_REQUIRED','请先选择作品')
+        return value
+
     def candidates(self, bid):
         result = self.catalog.resources(bid, bid)
-        for group in result.get('groups', []):
+        return self.candidates_from_groups(result.get('groups', []))
+
+    @staticmethod
+    def candidates_from_groups(groups):
+        for group in groups:
             for resource in group.get('resources', []):
                 key = str(resource.get('resourceHash') or '').lower()
                 if re.fullmatch('[a-f0-9]{40}', key):
                     yield {'key': key, 'title': resource['title'], 'resource': resource,
-                           'release': releases.parse(resource['title'], group['subgroupId'], group['subgroupName'])}
+                           'release': resource.get('release') or releases.parse(resource['title'], group['subgroupId'], group['subgroupName'])}
 
     def magnet(self, item):
         resource = item['resource']
@@ -43,7 +56,7 @@ class Batch:
 
     def queue(self, user, bid, items, rule,*,destination='cloud',action='complete',context=None,snapshot=None):
         if destination=='strm':self.strm.require_enabled()
-        work=self.catalog.work(bid)
+        work=context['work'] if context else self.catalog.work(bid)
         scope=self.catalog.tmdb_scope(work)
         if scope and scope[0]=='tv' and scope[2] is not None:
             if rule['season'] not in (None,scope[2]):raise AppError('LIBRARY_SEASON_MISMATCH','季号与当前作品不一致',409)
@@ -58,6 +71,8 @@ class Batch:
             resolved = dict(self.magnet(source) for source in item['sources'])
             if len(resolved) != 1:
                 raise AppError('RESOURCE_CONFLICT', '资源来源不一致，请重新选择', 409)
+            if item['resource'].get('infohash') and item['resource']['infohash'] not in resolved:
+                raise AppError('RESOURCE_CONFLICT','资源标识已变化，请重新选择',409)
             prepared.append((next(iter(resolved.values())), item))
         tasks = {}
         downloads=[]
@@ -69,7 +84,8 @@ class Batch:
                 if len({source['group_id'] for source in sources})>1 and not rule['group_ids']:
                     release.update(group_id='',group='')
                 metadata = {'release':release,'sources':sources,'rules':rule,'work_id':bid,
-                            'bangumi_id':bid,'resource_hash':item['key']}
+                            'bangumi_id':(context or {}).get('mikan_id') or (bid if str(bid).isdigit() else ''),
+                            'resource_hash':item['resource'].get('mikan_reference') or item['key']}
                 if context:
                     metadata['scope_key']=context['scope_key'];metadata['action']=action
                     metadata['acquisition']={'scope_key':context['scope_key'],'episodes':releases.normalized_episodes(release,rule),
@@ -122,6 +138,73 @@ class Batch:
             preferred=min(admitted,key=lambda source:releases.priority(source,rule))
             chosen.append({**preferred,'sources':item['sources']})
         return self.queue(user, bid, chosen, rule,destination=destination)
+
+    @staticmethod
+    def inventory_key(user, work_id):
+        return user['id'],bool(user.get('is_admin')),work_id
+
+    def resource_inventory(self,user,work_id,*,refresh=False):
+        work_id=self.work_id(work_id)
+        started=time.perf_counter()
+        (context,snapshot),state=self.preview_inventory.get(self.inventory_key(user,work_id),
+            lambda:self.inventory.snapshot(user,work_id,refresh=refresh),ttl=25,stale=90,refresh=refresh)
+        return {'scope_key':context['scope_key'],'season':context['season'],
+                'owned':{target:sorted(self.inventory.owned(snapshot,target)) for target in releases.STORAGE_TARGETS},
+                'pending':snapshot['pending'],'verified':snapshot['cloud_verified'],'error':snapshot['error'],
+                'strm_enabled':bool(self.workflow.store.setting('strm_origin','')),'cache':state,
+                'timing_ms':{'inventory':round((time.perf_counter()-started)*1000,2)}}
+
+    def acquire_resources(self,user,body):
+        """Queue only the releases explicitly selected from a source page."""
+        if set(body)-{'work_id','provider','page','query','group','destination','release_ids'}:
+            raise AppError('INVALID_RELEASES','资源选择无效')
+        ident=self.work_id(body.get('work_id'))
+        wanted=self.release_ids(body.get('release_ids'))
+        provider=body.get('provider')
+        page,query=self.resource_finder.params(provider,body.get('page',1),body.get('query',''))
+        group=body.get('group','')
+        if not isinstance(group,str) or (group and not re.fullmatch(r'\d{1,12}',group)):
+            raise AppError('INVALID_SOURCE','字幕组标识无效')
+        destination=body.get('destination')
+        if destination not in releases.STORAGE_TARGETS:
+            raise AppError('INVALID_DESTINATION','请选择保存位置')
+        if destination=='strm':self.strm.require_enabled()
+        work=self.catalog.local_work(ident) or self.catalog.work(ident,include_episodes=False)
+        mikan_id=work.get('mikan_id') or work.get('mikanBangumiId')
+        candidates,_,_,_,_=self.resource_finder.workset(work,mikan_id,provider,page,query,group=group,recheck=True)
+        grouped=self.grouped(candidates)
+        if any(key not in grouped for key in wanted):
+            raise AppError('RESOURCE_NOT_FOUND','资源已变化，请刷新资源',409)
+        with self.workflow.connection_lock:
+            context,snapshot=self.inventory.snapshot(user,ident,refresh=True)
+            if not snapshot['cloud_verified']:
+                raise AppError('INVENTORY_UNAVAILABLE',snapshot['error'] or '库存核对失败，请重试',409)
+            if str(context['mikan_id'] or '')!=str(mikan_id or '') or (
+                self.catalog.browse_subject(context['work'])!=self.catalog.browse_subject(work)
+                or self.catalog.tmdb_scope(context['work'])!=self.catalog.tmdb_scope(work)):
+                raise AppError('WORK_SOURCE_MISMATCH','作品关联已变化，请刷新资源',409)
+            rule=releases.rules({'season':context['season'],'allow_batches':True})
+            owned=self.inventory.owned(snapshot,destination)
+            hashes={value for file in snapshot[destination] for value in (file['infohash'],file.get('resource_hash')) if value}
+            pending=set(snapshot['pending'][destination])
+            chosen=[];skipped=[]
+            for key in wanted:
+                item=grouped[key]
+                reason=releases.admit(item,rule)
+                if reason:
+                    raise AppError('RESOURCE_FILTER_MISMATCH','所选资源'+reason+'，请重新选择',409)
+                episodes={n for n in releases.normalized_episodes(item['release'],rule) if 0<n<=9999}
+                if episodes&owned or key in hashes:
+                    skipped.append({'release_id':key,'reason':'owned'});continue
+                if episodes&pending:
+                    skipped.append({'release_id':key,'reason':'pending'});continue
+                chosen.append(item)
+                pending.update(episodes)
+            if chosen:
+                result=self.queue(user,ident,chosen,rule,destination=destination,action='manual',context=context,snapshot=snapshot)
+                self.preview_inventory.discard(self.inventory_key(user,ident))
+            else:result={'success':True,'tasks':[],'downloads':[],'destination':destination}
+        return {**result,'skipped':skipped}
 
     def action(self, user, body):
         if set(body)-{'mikan_id','action','rules','digest','release_ids','destination','refresh'}:

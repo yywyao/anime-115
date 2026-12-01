@@ -8,9 +8,10 @@ import React from "react"
 import { BiUserCircle } from "react-icons/bi"
 import { FiSearch } from "react-icons/fi"
 import { IoHomeOutline } from "react-icons/io5"
-import { LuCalendar, LuCompass, LuRss, LuSettings } from "react-icons/lu"
+import { LuCalendar, LuCompass, LuListTodo, LuRss, LuSettings } from "react-icons/lu"
 import { RiListCheck3 } from "react-icons/ri"
 import { TbReportSearch } from "react-icons/tb"
+import { BangumiAccountDialog, useBangumiAccount } from "../collection/collections"
 
 type User = { id: number; username: string; is_admin: boolean }
 
@@ -25,6 +26,8 @@ export function MainSidebar({ path, user, onNavigate, onLogout }: MainSidebarPro
     const ctx = useAppSidebarContext()
     const { theme, setTheme } = useTheme()
     const [accountOpen, setAccountOpen] = React.useState(false)
+    const [bindingOpen, setBindingOpen] = React.useState(false)
+    const bangumi = useBangumiAccount(user?.id)
     const [logoutError, setLogoutError] = React.useState("")
     const collapsed = !ctx.isBelowBreakpoint
 
@@ -43,6 +46,7 @@ export function MainSidebar({ path, user, onNavigate, onLogout }: MainSidebarPro
     const primaryItems = [
         item("home", "首页", "/home", IoHomeOutline),
         item("calendar", "日历", "/calendar", LuCalendar),
+        item("collections", "我的收藏", "/collections", LuListTodo, true),
         item("library", "媒体库", "/library", RiListCheck3, true),
         item("discover", "发现", "/discover", LuCompass),
         item("search", "搜索", "/search", FiSearch),
@@ -125,7 +129,7 @@ export function MainSidebar({ path, user, onNavigate, onLogout }: MainSidebarPro
                     side="right"
                     align="end"
                     trigger={<button type="button" className="w-full flex p-2 pt-1 items-center space-x-3" aria-label={user ? "账号菜单" : "登录和外观"} title={collapsed ? (user ? "账号菜单" : "登录和外观") : undefined}>
-                        <BiUserCircle aria-hidden="true" className="size-8 shrink-0 text-[--muted] transition hover:text-[--foreground]" />
+                        {bangumi.data?.avatar ? <img alt="" width="32" height="32" src={bangumi.data.avatar} className="size-8 shrink-0 rounded-full" /> : <BiUserCircle aria-hidden="true" className="size-8 shrink-0 text-[--muted] transition hover:text-[--foreground]" />}
                         {!collapsed && <span className="truncate text-sm text-[--muted]">{user?.username || "登录"}</span>}
                     </button>}
                 >
@@ -135,11 +139,13 @@ export function MainSidebar({ path, user, onNavigate, onLogout }: MainSidebarPro
                         </DropdownMenuItem>)}
                     </DropdownMenuSub>
                     {user?.is_admin && <DropdownMenuItem onSelect={() => navigate("/admin")}>账号管理</DropdownMenuItem>}
+                    {user && <DropdownMenuItem onSelect={() => {setAccountOpen(false);if(ctx.isBelowBreakpoint)ctx.setOpen(false);setBindingOpen(true)}}>Bangumi 账号</DropdownMenuItem>}
                     {user ? <DropdownMenuItem onSelect={() => { void logout() }}>退出</DropdownMenuItem>
                         : <DropdownMenuItem onSelect={() => navigate("/login")}>登录</DropdownMenuItem>}
                 </DropdownMenu>
                 {logoutError && <div role="alert" className="px-3 py-2 text-xs text-red-300">{logoutError}</div>}
             </div>
+            {bindingOpen && user && <BangumiAccountDialog user={user} close={()=>setBindingOpen(false)} />}
         </AppSidebar>
     )
 }

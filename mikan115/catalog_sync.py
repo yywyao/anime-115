@@ -44,6 +44,12 @@ class PublicFeeds:
         if not isinstance(bg.get('items'),list) or not isinstance(fribb,list):raise ValueError('Invalid public index schema')
         return bg,fribb,subjects,manifest
 
+    def load_episodes(self,manifest):
+        from .public_episode_index import release_metadata
+        metadata=release_metadata(manifest)
+        return self.get('mapping-episodes.json','https://github.com/open-ani/bangumi-tmdb/releases/download/data-'
+                        +metadata['source_commit']+'/episodes.json',metadata['episodes_sha256'])
+
 def identifier(value):
     return str(value) if str(value or '').isdigit() and int(value)>0 else ''
 
@@ -225,8 +231,12 @@ class CrossReferences:
 
 def update_cross_references(catalog,feeds):
     bg,fribb,subjects,manifest=feeds.load();index=CrossReferences(bg,fribb,subjects)
+    from .public_episode_index import install_episode_index
+    episodes=feeds.load_episodes(manifest)
+    episode_stats=install_episode_index(catalog.store,episodes,manifest)
     works=catalog.all_works();updated=[index.enrich(w) for w in works];updated+=index.missing_works(updated)
     catalog.save_works(updated);catalog._references=index
     stats={'works':len(updated),'tmdb_before':sum(bool(w.get('tmdb_id')) for w in works),'tmdb_after':sum(bool(w.get('tmdb_id')) for w in updated),'conflicts':sum(bool(w.get('tmdb_link_conflict')) for w in updated),'source_commit':manifest['sourceCommit'],'updated_at':time.time()}
+    stats['episode_index']={key:episode_stats[key] for key in ('source_commit','count','online_verified','changed')}
     catalog.sync_result('references',stats,86400)
     return stats

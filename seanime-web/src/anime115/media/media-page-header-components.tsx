@@ -1,13 +1,15 @@
 // Seanime v3.10.5 media-page-header-components.tsx (GPL-3.0), adapted 2026-11-30.
 // The banner stays in one scrollable page region and uses only a confirmed backdrop.
 import { SeaImage } from '@/components/shared/sea-image'
-import { motion, useReducedMotion } from 'motion/react'
+import { motion, useReducedMotion, useScroll, useTransform } from 'motion/react'
 import type { ReactNode } from 'react'
 
 export function MediaPageHeader({ children, backgroundImage, coverImage, onError }: {
   children?: ReactNode; backgroundImage?: string; coverImage?: string; onError?: () => void
 }) {
   const reduced = useReducedMotion()
+  const { scrollY } = useScroll()
+  const bannerOpacity=useTransform(scrollY,[0,180,480],[1,0.35,0])
   const banner = backgroundImage || coverImage
   return (
     <motion.div
@@ -19,7 +21,7 @@ export function MediaPageHeader({ children, backgroundImage, coverImage, onError
       data-media-page-header
     >
       {children}
-      <div data-media-page-header-banner className="fixed top-0 left-0 z-[3] h-[20rem] lg:h-[30rem] 2xl:h-[30rem] w-full scroll-locked-offset bg-[--background] pointer-events-none">
+      <motion.div data-media-page-header-banner style={{opacity:bannerOpacity}} className="fixed top-0 left-0 z-[3] h-[20rem] lg:h-[30rem] 2xl:h-[30rem] w-full scroll-locked-offset bg-[--background] pointer-events-none">
         {banner && <>
           <div data-media-page-header-banner-top-gradient className="absolute top-0 z-[2] h-32 w-full bg-gradient-to-b from-[--background] to-transparent opacity-40" />
           <motion.div data-media-page-header-banner-image-container
@@ -38,7 +40,7 @@ export function MediaPageHeader({ children, backgroundImage, coverImage, onError
           <div data-media-page-header-banner-bottom-gradient className="absolute bottom-0 z-[3] h-[70%] w-full bg-gradient-to-t from-[--background] from-0% via-[--background]/80 via-30% to-transparent to-100%" />
         </>}
         <div className="absolute inset-0 z-[2] block bg-[--background]/70 lg:hidden" />
-      </div>
+      </motion.div>
     </motion.div>
   )
 }

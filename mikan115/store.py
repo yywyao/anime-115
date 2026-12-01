@@ -85,6 +85,19 @@ CREATE INDEX IF NOT EXISTS catalog_mikan ON catalog_works(mikan_id);
 CREATE TABLE IF NOT EXISTS catalog_sync (
  key TEXT PRIMARY KEY,last_success REAL NOT NULL DEFAULT 0,next_due REAL NOT NULL DEFAULT 0,
  failures INTEGER NOT NULL DEFAULT 0,details TEXT NOT NULL DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS episode_mappings (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ work_id TEXT NOT NULL,
+ bangumi_subject_id TEXT NOT NULL DEFAULT '', bangumi_episode_id TEXT NOT NULL DEFAULT '',
+ bangumi_episode_number INTEGER, tmdb_id TEXT NOT NULL DEFAULT '',
+ tmdb_season_number INTEGER, tmdb_episode_number INTEGER,
+ source TEXT NOT NULL DEFAULT 'exact', confidence TEXT NOT NULL DEFAULT 'verified',
+ manual INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL,
+ UNIQUE(work_id,bangumi_episode_id,tmdb_id,tmdb_season_number,tmdb_episode_number));
+CREATE INDEX IF NOT EXISTS episode_mappings_work ON episode_mappings(work_id,tmdb_season_number,tmdb_episode_number);
+CREATE TABLE IF NOT EXISTS catalog_metadata_overrides (
+ work_id TEXT PRIMARY KEY, payload TEXT NOT NULL, provenance TEXT NOT NULL DEFAULT 'manual',
+ updated_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS work_groups (
  bangumi_id TEXT NOT NULL,group_id TEXT NOT NULL,name TEXT NOT NULL,seen_at REAL NOT NULL,
  PRIMARY KEY(bangumi_id,group_id));
