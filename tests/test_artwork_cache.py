@@ -1,10 +1,15 @@
 import io
 import hashlib
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
+import socket
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
-from mikan115.artwork_cache import ArtworkCache
+from mikan115.artwork_cache import ArtworkCache, _PinnedHTTPSConnection, _RejectArtworkRedirect
 from mikan115.errors import AppError, ProviderError
 from mikan115.store import Store
 
@@ -182,6 +187,323 @@ class ArtworkCacheTests(unittest.TestCase):
                     with self.assertRaises(AppError) as ctx:
                         ArtworkCache._assert_public_host("image.tmdb.org")
                     self.assertEqual(ctx.exception.code, "ARTWORK_PRIVATE_ROUTE")
+
+    def test_private_dns_is_rejected_even_with_proxy_and_no_proxy_environment(self):
+        with mock.patch("urllib.request.getproxies", return_value={"https": "http://proxy.invalid:8080", "no": "*"}):
+            for ip in ("::1", "fc00::1", "fe80::1", "ff02::1", "::", "::ffff:127.0.0.1",
+                       "::ffff:10.0.0.1", "64:ff9b::7f00:1", "64:ff9b::a00:1", "64:ff9b:1::a00:1",
+                       "2002:7f00:1::", "100.64.0.1", "192.0.2.1", "198.17.255.255", "198.20.0.0"):
+                family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+                # Adjacent public addresses are outside the Fake-IP exception.
+                expected_block = ip not in {"198.17.255.255", "198.20.0.0"}
+                answers = [(family, socket.SOCK_STREAM, 6, "", (ip, 443))]
+                with self.subTest(ip=ip), mock.patch("socket.getaddrinfo", return_value=answers):
+                    if expected_block:
+                        with self.assertRaises(AppError) as error:
+                            ArtworkCache._assert_public_host("image.tmdb.org")
+                        self.assertEqual(error.exception.code, "ARTWORK_PRIVATE_ROUTE")
+                    else:
+                        self.assertEqual(ArtworkCache._assert_public_host("image.tmdb.org"), tuple(answers))
+
+    def test_dns_rejects_empty_mixed_and_invalid_answers(self):
+        for answers in ([], [(2, 1, 6, "", ("invalid", 443))],
+                        [(2, 1, 6, "", ("1.1.1.1", 443)), (2, 1, 6, "", ("127.0.0.1", 443))]):
+            with self.subTest(answers=answers), mock.patch("socket.getaddrinfo", return_value=answers):
+                with self.assertRaises(AppError):
+                    ArtworkCache._assert_public_host("image.tmdb.org")
+        for ip in ("198.18.0.0", "198.19.255.255", "::ffff:198.18.0.80", "2606:4700:4700::1111"):
+            answers = [(socket.AF_INET6 if ":" in ip else socket.AF_INET, 1, 6, "", (ip, 443))]
+            with self.subTest(ip=ip), mock.patch("socket.getaddrinfo", return_value=answers):
+                self.assertEqual(ArtworkCache._assert_public_host("image.tmdb.org"), tuple(answers))
+
+    def test_direct_connection_uses_vetted_socket_and_original_tls_hostname(self):
+        host = "image.tmdb.org"
+        answers = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 443))]
+        context = mock.Mock()
+        with mock.patch("socket.getaddrinfo", return_value=answers) as resolve:
+            vetted = ArtworkCache._assert_public_host(host)
+            resolve.side_effect = AssertionError("DNS must not be resolved twice")
+            with mock.patch("socket.socket") as create_socket:
+                connection = _PinnedHTTPSConnection(host, origin=host, addresses=vetted, timeout=7, context=context)
+                connection.connect()
+                create_socket.return_value.connect.assert_called_once_with(("1.1.1.1", 443))
+                create_socket.return_value.settimeout.assert_called_once_with(7)
+                context.wrap_socket.assert_called_once_with(create_socket.return_value, server_hostname=host)
+                self.assertEqual(resolve.call_count, 1)
+
+    def test_pinned_connection_falls_back_only_to_other_vetted_addresses(self):
+        answers = [(socket.AF_INET6, 1, 6, "", ("2606:4700:4700::1111", 443, 0, 0)),
+                   (socket.AF_INET, 1, 6, "", ("1.1.1.1", 443))]
+        first, second = mock.Mock(), mock.Mock()
+        first.connect.side_effect = OSError("simulated unavailable family")
+        with mock.patch("socket.socket", side_effect=[first, second]), mock.patch("socket.getaddrinfo") as resolve:
+            connection = _PinnedHTTPSConnection("image.tmdb.org", origin="image.tmdb.org", addresses=answers)
+            self.assertIs(connection._create_connection(("image.tmdb.org", 443)), second)
+            first.close.assert_called_once()
+            second.connect.assert_called_once_with(("1.1.1.1", 443))
+            resolve.assert_not_called()
+
+    def test_environment_proxy_transport_is_retained_as_an_explicit_trust_boundary(self):
+        with mock.patch("socket.create_connection") as connect:
+            connection = _PinnedHTTPSConnection("proxy.invalid:8080", origin="image.tmdb.org", addresses=[])
+            connection._create_connection(("proxy.invalid", 8080), 7)
+            connect.assert_called_once_with(("proxy.invalid", 8080), 7, None)
+
+    def test_redirects_are_closed_without_reading_or_requesting_the_location(self):
+        from email.message import Message
+        for code in (301, 302, 303, 307, 308):
+            handler = _RejectArtworkRedirect()
+            handler.parent = mock.Mock()
+            response = mock.Mock()
+            headers = Message()
+            headers["Location"] = "/t/p/original/other.jpg"
+            with self.subTest(code=code), self.assertRaises(ProviderError) as error:
+                getattr(handler, "http_error_" + str(code))(
+                    urllib.request.Request("https://image.tmdb.org/t/p/w500/a.jpg"), response, code, "Redirect", headers)
+            self.assertEqual(error.exception.code, "ARTWORK_REDIRECT")
+            handler.parent.open.assert_not_called()
+            response.read.assert_not_called()
+            response.close.assert_called_once()
+
+    def test_byte_limit_is_exact_and_failed_refresh_retains_valid_bytes(self):
+        url = "https://image.tmdb.org/t/p/w500/bounded.jpg"
+        self.assertEqual(self.cache.max_bytes, 100)
+        self.http.body = b"\xff\xd8\xff" + b"a" * 97
+        row = self.cache.store_candidate("tv:77:s2", "poster", url)
+        self.assertEqual(row["size"], 100)
+        self.http.body += b"a"
+        with self.assertRaises(ProviderError) as error:
+            self.cache.store_candidate("tv:77:s2", "poster", url)
+        self.assertEqual(error.exception.code, "ARTWORK_TOO_LARGE")
+        retained = self.cache.open_binary(row["cache_key"])
+        self.assertEqual(retained["sha256"], row["sha256"])
+        self.assertEqual(retained["state"], "stale")
+        self.assertEqual(retained["path"].stat().st_size, 100)
+
+    def test_oversized_declared_length_is_rejected_without_reading_the_body(self):
+        response = _Response(b"unused")
+        response.headers["Content-Length"] = "101"
+        response.read = mock.Mock(side_effect=AssertionError("oversized body must not be read"))
+        self.http.open = mock.Mock(return_value=response)
+        with self.assertRaises(ProviderError) as error:
+            self.cache.store_candidate("tv:77:s2", "poster", "https://image.tmdb.org/t/p/w500/large.jpg")
+        self.assertEqual(error.exception.code, "ARTWORK_TOO_LARGE")
+        response.read.assert_not_called()
+
+    def test_missing_length_reads_at_most_one_byte_over_limit(self):
+        response = _Response(b"\xff\xd8\xff" + b"a" * 200)
+        response.read = mock.Mock(wraps=response.read)
+        self.http.open = mock.Mock(return_value=response)
+        with self.assertRaises(ProviderError) as error:
+            self.cache.store_candidate("tv:77:s2", "poster", "https://image.tmdb.org/t/p/w500/large.jpg")
+        self.assertEqual(error.exception.code, "ARTWORK_TOO_LARGE")
+        response.read.assert_called_once_with(101)
+
+    def test_path_rejects_traversal_absolute_names_and_windows_streams(self):
+        for name in ("", ".", "..", "../private", "a/b.jpg", "a\\b.jpg", "C:secret", "a.jpg:secret", "/tmp/x", None):
+            with self.subTest(name=name), self.assertRaises(AppError) as error:
+                self.cache._path(name)
+            self.assertEqual(error.exception.code, "INVALID_ARTWORK_PATH")
+
+    def test_symlink_file_is_neither_served_nor_followed_by_write_or_clear(self):
+        url = "https://image.tmdb.org/t/p/w500/link.jpg"
+        row = self.cache.store_candidate("tv:77:s2", "poster", url)
+        target = self.root / "outside.jpg"
+        expected = row["path"].read_bytes()
+        target.write_bytes(expected)
+        row["path"].unlink()
+        try:
+            row["path"].symlink_to(target)
+        except OSError as error:
+            self.skipTest("OS does not permit fixture symlinks: " + str(error.errno))
+        self.assertIsNone(self.cache.open_binary(row["cache_key"]))
+        with self.assertRaises(AppError):
+            self.cache.store_candidate("tv:77:s2", "poster", url)
+        self.cache.clear("poster")
+        self.assertEqual(target.read_bytes(), expected)
+
+    def test_symlink_root_is_rejected_before_initialization(self):
+        target = self.root / "outside"
+        target.mkdir()
+        link = self.root / "linked-cache"
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except OSError as error:
+            self.skipTest("OS does not permit fixture symlinks: " + str(error.errno))
+        with self.assertRaises(AppError) as error:
+            ArtworkCache(self.store, root=link, http=self.http)
+        self.assertEqual(error.exception.code, "INVALID_ARTWORK_PATH")
+        self.assertEqual(list(target.iterdir()), [])
+
+    def test_index_returns_isolated_snapshots_and_survives_parallel_alias_changes(self):
+        url = "https://image.tmdb.org/t/p/w500/parallel.jpg"
+        row = self.cache.store_candidate("tv:77:s2", "poster", url)
+        snapshot = self.cache._indexed_row(row["cache_key"])
+        snapshot["state"] = "error"
+        self.assertEqual(self.cache.open_binary(row["cache_key"])["state"], "ready")
+        def store(scope):
+            entry = self.cache.store_candidate(scope, "poster", url)
+            self.assertEqual(self.cache.open_binary(entry["cache_key"])["source_url"], url)
+            return entry["cache_key"]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            keys = list(pool.map(store, ["tv:77:s" + str(index) for index in range(3, 15)]))
+        self.assertEqual(self.cache.stats()["poster"]["bytes"], len(self.http.body))
+        self.cache.clear("poster")
+        self.assertTrue(all(self.cache.open_binary(key) is None for key in keys))
+
+    def test_lru_evicts_shared_aliases_and_keeps_other_kind_files(self):
+        self.cache.budgets["poster"] = 30
+        shared = "https://image.tmdb.org/t/p/w500/shared.jpg"
+        first = self.cache.store_candidate("tv:77:s2", "poster", shared)
+        alias = self.cache.store_candidate("tv:77:s3", "poster", shared)
+        background = self.cache.store_candidate("tv:77:s2", "backdrop", shared)
+        self.assertEqual(first["path"], alias["path"])
+        self.http.body = b"\xff\xd8\xff" + b"b" * 20
+        newest = self.cache.store_candidate("tv:77:s4", "poster", "https://image.tmdb.org/t/p/w500/new.jpg")
+        self.assertIsNone(self.cache.open_binary(first["cache_key"]))
+        self.assertIsNone(self.cache.open_binary(alias["cache_key"]))
+        self.assertTrue(self.cache.open_binary(background["cache_key"])["path"].exists())
+        self.assertTrue(self.cache.open_binary(newest["cache_key"])["path"].exists())
+        self.assertLessEqual(self.cache.stats()["poster"]["bytes"], 30)
+
+    def test_urls_with_control_characters_or_excessive_length_are_rejected(self):
+        for value in ("https://image.tmdb.org/t/p/w500/a\nb.jpg", " https://image.tmdb.org/t/p/w500/a.jpg",
+                      "https://image.tmdb.org/t/p/w500/" + "a" * 2048 + ".jpg"):
+            self.assertEqual(ArtworkCache.allowed_url(value), "")
+        self.assertEqual(ArtworkCache.candidate_source("bgm:person:123", "person", "https://lain.bgm.tv/pic/prsn/m/a\nb.jpg"), "")
+
+    def test_link_checks_are_enforced_when_fixture_os_cannot_create_links(self):
+        row = self.cache.store_candidate("tv:77:s2", "poster", "https://image.tmdb.org/t/p/w500/link-check.jpg")
+        original = Path.is_symlink
+        def linked(path):
+            return path == row["path"] or original(path)
+        with mock.patch.object(Path, "is_symlink", linked):
+            self.assertIsNone(self.cache.open_binary(row["cache_key"]))
+            with self.assertRaises(AppError):
+                self.cache._write(row["file_name"], b"replacement")
+        with mock.patch.object(Path, "is_symlink", return_value=True), mock.patch.object(Path, "mkdir") as mkdir:
+            with self.assertRaises(AppError):
+                ArtworkCache(self.store, root=self.root / "linked-root", http=self.http)
+            mkdir.assert_not_called()
+
+    def test_locked_evicted_file_is_retried_and_crash_orphan_is_recovered(self):
+        row = self.cache.store_candidate("tv:77:s2", "poster", "https://image.tmdb.org/t/p/w500/locked.jpg")
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError("simulated open Windows response")):
+            self.cache.clear("poster")
+        self.assertTrue(row["path"].exists())
+        self.assertIn(row["file_name"], self.cache._pending_deletes)
+        self.cache.evict("poster")
+        self.assertFalse(row["path"].exists())
+        self.assertEqual(self.cache._pending_deletes, set())
+        orphan = self.cache.root / ("a" * 64 + ".jpg")
+        unrelated = self.cache.root / "keep.txt"
+        orphan.write_bytes(b"orphan")
+        os.utime(orphan, (1, 1))
+        unrelated.write_bytes(b"unrelated")
+        restored = ArtworkCache(self.store, http=self.http)
+        self.addCleanup(restored.close)
+        self.assertFalse(orphan.exists())
+        self.assertEqual(unrelated.read_bytes(), b"unrelated")
+
+    def test_incomplete_upstream_response_preserves_stale_entry_and_backs_off(self):
+        import http.client
+        url = "https://image.tmdb.org/t/p/w500/incomplete.jpg"
+        row = self.cache.store_candidate("tv:77:s2", "poster", url)
+        response = _Response(b"")
+        response.read = mock.Mock(side_effect=http.client.IncompleteRead(b"partial", 100))
+        self.http.open = mock.Mock(return_value=response)
+        with self.assertRaises(ProviderError) as error:
+            self.cache.store_candidate("tv:77:s2", "poster", url)
+        self.assertEqual(error.exception.code, "ARTWORK_FETCH_FAILED")
+        retained = self.cache.open_binary(row["cache_key"])
+        self.assertEqual(retained["state"], "stale")
+        self.assertGreater(retained["next_retry"], retained["updated_at"])
+        self.assertEqual(retained["sha256"], row["sha256"])
+
+    def test_private_route_failure_does_not_bypass_backoff_when_catalog_is_read(self):
+        url = "https://image.tmdb.org/t/p/w500/blocked.jpg"
+        key = self.cache._candidate_key("tv:77:s2", "poster", url)
+        self.cache._failure(key, "poster", url, "ARTWORK_PRIVATE_ROUTE")
+        with mock.patch.object(self.cache._workers, "submit") as submit:
+            self.assertEqual(self.cache.candidate_url("tv:77:s2", "poster", url), "")
+            submit.assert_not_called()
+
+    def test_explicit_http_subclass_keeps_its_local_only_policy(self):
+        from mikan115.http_client import HTTP
+        class LocalOnly(HTTP):
+            def open(self, *args, **kwargs):
+                raise ProviderError("LOCAL_ONLY_TEST", "fixture transport blocked")
+        self.cache.http = LocalOnly()
+        with mock.patch("socket.getaddrinfo", side_effect=AssertionError("adapter must control network")):
+            with self.assertRaises(ProviderError) as error:
+                self.cache.store_candidate("tv:77:s2", "poster", "https://image.tmdb.org/t/p/w500/adapter.jpg")
+        self.assertEqual(error.exception.code, "LOCAL_ONLY_TEST")
+
+    def test_reduced_limit_does_not_serve_or_reuse_oversized_existing_bytes(self):
+        url = "https://image.tmdb.org/t/p/w500/reduced-limit.jpg"
+        self.cache.max_bytes = 200
+        self.http.body = b"\xff\xd8\xff" + b"a" * 147
+        previous = self.cache.store_candidate("tv:77:s2", "poster", url)
+        self.cache.max_bytes = 100
+        self.assertIsNone(self.cache.open_binary(previous["cache_key"]))
+        with self.assertRaises(ProviderError) as error:
+            self.cache.store_candidate("tv:77:s3", "poster", url)
+        self.assertEqual(error.exception.code, "ARTWORK_TOO_LARGE")
+        self.assertEqual(len(self.http.urls), 2)
+
+    def test_disk_write_failure_keeps_previous_binary_and_backs_off(self):
+        url = "https://image.tmdb.org/t/p/w500/write-failure.jpg"
+        previous = self.cache.store_candidate("tv:77:s2", "poster", url)
+        self.http.body = b"\xff\xd8\xff" + b"b" * 20
+        with mock.patch.object(self.cache, "_write", side_effect=OSError("simulated full disk")):
+            with self.assertRaises(ProviderError) as error:
+                self.cache.store_candidate("tv:77:s2", "poster", url)
+        self.assertEqual(error.exception.code, "ARTWORK_WRITE_FAILED")
+        retained = self.cache.open_binary(previous["cache_key"])
+        self.assertEqual(retained["sha256"], previous["sha256"])
+        self.assertEqual(retained["state"], "stale")
+        self.assertGreater(retained["next_retry"], retained["updated_at"])
+
+    def test_production_opener_uses_pinned_handler_and_verified_tls_context(self):
+        from mikan115.http_client import HTTP
+        self.cache.http = HTTP()
+        response = _Response(self.http.body)
+        response.code, response.msg = 200, "OK"
+        response.info = lambda: response.headers
+        addresses = ((socket.AF_INET, 1, 6, "", ("1.1.1.1", 443)),)
+        with mock.patch("urllib.request.getproxies", return_value={}), \
+             mock.patch.object(self.cache, "_assert_public_host", return_value=addresses) as validate, \
+             mock.patch("urllib.request.AbstractHTTPHandler.do_open", return_value=response) as do_open:
+            row = self.cache.store_candidate("tv:77:s2", "poster", "https://image.tmdb.org/t/p/w500/production.jpg")
+        self.assertEqual(row["state"], "ready")
+        validate.assert_called_once_with("image.tmdb.org")
+        factory, request = do_open.call_args.args
+        context = do_open.call_args.kwargs["context"]
+        connection = factory(request.host, context=context)
+        self.assertIsInstance(connection, _PinnedHTTPSConnection)
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, __import__("ssl").CERT_REQUIRED)
+        self.assertEqual(request.host, "image.tmdb.org")
+        self.assertFalse(request.has_header("Cookie"))
+        self.assertFalse(request.has_header("Authorization"))
+
+    def test_production_opener_rejects_redirect_before_a_second_transport_call(self):
+        from mikan115.http_client import HTTP
+        self.cache.http = HTTP()
+        response = _Response(b"")
+        response.code, response.msg = 302, "Redirect"
+        response.info = lambda: response.headers
+        response.headers["Location"] = "/t/p/original/other.jpg"
+        response.close, response.read = mock.Mock(), mock.Mock()
+        with mock.patch("urllib.request.getproxies", return_value={}), \
+             mock.patch.object(self.cache, "_assert_public_host", return_value=()), \
+             mock.patch("urllib.request.AbstractHTTPHandler.do_open", return_value=response) as do_open:
+            with self.assertRaises(ProviderError) as error:
+                self.cache.store_candidate("tv:77:s2", "poster", "https://image.tmdb.org/t/p/w500/redirect.jpg")
+        self.assertEqual(error.exception.code, "ARTWORK_REDIRECT")
+        self.assertEqual(do_open.call_count, 1)
+        response.close.assert_called_once()
+        response.read.assert_not_called()
 
 
 if __name__ == "__main__": unittest.main()

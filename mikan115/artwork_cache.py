@@ -8,6 +8,7 @@ upstream refresh fails.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import ipaddress
 from concurrent.futures import ThreadPoolExecutor
 import os
@@ -20,6 +21,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import urllib.error
 import urllib.request
 
 from .errors import AppError, ProviderError
@@ -37,11 +39,64 @@ _CANDIDATE_KEY = re.compile(rf"{_KINDS}:(?:{_TMDB_SCOPE}|{_BANGUMI_SCOPE}):src:[
 _LEGACY_KEY = re.compile(rf"(?:episode|{_KINDS}):{_TMDB_SCOPE}")
 _MIME_EXT = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
 _FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+_NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
+_LOCAL_NAT64_NET = ipaddress.ip_network("64:ff9b:1::/48")
+_BINARY_NAME = re.compile(r"[0-9a-f]{64}\.(?:jpg|png|webp)")
 _MAGIC = {
     "image/jpeg": lambda data: data.startswith(b"\xff\xd8\xff"),
     "image/png": lambda data: data.startswith(b"\x89PNG\r\n\x1a\n"),
     "image/webp": lambda data: data.startswith(b"RIFF") and data[8:12] == b"WEBP",
 }
+
+class _RejectArtworkRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        fp.close()
+        raise ProviderError("ARTWORK_REDIRECT", "图片来源发生了不受支持的重定向")
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """Pin direct sockets, retaining the provider hostname for TLS.
+
+    An environment proxy remains a trusted transport: urllib sends CONNECT
+    for the fixed provider hostname. Remote DNS/routing are controlled by
+    that proxy. Local origin DNS is validated even with a configured proxy.
+    """
+
+    def __init__(self, host, *, origin, addresses, **kwargs):
+        super().__init__(host, **kwargs)
+        default_connect = self._create_connection
+
+        def connect(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
+            if address[0].lower() != origin:
+                return default_connect(address, timeout, source_address)
+            last_error = None
+            for family, socktype, protocol, _, sockaddr in addresses:
+                sock = socket.socket(family, socktype, protocol)
+                try:
+                    if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                        sock.settimeout(timeout)
+                    if source_address:
+                        sock.bind(source_address)
+                    sock.connect(sockaddr)
+                    return sock
+                except OSError as error:
+                    last_error = error
+                    sock.close()
+            raise last_error or OSError("No validated artwork address")
+
+        self._create_connection = connect
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, origin, addresses, context):
+        super().__init__(context=context)
+        self.origin, self.addresses = origin, addresses
+
+    def https_open(self, request):
+        def connection(host, **kwargs):
+            return _PinnedHTTPSConnection(host, origin=self.origin, addresses=self.addresses, **kwargs)
+        return self.do_open(connection, request, context=self._context)
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS artwork_cache (
@@ -86,6 +141,8 @@ class ArtworkCache:
                  max_bytes=12 * 1024 * 1024, retry_seconds=900):
         self.store = store
         self.root = Path(root or (store.data / "artwork-cache"))
+        if self.root.is_symlink() or getattr(self.root, "is_junction", lambda: False)():
+            raise AppError("INVALID_ARTWORK_PATH", "图片缓存路径无效")
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.root.chmod(0o700)
         self._root_resolved = self.root.resolve()
@@ -106,10 +163,13 @@ class ArtworkCache:
             except (TypeError, ValueError):
                 pass
         self.budgets = {**self.DEFAULT_BUDGETS, **configured, **(budgets or {})}
-        self.max_bytes = max(64 * 1024, int(max_bytes))
+        self.max_bytes = max(1, min(12 * 1024 * 1024, int(max_bytes)))
         self.retry_seconds = max(30, int(retry_seconds))
         self._files_lock = threading.RLock()
+        self._pending_deletes = set()
         self._index_lock = threading.RLock()
+        self._transport_lock = threading.Lock()
+        self._tls_context = None
         self._row_cache = None
         self._queue_lock = threading.Lock()
         self._queued = set()
@@ -125,6 +185,20 @@ class ArtworkCache:
                 connection.execute("ALTER TABLE artwork_cache ADD COLUMN verified_textless INTEGER NOT NULL DEFAULT 0")
             if "reviewed_at" not in columns:
                 connection.execute("ALTER TABLE artwork_cache ADD COLUMN reviewed_at REAL NOT NULL DEFAULT 0")
+        # Recover files left behind by a crash between rename and DB commit,
+        # or by Windows holding an evicted image open during the last run.
+        with self._files_lock:
+            referenced = {row["file_name"] for row in self.store.all("SELECT DISTINCT file_name FROM artwork_cache")}
+            for path in self._root_resolved.iterdir():
+                if _BINARY_NAME.fullmatch(path.name) and path.name not in referenced:
+                    try:
+                        status = path.lstat()
+                        # Another cache instance may be between rename and
+                        # commit; never collect a newly written file.
+                        if (stat.S_ISREG(status.st_mode) or stat.S_ISLNK(status.st_mode)) and time.time() - status.st_mtime > 3600:
+                            self._remove_unreferenced(path.name)
+                    except FileNotFoundError:
+                        pass
 
     @staticmethod
     def key(scope, kind):
@@ -137,7 +211,8 @@ class ArtworkCache:
     @staticmethod
     def allowed_url(value):
         """Return a canonical TMDB URL, or an empty string if unsafe."""
-        if not isinstance(value, str):
+        if (not isinstance(value, str) or len(value) > 2048
+                or any(ord(char) <= 32 or ord(char) == 127 for char in value)):
             return ""
         try:
             parsed = urllib.parse.urlsplit(value)
@@ -158,7 +233,8 @@ class ArtworkCache:
             return ""
         if re.fullmatch(_TMDB_SCOPE, scope):
             return ArtworkCache.allowed_url(value)
-        if not re.fullmatch(_BANGUMI_SCOPE, scope) or not isinstance(value, str):
+        if (not re.fullmatch(_BANGUMI_SCOPE, scope) or not isinstance(value, str) or len(value) > 2048
+                or any(ord(char) <= 32 or ord(char) == 127 for char in value)):
             return ""
         try:
             parsed = urllib.parse.urlsplit(value)
@@ -189,14 +265,15 @@ class ArtworkCache:
             with self._queue_lock:
                 self._queued.discard(key)
 
-    def _rows_index(self):
+    def _indexed_row(self, cache_key):
         with self._index_lock:
             if self._row_cache is None:
                 self._row_cache = {
                     row["cache_key"]: dict(row)
                     for row in self.store.all("SELECT * FROM artwork_cache")
                 }
-            return self._row_cache
+            row = self._row_cache.get(cache_key)
+            return dict(row) if row else None
 
     def _sync_index(self, cache_key):
         with self._index_lock:
@@ -218,11 +295,10 @@ class ArtworkCache:
         if not source or self._closed:
             return ""
         key = self._candidate_key(scope, kind, source)
-        row = self._rows_index().get(key)
+        row = self._indexed_row(key)
         ready = bool(row and self._has_file(row))
         now = time.time()
-        reopen_blocked = bool(row and row["state"] == "error" and row["error_code"] == "ARTWORK_PRIVATE_ROUTE")
-        if not row or reopen_blocked or (row["next_retry"] <= now and (not ready or row["fetched_at"] + self.CANDIDATE_TTL <= now)):
+        if not row or (row["next_retry"] <= now and (not ready or row["fetched_at"] + self.CANDIDATE_TTL <= now)):
             with self._queue_lock:
                 if not self._closed and key not in self._queued and len(self._queued) < 64:
                     self._queued.add(key)
@@ -242,25 +318,26 @@ class ArtworkCache:
         self._workers.shutdown(wait=True, cancel_futures=True)
 
     def _path(self, file_name):
-        if isinstance(file_name, str) and file_name and file_name not in {".", ".."} and "/" not in file_name and "\\" not in file_name:
-            return self._root_resolved / file_name
-        path = (self.root / file_name).resolve()
-        if path.parent != self._root_resolved:
+        if not isinstance(file_name, str) or not _BINARY_NAME.fullmatch(file_name):
+            raise AppError("INVALID_ARTWORK_PATH", "图片缓存路径无效")
+        path = self._root_resolved / file_name
+        if path.is_symlink() or getattr(path, "is_junction", lambda: False)() or path.resolve().parent != self._root_resolved:
             raise AppError("INVALID_ARTWORK_PATH", "图片缓存路径无效")
         return path
 
     def _has_file(self, row):
-        if row["state"] not in {"ready", "stale"} or not row["file_name"]:
+        if (row["state"] not in {"ready", "stale"} or not row["file_name"]
+                or not 0 < row["size"] <= self.max_bytes):
             return False
-        path = self._path(row["file_name"])
         try:
-            st = path.stat()
+            path = self._path(row["file_name"])
+            st = path.lstat()
             return stat.S_ISREG(st.st_mode) and st.st_size == row["size"]
-        except FileNotFoundError:
+        except (OSError, AppError):
             return False
 
     def _row(self, cache_key, *, stale=True, public=False, touch=True):
-        row = self._rows_index().get(cache_key)
+        row = self._indexed_row(cache_key)
         if not row or not self._has_file(row):
             return None
         if public and row["kind"] != "episode" and not row["verified_textless"] and not _CANDIDATE_KEY.fullmatch(cache_key):
@@ -380,7 +457,7 @@ class ArtworkCache:
         path = self._path(file_name)
         if path.is_file() and path.stat().st_size == len(body):
             return
-        fd, name = tempfile.mkstemp(dir=self.root, prefix=".artwork-", suffix=".part")
+        fd, name = tempfile.mkstemp(dir=self._root_resolved, prefix=".artwork-", suffix=".part")
         temporary = Path(name)
         try:
             with os.fdopen(fd, "wb") as output:
@@ -394,11 +471,11 @@ class ArtworkCache:
             raise
 
     def _validate_body(self, body, content_type):
+        if len(body) > self.max_bytes:
+            raise ProviderError("ARTWORK_TOO_LARGE", "上游图片超过大小限制")
         mime = (content_type or "").split(";", 1)[0].strip().lower()
         if mime not in _MAGIC or not _MAGIC[mime](body[:16]):
             raise ProviderError("ARTWORK_INVALID_TYPE", "上游图片格式无效")
-        if len(body) > self.max_bytes:
-            raise ProviderError("ARTWORK_TOO_LARGE", "上游图片超过大小限制")
         return mime
 
     @staticmethod
@@ -409,24 +486,57 @@ class ArtworkCache:
         trusted hostname can be mis-resolved by a local DNS override.  We do
         not send credentials to this request, but still refuse private,
         loopback, link-local, multicast, reserved and unspecified addresses.
-        TUN Fake-IP pools (198.18.0.0/15) and explicit HTTPS proxies are allowed.
+        TUN Fake-IP pools (198.18.0.0/15) are deliberately supported. Return the
+        vetted addresses so a direct connection never resolves DNS again.
         """
-        if urllib.request.getproxies().get("https"):
-            return
         try:
             answers = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
         except OSError as error:
             raise ProviderError("ARTWORK_DNS_FAILED", "图片来源暂时无法解析") from error
+        if not answers:
+            raise ProviderError("ARTWORK_DNS_FAILED", "图片来源暂时无法解析")
         for answer in answers:
             try:
                 address = ipaddress.ip_address(answer[4][0])
             except ValueError as error:
                 raise ProviderError("ARTWORK_DNS_FAILED", "图片来源地址无效") from error
+            if address.version == 6:
+                if address in _LOCAL_NAT64_NET or address.teredo:
+                    raise AppError("ARTWORK_PRIVATE_ROUTE", "图片来源地址不安全")
+                if address.ipv4_mapped:
+                    address = address.ipv4_mapped
+                elif address in _NAT64_NET:
+                    address = ipaddress.IPv4Address(int(address) & 0xffffffff)
+                elif address.sixtofour:
+                    address = address.sixtofour
             if address.version == 4 and address in _FAKE_IP_NET:
                 continue
-            if (address.is_private or address.is_loopback or address.is_link_local
+            if (not address.is_global or address.is_private or address.is_loopback or address.is_link_local
                     or address.is_multicast or address.is_reserved or address.is_unspecified):
                 raise AppError("ARTWORK_PRIVATE_ROUTE", "图片来源地址不安全")
+        return tuple(answers)
+
+    def _open_source(self, url):
+        headers = {"Accept": "image/webp,image/jpeg,image/png"}
+        # Explicit adapters (including subclasses that override open) retain
+        # their transport policy, such as the local-only regression harness.
+        if getattr(self.http.open, "__func__", None) is not HTTP.open:
+            return self.http.open("GET", url, headers=headers)
+        host = urllib.parse.urlsplit(url).hostname
+        addresses = self._assert_public_host(host)
+        with self._transport_lock:
+            if self._tls_context is None:
+                self._tls_context = urllib.request.HTTPSHandler()._context
+            context = self._tls_context
+        opener = urllib.request.build_opener(_RejectArtworkRedirect(), _PinnedHTTPSHandler(host, addresses, context))
+        request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 Mikan115/0.1", **headers})
+        try:
+            return opener.open(request, timeout=self.http.timeout)
+        except urllib.error.HTTPError as error:
+            error.close()
+            raise ProviderError("ARTWORK_FETCH_FAILED", "图片暂时无法获取") from None
+        except urllib.error.URLError as error:
+            raise ProviderError("ARTWORK_FETCH_FAILED", "图片暂时无法获取") from error
 
     def _failure(self, cache_key, kind, source_url, code):
         now = time.time()
@@ -472,33 +582,36 @@ class ArtworkCache:
                            previous["sha256"], previous["fetched_at"], verified_textless)
                 return self._row(cache_key)
         try:
-            # Test/in-process HTTP adapters are deliberately injectable; the
-            # production adapter performs DNS safety checks before connecting.
-            if isinstance(self.http, HTTP):
-                self._assert_public_host(urllib.parse.urlsplit(url).hostname)
-            with self.http.open("GET", url, headers={"Accept": "image/webp,image/jpeg,image/png"}) as response:
-                # The shared HTTP client only permits same-origin redirects.
-                # Artwork is stricter: the final URL must be the exact
-                # allowlisted path we registered, so a same-host redirect
-                # cannot silently turn this cache into a path proxy.
+            with self._open_source(url) as response:
+                # Also constrain injectable in-process adapters.
                 final_url = getattr(response, "geturl", lambda: url)()
                 if final_url != url:
                     raise ProviderError("ARTWORK_REDIRECT", "图片来源发生了不受支持的重定向")
                 declared = response.headers.get_content_type()
+                length = getattr(response.headers, "get", lambda *_: None)("Content-Length")
+                if length is not None and int(length) > self.max_bytes:
+                    raise ProviderError("ARTWORK_TOO_LARGE", "上游图片超过大小限制")
                 body = response.read(self.max_bytes + 1)
             mime = self._validate_body(body, declared)
         except AppError as error:
             self._failure(cache_key, kind, url, getattr(error, "code", "ARTWORK_FETCH_FAILED"))
             raise
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, http.client.HTTPException) as error:
             self._failure(cache_key, kind, url, "ARTWORK_FETCH_FAILED")
             raise ProviderError("ARTWORK_FETCH_FAILED", "图片暂时无法获取") from error
         digest = hashlib.sha256(body).hexdigest()
         file_name = digest + _MIME_EXT[mime]
-        with self._files_lock:
-            self._write(file_name, body)
-            self._save(cache_key, kind, url, file_name, mime, len(body), digest, time.time(), verified_textless)
-            return self._row(cache_key)
+        try:
+            with self._files_lock:
+                self._write(file_name, body)
+                self._save(cache_key, kind, url, file_name, mime, len(body), digest, time.time(), verified_textless)
+                return self._row(cache_key)
+        except AppError as error:
+            self._failure(cache_key, kind, url, error.code)
+            raise
+        except OSError as error:
+            self._failure(cache_key, kind, url, "ARTWORK_WRITE_FAILED")
+            raise ProviderError("ARTWORK_WRITE_FAILED", "图片暂时无法保存") from error
 
     def _save(self, cache_key, kind, url, file_name, mime, size, digest, fetched_at, verified_textless):
         previous = self.store.one("SELECT file_name FROM artwork_cache WHERE cache_key=?", (cache_key,))
@@ -516,18 +629,29 @@ class ArtworkCache:
         self.evict(kind)
 
     def _remove_unreferenced(self, file_name):
-        if file_name and not self.store.one("SELECT 1 FROM artwork_cache WHERE file_name=? LIMIT 1", (file_name,)):
+        if not isinstance(file_name, str) or not _BINARY_NAME.fullmatch(file_name):
+            return
+        if not self.store.one("SELECT 1 FROM artwork_cache WHERE file_name=? LIMIT 1", (file_name,)):
             try:
-                self._path(file_name).unlink(missing_ok=True)
+                # Unlinking a link removes the link itself, never its target.
+                (self._root_resolved / file_name).unlink(missing_ok=True)
+                self._pending_deletes.discard(file_name)
             except PermissionError:
                 # Windows can keep a recently evicted image open until the
                 # current HTTP response finishes.
-                pass
+                self._pending_deletes.add(file_name)
+        else:
+            self._pending_deletes.discard(file_name)
+
+    def _retry_pending_deletes(self):
+        for file_name in tuple(self._pending_deletes):
+            self._remove_unreferenced(file_name)
 
     def evict(self, kind=None):
         kinds = [kind] if kind else list(self.budgets)
         removed = False
         with self._files_lock:
+            self._retry_pending_deletes()
             for current in kinds:
                 rows = self.store.all("SELECT file_name,MAX(size) AS size FROM artwork_cache WHERE kind=? AND state IN ('ready','stale') GROUP BY file_name ORDER BY MAX(last_accessed)", (current,))
                 total = sum(row["size"] for row in rows)
@@ -581,6 +705,7 @@ class ArtworkCache:
         """Remove binary cache entries while retaining review candidates."""
         kinds = [kind] if kind else list(self.DEFAULT_BUDGETS)
         with self._files_lock:
+            self._retry_pending_deletes()
             for current in kinds:
                 if current not in self.DEFAULT_BUDGETS:
                     raise AppError("INVALID_ARTWORK_KIND", "图片类型无效")
