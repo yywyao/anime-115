@@ -501,7 +501,7 @@ class ArtworkCache:
             except ValueError as error:
                 raise ProviderError("ARTWORK_DNS_FAILED", "图片来源地址无效") from error
             if address.version == 6:
-                if address in _LOCAL_NAT64_NET or address.teredo:
+                if address.is_site_local or address in _LOCAL_NAT64_NET or address.teredo:
                     raise AppError("ARTWORK_PRIVATE_ROUTE", "图片来源地址不安全")
                 if address.ipv4_mapped:
                     address = address.ipv4_mapped
@@ -589,9 +589,15 @@ class ArtworkCache:
                     raise ProviderError("ARTWORK_REDIRECT", "图片来源发生了不受支持的重定向")
                 declared = response.headers.get_content_type()
                 length = getattr(response.headers, "get", lambda *_: None)("Content-Length")
-                if length is not None and int(length) > self.max_bytes:
-                    raise ProviderError("ARTWORK_TOO_LARGE", "上游图片超过大小限制")
+                if length is not None:
+                    length = int(length)
+                    if length > self.max_bytes:
+                        raise ProviderError("ARTWORK_TOO_LARGE", "上游图片超过大小限制")
+                    if length <= 0:
+                        raise ProviderError("ARTWORK_FETCH_FAILED", "图片暂时无法获取")
                 body = response.read(self.max_bytes + 1)
+                if length is not None and length != len(body):
+                    raise ProviderError("ARTWORK_FETCH_FAILED", "图片暂时无法获取")
             mime = self._validate_body(body, declared)
         except AppError as error:
             self._failure(cache_key, kind, url, getattr(error, "code", "ARTWORK_FETCH_FAILED"))

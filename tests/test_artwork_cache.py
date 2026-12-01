@@ -190,7 +190,7 @@ class ArtworkCacheTests(unittest.TestCase):
 
     def test_private_dns_is_rejected_even_with_proxy_and_no_proxy_environment(self):
         with mock.patch("urllib.request.getproxies", return_value={"https": "http://proxy.invalid:8080", "no": "*"}):
-            for ip in ("::1", "fc00::1", "fe80::1", "ff02::1", "::", "::ffff:127.0.0.1",
+            for ip in ("::1", "fc00::1", "fec0::1", "fe80::1", "ff02::1", "::", "::ffff:127.0.0.1",
                        "::ffff:10.0.0.1", "64:ff9b::7f00:1", "64:ff9b::a00:1", "64:ff9b:1::a00:1",
                        "2002:7f00:1::", "100.64.0.1", "192.0.2.1", "198.17.255.255", "198.20.0.0"):
                 family = socket.AF_INET6 if ":" in ip else socket.AF_INET
@@ -289,6 +289,18 @@ class ArtworkCacheTests(unittest.TestCase):
             self.cache.store_candidate("tv:77:s2", "poster", "https://image.tmdb.org/t/p/w500/large.jpg")
         self.assertEqual(error.exception.code, "ARTWORK_TOO_LARGE")
         response.read.assert_not_called()
+
+    def test_truncated_body_with_valid_magic_preserves_the_cached_image(self):
+        url = "https://image.tmdb.org/t/p/w500/complete.jpg"
+        row = self.cache.store_candidate("tv:77:s2", "poster", url)
+        response = _Response(b"\xff\xd8\xffx")
+        response.headers["Content-Length"] = "9"
+        self.http.open = mock.Mock(return_value=response)
+        with self.assertRaises(ProviderError) as error:
+            self.cache.store_candidate("tv:77:s2", "poster", url)
+        self.assertEqual(error.exception.code, "ARTWORK_FETCH_FAILED")
+        retained = self.cache.open_binary(row["cache_key"])
+        self.assertEqual((retained["state"], retained["sha256"]), ("stale", row["sha256"]))
 
     def test_missing_length_reads_at_most_one_byte_over_limit(self):
         response = _Response(b"\xff\xd8\xff" + b"a" * 200)
