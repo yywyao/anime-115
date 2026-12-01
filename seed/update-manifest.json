@@ -9,8 +9,8 @@
       "size": 18191
     },
     "mikan115/artwork_cache.py": {
-      "sha": "182a6192ef08dd1124ddeaacd2a7dfc182417bcb",
-      "size": 29209
+      "sha": "b6bac7f7234acdec2bb28966baac3da709d1df74",
+      "size": 30775
     },
     "mikan115/auth.py": {
       "sha": "8bf721cd5c389fffd258ae072de76388d5ee07a6",
@@ -25,8 +25,8 @@
       "size": 20165
     },
     "mikan115/catalog.py": {
-      "sha": "fbfae8766dc6fe0020d25d91aeab4dc1788e8150",
-      "size": 134777
+      "sha": "d32fbedf4350ceff99bac32c82d03a9f543db2c6",
+      "size": 135497
     },
     "mikan115/catalog_sync.py": {
       "sha": "17206a1b7817ee9cc419a83a08031746bafde990",
@@ -105,8 +105,8 @@
       "size": 9060
     },
     "mikan115/metadata.py": {
-      "sha": "b47de67d89ffff3d88b807da079e02ab59e939f4",
-      "size": 14611
+      "sha": "f5af128f19d63bf12b39b736d91902aa722af070",
+      "size": 15373
     },
     "mikan115/mikan_parser.py": {
       "sha": "6fc387b4d796b07f588bdcae0636b837f258f0db",
@@ -141,8 +141,8 @@
       "size": 8875
     },
     "mikan115/public_presentation.py": {
-      "sha": "b81b04607378b20fbf1c76765af2ffd1366e859c",
-      "size": 20357
+      "sha": "7b175c81ea7a991403ad2610c2163bdeabd9da10",
+      "size": 20781
     },
     "mikan115/reconcile.py": {
       "sha": "a05d7824c3f0b641b4bce52ec7437ba7b0c3bdd7",
@@ -181,8 +181,8 @@
       "size": 6068
     },
     "mikan115/store.py": {
-      "sha": "d2d4600b81a6df543c69637355c4586c58592f72",
-      "size": 14964
+      "sha": "51b331be7a77a97a19348c23e78f3b4fcc7523d7",
+      "size": 15601
     },
     "mikan115/strm_library.py": {
       "sha": "4d504eee508d11deebbe9cc210d9a7aa395dba1c",
@@ -296,9 +296,9 @@
       "sha": "e32d409b42a0b304072c7b626794b60ba6bd3397",
       "size": 99967
     },
-    "static/seanime/static/css/index.5dde693190.css": {
-      "sha": "da79367d9aecbf3a438031aec167627b9981a14d",
-      "size": 123190
+    "static/seanime/static/css/index.7446470ada.css": {
+      "sha": "aa63684674fb4abc96ead979eb5108cba3501c36",
+      "size": 125370
     },
     "static/seanime/static/font/inter-cyrillic-ext-wght-normal.460bdf14be.woff2": {
       "sha": "de83a9c7418a1121c8a59bbc7002c69c43cbe76a",
@@ -736,9 +736,9 @@
       "sha": "55489b8dba576ad4634e8b94300b989579b3182e",
       "size": 474989
     },
-    "static/seanime/static/js/async/209.94b01996c3.js": {
-      "sha": "18a884ebf95a338ea80431d341c3d9af6c6f171e",
-      "size": 7737
+    "static/seanime/static/js/async/209.fdd821ce5b.js": {
+      "sha": "3d1d9b1b0ac2923e7787c1a606c2ea67df5c2464",
+      "size": 7743
     },
     "static/seanime/static/js/async/210.c1d0538a38.js": {
       "sha": "0bd095b948e89355a7c7c4070da28ef2b68530ff",
@@ -756,9 +756,9 @@
       "sha": "0f62711ca8368652a0020c3276a6e98e3435ee28",
       "size": 11420
     },
-    "static/seanime/static/js/async/717.b5569b5a2f.js": {
-      "sha": "d763a8ab7a6210fa3e667bf7ddd427fc760cf532",
-      "size": 34112
+    "static/seanime/static/js/async/717.f594db5b4f.js": {
+      "sha": "d6fa1300a02ba9365e89c5070408136f7d629006",
+      "size": 34757
     },
     "static/seanime/static/js/async/76.7074f0be14.js": {
       "sha": "66f46b9b3fe788a0d6bbeed0d5f065e875cc289c",
@@ -780,20 +780,20 @@
       "sha": "9e2b1d5ea9c1ffa47797102c6afc1d1f5578a721",
       "size": 69496
     },
-    "static/seanime/static/js/index.af38561a45.js": {
-      "sha": "779258bab38c04f77b54f6ec731503168291b0bb",
-      "size": 197663
+    "static/seanime/static/js/index.a16e51453e.js": {
+      "sha": "6cd2310b46861d600694b157421e547526bbc370",
+      "size": 202895
     },
     "static/seanime/static/js/lib-react.ee00c065b8.js": {
       "sha": "9fece62604a4451aef4a3de82c0808993cccd6ad",
       "size": 190178
     },
     "templates/index.html": {
-      "sha": "436d59383ab4eceb5920ba4636e0ca571850a240",
+      "sha": "074de9875870ccda0dc4c7daa1c5f6e4b7f6904c",
       "size": 731
     }
   },
   "protocol": 1,
   "repository": "yywyao/anime-115",
-  "version": "eb05bddca3f97082df3925008c29934c8e05db30"
+  "version": "5d382a012dd87506fbb97615641c9816c9bd7170"
 }
