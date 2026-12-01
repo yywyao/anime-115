@@ -74,10 +74,10 @@ function BannerImage({ media, src, fail }: { media: BrowseWork; src?: string; fa
             />
             {/* Localized text-area scrim leaving right artwork vibrant */}
             <div
-                className="z-[2] h-full w-[82%] lg:w-[64%] xl:w-[56%] absolute left-0"
+                className="z-[2] h-full w-[82%] lg:w-[78%] xl:w-[72%] absolute left-0"
                 style={{
                     background:
-                        "linear-gradient(to right, rgba(7,7,7,0.88) 0%, rgba(7,7,7,0.68) 42%, rgba(7,7,7,0.28) 76%, rgba(7,7,7,0) 100%)",
+                        "linear-gradient(to right, rgba(7,7,7,0.88) 0%, rgba(7,7,7,0.78) 52%, rgba(7,7,7,0.55) 82%, rgba(7,7,7,0) 100%)",
                 }}
             />
             {/* Smooth monotonic bottom fade terminating seamlessly at --background */}
@@ -85,7 +85,7 @@ function BannerImage({ media, src, fail }: { media: BrowseWork; src?: string; fa
                 className="w-full z-[3] absolute bottom-0 h-[15rem] lg:h-[21rem]"
                 style={{
                     background:
-                        "linear-gradient(to bottom, rgba(7,7,7,0) 0%, rgba(7,7,7,0.16) 28%, rgba(7,7,7,0.48) 58%, rgba(7,7,7,0.82) 82%, var(--background) 100%)",
+                        "linear-gradient(to bottom, transparent 0%, color-mix(in srgb, var(--background) 16%, transparent) 28%, color-mix(in srgb, var(--background) 48%, transparent) 58%, color-mix(in srgb, var(--background) 82%, transparent) 82%, var(--background) 100%)",
                 }}
             />
         </div>
@@ -94,7 +94,7 @@ function BannerImage({ media, src, fail }: { media: BrowseWork; src?: string; fa
 
 function AiringMetadata({ media }: { media: BrowseWork }) {
     return <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
-        <BangumiScore score={media.ratings.bangumi} bangumiId={media.bangumiId} />
+        <BangumiScore score={media.ratings.bangumi} bangumiId={media.bangumiId} className="!border-white/20 !text-brand-300" />
     </div>
 }
 
@@ -122,7 +122,8 @@ function MediaMetadata({ media, onHoverChange }: {
                     </div>
                 </SeaLink>
             </motion.div>
-            <motion.div className="flex-auto space-y-2.5 z-[1] min-w-0" initial={reduced ? false : { opacity: 0, x: 10 }} animate={{ opacity: 1, x: 0 }} transition={{ duration: 0.5 }}>
+            <motion.div className="relative isolate flex-auto space-y-2.5 z-[1] min-w-0" initial={reduced ? false : { opacity: 0, x: 10 }} animate={{ opacity: 1, x: 0 }} transition={{ duration: 0.5 }}>
+                <div aria-hidden="true" className="pointer-events-none absolute -inset-3 -z-10 rounded-lg bg-black/75 blur-xl lg:hidden" />
                 <SeaLink href={mediaPath(media)} className="block w-fit max-w-full hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-[--ring]">
                     <h2 title={media.title} className="[text-shadow:_0_2px_12px_rgb(0_0_0_/_80%)] text-white font-bold line-clamp-2 pb-1 max-w-lg text-pretty text-base sm:text-2xl lg:text-[1.75rem] xl:text-[2rem] !leading-tight [overflow-wrap:anywhere]">{media.title}</h2>
                 </SeaLink>
@@ -185,7 +186,7 @@ export function DiscoverPageHeader({ items, loading = false }: { items: BrowseWo
                     className="absolute inset-0"
                     style={{
                         background:
-                            "linear-gradient(to bottom, rgba(7,7,7,0.12) 0%, rgba(7,7,7,0.52) 48%, rgba(7,7,7,0.82) 100%)",
+                            "linear-gradient(to bottom, color-mix(in srgb, var(--background) 12%, transparent) 0%, color-mix(in srgb, var(--background) 52%, transparent) 48%, color-mix(in srgb, var(--background) 82%, transparent) 100%)",
                     }}
                 />
             </div>

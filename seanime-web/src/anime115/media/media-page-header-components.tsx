@@ -42,7 +42,7 @@ export function MediaPageHeader({ children, backgroundImage, coverImage, onError
           className="absolute inset-0"
           style={{
             background:
-              'linear-gradient(to bottom, rgba(7,7,7,0.18) 0%, rgba(7,7,7,0.52) 45%, rgba(7,7,7,0.82) 100%)',
+              'linear-gradient(to bottom, color-mix(in srgb, var(--background) 18%, transparent) 0%, color-mix(in srgb, var(--background) 52%, transparent) 45%, color-mix(in srgb, var(--background) 82%, transparent) 100%)',
           }}
         />
       </motion.div>
@@ -84,19 +84,19 @@ export function MediaPageHeader({ children, backgroundImage, coverImage, onError
             {/* Localized left-to-center scrim keeping right artwork vivid while securing AA contrast under text */}
             <div
               data-media-page-header-banner-left-gradient
-              className="hidden lg:block absolute left-0 z-[2] h-full w-full max-w-[66rem] xl:max-w-[68%]"
+              className="hidden lg:block absolute left-0 z-[2] h-full w-full max-w-[86rem]"
               style={{
                 background:
-                  'linear-gradient(to right, rgba(7,7,7,0.94) 0%, rgba(7,7,7,0.84) 52%, rgba(7,7,7,0.46) 78%, rgba(7,7,7,0) 100%)',
+                  'linear-gradient(to right, rgba(7,7,7,0.94) 0%, rgba(7,7,7,0.78) 70%, rgba(7,7,7,0.6) 88%, rgba(7,7,7,0) 100%)',
               }}
             />
           </motion.div>
           <div
             data-media-page-header-banner-bottom-gradient
-            className="absolute bottom-0 z-[3] h-[68%] w-full"
+            className="absolute bottom-0 z-[3] h-[45%] dark:h-[68%] w-full"
             style={{
               background:
-                'linear-gradient(to bottom, rgba(7,7,7,0) 0%, rgba(7,7,7,0.18) 28%, rgba(7,7,7,0.56) 62%, rgba(7,7,7,0.88) 86%, var(--background) 100%)',
+                'linear-gradient(to bottom, transparent 0%, color-mix(in srgb, var(--background) 18%, transparent) 28%, color-mix(in srgb, var(--background) 56%, transparent) 62%, color-mix(in srgb, var(--background) 88%, transparent) 86%, var(--background) 100%)',
             }}
           />
         </>}

@@ -14,12 +14,14 @@ export const __AppSidebarContext = React.createContext<{
     size: VariantProps<typeof AppLayoutAnatomy.root>["sidebarSize"]
     setSize: (size: VariantProps<typeof AppLayoutAnatomy.root>["sidebarSize"]) => void,
     isBelowBreakpoint: boolean,
+    triggerRef: React.MutableRefObject<HTMLButtonElement | null>,
 }>({
     open: false,
     setOpen: () => {},
     setSize: () => {},
     size: "md",
     isBelowBreakpoint: false,
+    triggerRef: { current: null },
 })
 
 export function useAppSidebarContext() {
@@ -44,7 +46,7 @@ export const AppSidebarTriggerAnatomy = defineStyleAnatomy({
         "UI-AppSidebarTrigger__trigger",
         "block lg:hidden",
         "items-center justify-center rounded-[--radius] p-2 text-[--muted] hover:bg-[--subtle] hover:text-[--foreground] transition-colors",
-        "focus:outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset ring-offset-1 ring-offset-[--background] focus-visible:ring-white/40",
+        "focus:outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset ring-offset-1 ring-offset-[--background] focus-visible:ring-[--ring]",
     ]),
 })
 
@@ -85,6 +87,13 @@ export const AppSidebar = React.forwardRef<HTMLDivElement, AppSidebarProps>((pro
                 onOpenChange={v => ctx.setOpen(v)}
                 side="left"
                 {...mobileDrawerProps}
+                onCloseAutoFocus={event => {
+                    mobileDrawerProps?.onCloseAutoFocus?.(event)
+                    if (!event.defaultPrevented && ctx.triggerRef.current?.isConnected) {
+                        event.preventDefault()
+                        ctx.triggerRef.current.focus()
+                    }
+                }}
             >
                 {children}
             </Drawer>
@@ -113,9 +122,15 @@ export const AppSidebarTrigger = React.forwardRef<HTMLButtonElement, AppSidebarT
 
     return (
         <button
-            ref={ref}
+            ref={node => {
+                ctx.triggerRef.current = node
+                if (typeof ref === "function") ref(node)
+                else if (ref) ref.current = node
+            }}
             className={cn(AppSidebarTriggerAnatomy.trigger(), className)}
             onClick={() => ctx.setOpen(!ctx.open)}
+            aria-expanded={ctx.open}
+            aria-haspopup="dialog"
             {...rest}
         >
             <span className="sr-only">打开导航</span>
@@ -166,6 +181,7 @@ export const AppSidebarProvider: React.FC<AppSidebarProviderProps> = ({
 
     const [open, setOpen] = React.useState(false)
     const [size, setSize] = React.useState<VariantProps<typeof AppLayoutAnatomy.root>["sidebarSize"]>(undefined)
+    const triggerRef = React.useRef<HTMLButtonElement | null>(null)
 
     const [isBelowBreakpoint, setIsBelowBreakpoint] = React.useState<boolean>(false)
 
@@ -190,6 +206,7 @@ export const AppSidebarProvider: React.FC<AppSidebarProviderProps> = ({
                 },
                 size: size,
                 isBelowBreakpoint,
+                triggerRef,
             }}
         >
             {children}

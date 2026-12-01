@@ -7,6 +7,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import React from 'react'
 import { LuPencil, LuPlus, LuCircleUser } from 'react-icons/lu'
 import { api, post } from '../api.js'
+import { localAccountQueryFn } from '../local-account.js'
 import { useCatalogueCards } from '../browse-data'
 import { MediaEntryCard } from '../discover/discover-trending'
 import { FollowModal as FollowModalRaw, refreshFollows, useFollowing } from '../business/tracking.jsx'
@@ -26,7 +27,8 @@ const listKey = (uid?: number) => ['collections', uid, 'list']
 
 export function useLocalUser() {
     // App authentication owns this query. Disabled observers share its updates.
-    return useQuery<{user: LocalUser | null}>({ queryKey: ['local-account'], enabled: false }).data?.user
+    return useQuery<{user: LocalUser | null}>({ queryKey: ['local-account'], enabled: false,
+        queryFn: localAccountQueryFn }).data?.user
 }
 
 export function useCollectionList(uid?: number) {

@@ -12,6 +12,7 @@ import { TextInput } from '@/components/ui/text-input'
 import { Badge } from '@/components/ui/badge'
 import { LuFilm, LuSearch } from 'react-icons/lu'
 import { api, post } from './api.js'
+import { localAccountQueryFn } from '../local-account.js'
 import { Notice, displayTitle } from './ui.jsx'
 import { FollowModal, ReleaseInfo, useFollowing } from './tracking.jsx'
 import { releaseId, codecs, matchesRelease, resolutions, subtitleModes, subtitleVersions, keepVisibleSelection,
@@ -79,7 +80,7 @@ export function ResourceModal({work,close,initialDestination='cloud',initialEpis
     const scope=locked?{episode:initialEpisode,
         ...(Number.isInteger(episodeInfo?.season_number)?{season:episodeInfo.season_number}:{}),
         ...(episodeInfo?.bangumi_episode_id?{episode_id:episodeInfo.bangumi_episode_id}:{})}:{}
-    const user=useQuery({queryKey:['local-account'],enabled:false}).data?.user
+    const user=useQuery({queryKey:['local-account'],enabled:false,queryFn:localAccountQueryFn}).data?.user
     const subscriptions=useFollowing(user?.id||'anonymous')
     const invoker=React.useRef(document.activeElement)
     React.useEffect(()=>()=>queueMicrotask(()=>{if(invoker.current?.isConnected)invoker.current.focus()}),[])
