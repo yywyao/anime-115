@@ -1,26 +1,47 @@
 # Anime115
 
-面向 115 网盘的自托管动漫自动化媒体管理工具，支持多源 RSS 追番、云端转存、资源整理、VPS 实体入库与 STRM 云端媒体库，并可联动 Emby、Jellyfin 和 Plex。
+**Self-hosted anime automation and media library management for 115 Cloud.**
 
-[快速开始](#快速开始) · [使用指南](docs/usage.md) · [自动化配置](docs/automation.md) · [问题反馈](https://github.com/yywyao/anime-115/issues)
+[![简体中文](https://img.shields.io/badge/Language-简体中文-2563eb?style=flat-square)](README.zh-CN.md) · **English**
 
-## 功能特性
+Anime115 brings anime discovery, multi-source RSS subscriptions, cloud transfers, media organization, VPS downloads and STRM libraries into a single self-hosted workflow. It integrates with Emby, Jellyfin and Plex.
 
-| 功能 | 说明 |
+[Quick Start](#quick-start) · [Roadmap](#project-goals-and-roadmap) · [User Guide](docs/usage.md) · [Automation Guide](docs/automation.md) · [Issues](https://github.com/yywyao/anime-115/issues)
+
+## Features
+
+| Feature | Description |
 | --- | --- |
-| 动漫目录 | 季度浏览、作品检索及 Bangumi、TMDB 元数据同步 |
-| 自动追番 | 蜜柑计划、动漫花园、Nyaa、ACG.RIP 多源 RSS，支持聚合订阅、全局偏好、日历、补集及归档 |
-| 资源管理 | 批量磁力导入、跨来源去重、质量评分、资源优选及版本升级 |
-| 自动整理 | 季集校对、合集完整性检查、自定义命名与目录模板、外挂字幕匹配 |
-| 媒体库入库 | 115、VPS、STRM 三种存储目标，独立库存、自动入库及链接修复 |
-| 媒体服务 | Emby、Jellyfin、Plex 自动刷新及可选 NFO 元数据 |
-| 存储与调度 | 受管目录扫描、媒体对账与关联登记、VPS 流量配额、磁盘阈值、限速及下载时段 |
-| 媒体检测 | 可选 FFprobe 检测本地视频、音频及字幕轨道 |
-| 系统维护 | 增量更新、版本回滚及可选通知 |
+| Anime catalog | Seasonal browsing, title search, and Bangumi and TMDB metadata synchronization |
+| Automated subscriptions | Multi-source RSS from Mikan Project, Anime Garden, Nyaa and ACG.RIP; aggregated subscriptions, global preferences, calendar, missing-episode collection and archiving |
+| Release management | Batch magnet import, cross-source deduplication, quality scoring, release selection and version upgrades |
+| Media organization | Season and episode validation, batch completeness checks, customizable naming and directory templates, and external subtitle matching |
+| Library management | Three storage targets: 115 Cloud, VPS and STRM; independent inventory tracking, automated ingestion and link repair |
+| Media server integration | Automatic library refresh for Emby, Jellyfin and Plex, with optional NFO metadata |
+| Storage and scheduling | Managed directory scanning, media reconciliation and registration, VPS traffic quotas, disk thresholds, bandwidth limits and download schedules |
+| Media inspection | Optional FFprobe inspection of local video, audio and subtitle tracks |
+| System maintenance | Incremental updates, version rollback and optional notifications |
 
-## 快速开始
+## Project Goals and Roadmap
 
-**环境要求：** Git、Python 3.12+、Docker、Docker Compose v2，以及可用的 115 账号和受支持的第三方客户端 Cookie（云下载功能）。
+Anime115 aims to become a self-hosted media management platform tailored to Chinese-speaking anime enthusiasts, bringing discovery, personal collections, automated subscriptions, cloud storage and media libraries together while keeping deployment straightforward, data under user control and resource consumption manageable.
+
+The following work is planned or in development. These features have not all been merged into the public default branch or validated in production.
+
+- [ ] **Account system:** extend the existing local account system with improved account management, permissions and personal settings.
+- [ ] **Bangumi integration:** personal access token binding, collection and tracking synchronization, improved Chinese metadata and rating displays.
+- [ ] **Web interface:** refine the home page hero, background gradients, title details, release selection, responsive interactions and visual consistency.
+- [ ] **Release selection:** improve multi-source aggregation, especially Mikan Project and Anime Garden, with filtering, selection, cloud transfers, VPS downloads and STRM ingestion.
+- [ ] **Metadata and artwork:** improve season/episode mapping, episode thumbnails, season-specific posters and backdrops; evaluate AniList as a supplementary artwork source.
+- [ ] **Performance:** improve local catalog data, persistent image caching, background synchronization and home page loading, reducing reliance on live external API requests.
+- [ ] **Personal tracking:** refine the release calendar, personal collections, automation toggles and relevant external links.
+- [ ] **Reliability and security:** strengthen security review, automated regression testing and end-to-end validation with real 115 Cloud, VPS, STRM and media players.
+
+The roadmap describes development goals rather than released functionality. Implementation and release order may change.
+
+## Quick Start
+
+**Requirements:** Git, Python 3.12+, Docker, Docker Compose v2, and an available 115 account with a supported third-party client cookie for cloud downloading.
 
 ```bash
 git clone https://github.com/yywyao/anime-115.git
@@ -28,93 +49,95 @@ cd anime-115
 python3 tools/start.py
 ```
 
-启动脚本自动初始化私有配置并启动 Anime115、AList 和 Sonarr，保留已有配置。
+The startup script initializes private configuration and starts Anime115, AList and Sonarr while preserving existing settings.
 
-默认访问地址：**http://127.0.0.1:8788**
+Default address: **http://127.0.0.1:8788**
 
-远程部署可通过 SSH 转发访问：
+For remote deployments, use SSH port forwarding:
 
 ```bash
 ssh -L 8788:127.0.0.1:8788 user@server
 ```
 
-公网访问建议使用 HTTPS 反向代理，参考 [Caddy 配置](deploy/Caddyfile.example)。在 `.env` 中设置 `MIKAN_SECURE_COOKIE=1` 后执行 `docker compose up -d`。AList 和 Sonarr 默认仅在容器内部网络提供服务。
+For public access, an HTTPS reverse proxy is recommended. See the [Caddy configuration example](deploy/Caddyfile.example). Set `MIKAN_SECURE_COOKIE=1` in `.env`, then run `docker compose up -d`. AList and Sonarr are accessible only on the internal container network by default.
 
-### 初始化
+### Initial Setup
 
-1. 使用私有 `.env` 中的 `MIKAN_SETUP_TOKEN` 创建管理员账号。
-2. 在设置中验证 115 Cookie 并保存转存目录。
-3. 按需配置 TMDB API、媒体服务器及下载限制。
+1. Create an administrator account using `MIKAN_SETUP_TOKEN` from your private `.env` file.
+2. Verify your 115 cookie in Settings and save the cloud transfer directory.
+3. Configure TMDB API access, media servers and download limits as needed.
 
-## 工作流程
+## Workflow
 
 ```mermaid
 flowchart LR
-    A["动漫目录 / RSS / 磁力"] --> B["筛选、质量评分与去重"]
-    B --> C["115 云下载"]
-    C --> D["校验与自动整理"]
-    D --> E["115 媒体库"]
-    E --> F["VPS 实体入库"]
-    E --> G["STRM 入库"]
-    F --> H["NFO / 媒体库刷新"]
+    A["Anime catalog / RSS / Magnets"] --> B["Filtering, quality scoring and deduplication"]
+    B --> C["115 Cloud download"]
+    C --> D["Validation and organization"]
+    D --> E["115 media library"]
+    E --> F["VPS file ingestion"]
+    E --> G["STRM ingestion"]
+    F --> H["NFO / Library refresh"]
     G --> H
     H --> I["Emby / Jellyfin / Plex"]
 ```
 
-已有云端文件可复用于 VPS 下载或 STRM 入库，无需重复转存。
+Existing cloud files can be reused for VPS downloads or STRM ingestion without another cloud transfer.
 
-## 媒体库
+## Media Library
 
-| 存储目标 | 说明 |
+| Storage target | Description |
 | --- | --- |
-| 115 | 云端视频文件及字幕，按系列归档 |
-| VPS | 实体媒体文件，位于 `runtime/app/library/根目录名/` |
-| STRM | 云端播放链接，位于 `runtime/app/library/.strm/`，视频保留在 115 |
+| 115 Cloud | Cloud video and subtitle files organized by series |
+| VPS | Physical media files under `runtime/app/library/<root-directory>/` |
+| STRM | Cloud playback links under `runtime/app/library/.strm/`; video files remain in 115 Cloud |
 
-默认系列目录示例：
+Example of the default series directory:
 
 ```text
 anime/
-└── 系列名/
-    ├── 系列名 - S01E01 [字幕组] [简日] [1080p].mkv
-    └── 系列名 - S01E02-E03 [字幕组] [简日] [1080p].mkv
+└── Series Name/
+    ├── Series Name - S01E01 [Group] [CHS-JP] [1080p].mkv
+    └── Series Name - S01E02-E03 [Group] [CHS-JP] [1080p].mkv
 ```
 
-支持自定义目录、文件命名模板及已有资源登记。
+Custom directories, file naming templates and registration of existing media are supported.
 
-STRM 播放通过应用及 AList 代理，仍会消耗服务器流量。播放链接可撤销，应妥善保护。真实播放器兼容性需在部署环境验证。
+STRM playback is proxied through the application and AList and still consumes server traffic. Playback links can be revoked and should be kept secure. Compatibility with actual players must be verified in the deployment environment.
 
-## 下载与存储管理
+## Download and Storage Management
 
-在「设置 → VPS 限制」配置流量配额、重置时间、时区、磁盘阈值、限速、并发及下载时段。达到限制时 VPS 下载保留在队列，条件恢复后继续。115 云端转存独立运行。
+Under **Settings → VPS Limits**, configure traffic quotas, reset times, time zones, disk thresholds, bandwidth limits, concurrency and download schedules. VPS downloads remain queued when limits are reached and resume when conditions permit. 115 Cloud transfers operate independently.
 
-VPS 下载与 STRM 代理播放分别计量。使用媒体轨道检测时，可按需为 Docker 镜像安装 FFprobe。
+VPS downloads and STRM proxy playback are metered separately. FFprobe can optionally be installed in the Docker image for media track inspection.
 
-详细配置见 [自动化指南](docs/automation.md)。
+See the [Automation Guide](docs/automation.md) for detailed configuration.
 
-## 更新与维护
+## Updates and Maintenance
 
-在「设置 → 系统更新」检查并应用增量更新，自动应用默认关闭。基础镜像、依赖服务及 Compose 配置通过以下命令更新：
+Check for and apply incremental updates under **Settings → System Updates**. Automatic application of updates is disabled by default. Update base images, dependent services and Compose configuration using:
 
 ```bash
 git pull --ff-only
 docker compose up -d --build
 ```
 
-更新前备份 `runtime/app` 与私有 `.env`，保留数据库及配套加密密钥。目录迁移后仅支持恢复兼容当前存储布局的版本。
+Before updating, back up `runtime/app` and your private `.env`, including the database and its associated encryption keys. After directory migration, only versions compatible with the current storage layout can be restored.
 
-## 文档与支持
+## Documentation and Support
 
-- [使用与维护指南](docs/usage.md)
-- [追番、媒体库与通知](docs/automation.md)
-- [环境变量配置](.env.example)
-- [目录数据来源与署名](NOTICE-Catalog-Data.md)
+The detailed guides are currently available in Chinese.
+
+- [Usage and maintenance guide](docs/usage.md)
+- [Subscriptions, media libraries and notifications](docs/automation.md)
+- [Environment variable configuration](.env.example)
+- [Catalog data sources and attribution](NOTICE-Catalog-Data.md)
 - [GitHub Issues](https://github.com/yywyao/anime-115/issues)
 
-## 致谢
+## Acknowledgments
 
-[蜜柑计划](https://mikanani.me/) · [AList](https://github.com/AlistGo/alist) · [Bangumi](https://bangumi.tv/) · [TMDB](https://www.themoviedb.org/) · [Sonarr](https://sonarr.tv/) · [AutoBangumi](https://www.autobangumi.org/) · [Shoko](https://shokoanime.com/)
+[Mikan Project](https://mikanani.me/) · [AList](https://github.com/AlistGo/alist) · [Bangumi](https://bangumi.tv/) · [TMDB](https://www.themoviedb.org/) · [Sonarr](https://sonarr.tv/) · [AutoBangumi](https://www.autobangumi.org/) · [Shoko](https://shokoanime.com/)
 
-本项目使用 TMDB 数据，但未经 TMDB 认可或认证。第三方许可及署名见 [数据声明](NOTICE-Catalog-Data.md) 与 [React 许可声明](NOTICE-React-MIT.txt)。
+This project uses TMDB data but is not endorsed or certified by TMDB. See the [catalog data notice](NOTICE-Catalog-Data.md) and [React license notice](NOTICE-React-MIT.txt) for third-party licensing and attribution.
 
-请遵守相关服务条款，仅处理有权使用的资源。云下载能力取决于账号权限、配额及第三方服务可用性。
+Please follow applicable service terms and process only resources you are authorized to use. Cloud downloading depends on account permissions, quotas and third-party service availability.
