@@ -103,25 +103,27 @@ function observeDeferredArtwork(target: Element, onVisible: () => void) {
 type DeferredArtworkProps = ComponentProps<typeof ArtworkImage> & {
   frameClassName: string
   kind: 'person' | 'character' | 'voice-actor'
+  active: boolean
 }
 
-function DeferredArtworkImage({ frameClassName, kind, ...imageProps }: DeferredArtworkProps) {
+function DeferredArtworkImage({ frameClassName, kind, active, ...imageProps }: DeferredArtworkProps) {
   const frameRef = useRef<HTMLDivElement>(null)
   const [visible, setVisible] = useState(false)
   useEffect(() => {
+    if (!active) return
     const target = frameRef.current
     if (!target) return
     return observeDeferredArtwork(target, () => setVisible(true))
-  }, [])
+  }, [active])
   return <div ref={frameRef} className={frameClassName} data-deferred-artwork={kind}>
     {visible && <ArtworkImage {...imageProps} loading="eager" />}
   </div>
 }
 
-function VoiceActors({ actors }: { actors?: Character['voice_actors'] }) {
+function VoiceActors({ actors, artworkReady }: { actors?: Character['voice_actors']; artworkReady: boolean }) {
   if (!actors?.length) return null
   return <div className="mt-1 space-y-1">{actors.map((actor, index) => <div key={String(actor.id || actor.name) + index} className="flex items-center gap-1.5 text-xs text-[--muted]">
-    <DeferredArtworkImage kind="voice-actor" frameClassName="relative size-7 shrink-0 overflow-hidden rounded-full bg-[--muted]/10" candidates={[actor.profile_candidates, actor.profile_url]} fallback alt="" fill className="object-cover" />
+    <DeferredArtworkImage active={artworkReady} kind="voice-actor" frameClassName="relative size-7 shrink-0 overflow-hidden rounded-full bg-[--muted]/10" candidates={[actor.profile_candidates, actor.profile_url]} fallback alt="" fill className="object-cover" />
     <span className="min-w-0">配音 {actor.name}</span>
   </div>)}</div>
 }
@@ -296,6 +298,7 @@ export function DetailPage({ id, go, user }: Props) {
   const episodePages = typeof episodeTotal === 'number' ? Math.max(1, Math.ceil(episodeTotal / episodePageSize)) :
     currentEpisodePage+1+Number(hasNextEpisodes)
   const pageEpisodes = episodeRows
+  const artworkReady = source === 'resources' || (!episodeQuery.isPending && !episodeQuery.data?.refreshing)
   const characters = work.characters || []
   const visibleCharacters = showAllCharacters ? characters : characters.slice(0, 12)
   const people = [...(work.credits?.cast || []), ...(work.credits?.crew || [])].slice(0, 16)
@@ -410,19 +413,19 @@ export function DetailPage({ id, go, user }: Props) {
       </div>
       {!!people.length && <div className="pt-8 space-y-3"><h3>演职员</h3><div className="grid grid-cols-3 sm:grid-cols-5 lg:grid-cols-8 gap-4">
         {people.map((person, index) => <div key={String(person.id || person.name) + index} className="min-w-0">
-          <DeferredArtworkImage kind="person" frameClassName="relative w-full aspect-[6/8] overflow-hidden rounded-[--radius-md] bg-[--muted]/10" candidates={[person.profile_candidates, person.profile_url]} fallback alt="" fill className="object-cover" />
+          <DeferredArtworkImage active={artworkReady} kind="person" frameClassName="relative w-full aspect-[6/8] overflow-hidden rounded-[--radius-md] bg-[--muted]/10" candidates={[person.profile_candidates, person.profile_url]} fallback alt="" fill className="object-cover" />
           {person.id ? <SeaLink href={'/person/' + person.id} className="line-clamp-2">{person.name}</SeaLink> : <span className="line-clamp-2">{person.name}</span>}
           {person.character && <small className="block line-clamp-2 text-[--muted]">{person.character}</small>}
           {person.job && <small className="block text-[--muted]">{person.job}</small>}
-          <VoiceActors actors={person.voice_actors} />
+          <VoiceActors artworkReady={artworkReady} actors={person.voice_actors} />
         </div>)}
       </div></div>}
       {!!characters.length && <div className="pt-8 space-y-3"><div className="flex items-center justify-between gap-3"><h3>角色</h3>{characters.length > 12 && <Button size="sm" intent="gray-basic" onClick={() => setShowAllCharacters(value => !value)}>{showAllCharacters ? '收起' : `展开全部（${characters.length}）`}</Button>}</div><div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-4">
         {visibleCharacters.map((character, index) => <div key={String(character.id || character.name) + index} className="min-w-0">
-          <DeferredArtworkImage kind="character" frameClassName="relative w-full aspect-square overflow-hidden rounded-[--radius-md] bg-[--muted]/10" data-character-image candidates={[character.profile_candidates, character.profile_url]} fallback alt="" fill className="object-cover object-top" />
+          <DeferredArtworkImage active={artworkReady} kind="character" frameClassName="relative w-full aspect-square overflow-hidden rounded-[--radius-md] bg-[--muted]/10" data-character-image candidates={[character.profile_candidates, character.profile_url]} fallback alt="" fill className="object-cover object-top" />
           <span className="block line-clamp-2">{character.name}</span>
           {character.role && <small className="block text-[--muted]">{character.role}</small>}
-          <VoiceActors actors={character.voice_actors} />
+          <VoiceActors artworkReady={artworkReady} actors={character.voice_actors} />
         </div>)}
       </div></div>}
       {!!work.relations?.length && <RelatedSection title="关联作品" items={work.relations} go={go} />}
