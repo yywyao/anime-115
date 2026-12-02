@@ -7,7 +7,7 @@ import { Carousel, CarouselContent, CarouselDotButtons, CarouselItem } from '@/c
 import { DropdownMenu, DropdownMenuItem } from '@/components/ui/dropdown-menu'
 import { StaticTabs } from '@/components/ui/tabs'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { lazy, Suspense, useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState, type ComponentProps } from 'react'
 import { BiDotsVerticalRounded } from 'react-icons/bi'
 import { LuCalendar, LuExternalLink, LuFilm, LuPodcast } from 'react-icons/lu'
 import { browseGenres, mapWork, statusLabel, useSeason, type BrowseWork } from '../browse-data'
@@ -64,10 +64,64 @@ function Cover({ work }: { work: Work }) {
   return <ArtworkImage data-media-page-header-entry-details-cover-image candidates={[work.poster_candidates, work.textlessPoster, work.homePoster, work.homePosterFallback]} fallback alt="" fill priority className="object-cover object-center" />
 }
 
+const deferredArtworkCallbacks = new Map<Element, () => void>()
+let deferredArtworkObserver: IntersectionObserver | null = null
+
+function observeDeferredArtwork(target: Element, onVisible: () => void) {
+  if (typeof IntersectionObserver === 'undefined') {
+    onVisible()
+    return () => {}
+  }
+  if (!deferredArtworkObserver) {
+    deferredArtworkObserver = new IntersectionObserver(entries => {
+      const observer = deferredArtworkObserver
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue
+        const callback = deferredArtworkCallbacks.get(entry.target)
+        deferredArtworkCallbacks.delete(entry.target)
+        observer?.unobserve(entry.target)
+        callback?.()
+      }
+      if (deferredArtworkCallbacks.size === 0 && observer) {
+        observer.disconnect()
+        if (deferredArtworkObserver === observer) deferredArtworkObserver = null
+      }
+    }, { rootMargin: '160px 0px' })
+  }
+  deferredArtworkCallbacks.set(target, onVisible)
+  deferredArtworkObserver.observe(target)
+  return () => {
+    deferredArtworkCallbacks.delete(target)
+    deferredArtworkObserver?.unobserve(target)
+    if (deferredArtworkCallbacks.size === 0 && deferredArtworkObserver) {
+      deferredArtworkObserver.disconnect()
+      deferredArtworkObserver = null
+    }
+  }
+}
+
+type DeferredArtworkProps = ComponentProps<typeof ArtworkImage> & {
+  frameClassName: string
+  kind: 'person' | 'character' | 'voice-actor'
+}
+
+function DeferredArtworkImage({ frameClassName, kind, ...imageProps }: DeferredArtworkProps) {
+  const frameRef = useRef<HTMLDivElement>(null)
+  const [visible, setVisible] = useState(false)
+  useEffect(() => {
+    const target = frameRef.current
+    if (!target) return
+    return observeDeferredArtwork(target, () => setVisible(true))
+  }, [])
+  return <div ref={frameRef} className={frameClassName} data-deferred-artwork={kind}>
+    {visible && <ArtworkImage {...imageProps} loading="eager" />}
+  </div>
+}
+
 function VoiceActors({ actors }: { actors?: Character['voice_actors'] }) {
   if (!actors?.length) return null
   return <div className="mt-1 space-y-1">{actors.map((actor, index) => <div key={String(actor.id || actor.name) + index} className="flex items-center gap-1.5 text-xs text-[--muted]">
-    <span className="relative size-7 shrink-0 overflow-hidden rounded-full bg-[--muted]/10"><ArtworkImage data-voice-actor-image candidates={[actor.profile_candidates, actor.profile_url]} fallback alt="" fill loading="lazy" className="object-cover" /></span>
+    <DeferredArtworkImage kind="voice-actor" frameClassName="relative size-7 shrink-0 overflow-hidden rounded-full bg-[--muted]/10" candidates={[actor.profile_candidates, actor.profile_url]} fallback alt="" fill className="object-cover" />
     <span className="min-w-0">配音 {actor.name}</span>
   </div>)}</div>
 }
@@ -356,7 +410,7 @@ export function DetailPage({ id, go, user }: Props) {
       </div>
       {!!people.length && <div className="pt-8 space-y-3"><h3>演职员</h3><div className="grid grid-cols-3 sm:grid-cols-5 lg:grid-cols-8 gap-4">
         {people.map((person, index) => <div key={String(person.id || person.name) + index} className="min-w-0">
-          <div className="relative w-full aspect-[6/8] overflow-hidden rounded-[--radius-md] bg-[--muted]/10"><ArtworkImage candidates={[person.profile_candidates, person.profile_url]} fallback alt="" fill loading="lazy" className="object-cover" /></div>
+          <DeferredArtworkImage kind="person" frameClassName="relative w-full aspect-[6/8] overflow-hidden rounded-[--radius-md] bg-[--muted]/10" candidates={[person.profile_candidates, person.profile_url]} fallback alt="" fill className="object-cover" />
           {person.id ? <SeaLink href={'/person/' + person.id} className="line-clamp-2">{person.name}</SeaLink> : <span className="line-clamp-2">{person.name}</span>}
           {person.character && <small className="block line-clamp-2 text-[--muted]">{person.character}</small>}
           {person.job && <small className="block text-[--muted]">{person.job}</small>}
@@ -365,7 +419,7 @@ export function DetailPage({ id, go, user }: Props) {
       </div></div>}
       {!!characters.length && <div className="pt-8 space-y-3"><div className="flex items-center justify-between gap-3"><h3>角色</h3>{characters.length > 12 && <Button size="sm" intent="gray-basic" onClick={() => setShowAllCharacters(value => !value)}>{showAllCharacters ? '收起' : `展开全部（${characters.length}）`}</Button>}</div><div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-4">
         {visibleCharacters.map((character, index) => <div key={String(character.id || character.name) + index} className="min-w-0">
-          <div className="relative w-full aspect-square overflow-hidden rounded-[--radius-md] bg-[--muted]/10"><ArtworkImage data-character-image candidates={[character.profile_candidates, character.profile_url]} fallback alt="" fill loading="lazy" className="object-cover object-top" /></div>
+          <DeferredArtworkImage kind="character" frameClassName="relative w-full aspect-square overflow-hidden rounded-[--radius-md] bg-[--muted]/10" data-character-image candidates={[character.profile_candidates, character.profile_url]} fallback alt="" fill className="object-cover object-top" />
           <span className="block line-clamp-2">{character.name}</span>
           {character.role && <small className="block text-[--muted]">{character.role}</small>}
           <VoiceActors actors={character.voice_actors} />
