@@ -2,9 +2,11 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 from mikan115.catalog import Catalog
 from mikan115.config import Config
+from mikan115.errors import ProviderError
 from mikan115.public_presentation import PublicOverview
 from mikan115.store import Store
 
@@ -38,8 +40,10 @@ class CandidateProjection(unittest.TestCase):
                                               'poster_url':'https://image.tmdb.org/t/p/w500/series-ja.jpg'})
         self.assertEqual(value['poster_candidates'],[
             'https://image.tmdb.org/t/p/w500/textless.jpg',
+            'https://image.tmdb.org/t/p/w500/series-textless.jpg',
             'https://image.tmdb.org/t/p/w500/japanese.jpg',
             'https://image.tmdb.org/t/p/w500/gallery-ja.jpg',
+            'https://image.tmdb.org/t/p/w500/series-ja.jpg',
             'https://image.tmdb.org/t/p/w500/season.jpg',
         ])
         self.assertNotIn(cover,value['poster_candidates'])
@@ -91,23 +95,35 @@ class CandidateProjection(unittest.TestCase):
         ])
         self.assertEqual(self.catalog.browse_backdrop_candidates({**first,'tmdb_link_conflict':True}),[])
 
-    def test_multi_season_backdrop_uses_only_the_exact_scope(self):
+    def test_multi_season_backdrop_keeps_series_art_but_never_borrows_another_season(self):
         self.catalog.public_tmdb_data('tv','77')
         self.catalog._public_tmdb={('tv','77'):{'number_of_seasons':2,'backdrop_path':'/series.jpg',
             'seasons':[{'season_number':1,'backdrop_path':'/season-one.jpg'},
                        {'season_number':2,'backdrop_path':'/season-two.jpg'}]}}
-        self.store.cache_set('tmdb:artwork:v1:tv:77',{'backdrops':['/series-gallery.jpg']})
+        self.store.cache_set('tmdb:artwork:v1:tv:77',{'backdrops':['/series-gallery.jpg'],'normal_backdrops':['/normal.jpg']})
+        self.store.cache_set('tmdb:v3:tv:77:1',{'season_artwork':{'backdrops':['/one-gallery.jpg']}})
         self.store.cache_set('tmdb:v3:tv:77:2',{'season_artwork':{'backdrops':['/two-gallery.jpg']}})
         work={**self.work,'backdrop_url':'/series.jpg','detail_artwork':{'backdrops':['/series-gallery.jpg']}}
-        expected=['https://image.tmdb.org/t/p/w1280/two-gallery.jpg','https://image.tmdb.org/t/p/w1280/season-two.jpg']
-        self.assertEqual(self.catalog.browse_backdrop_candidates(work),expected)
-        self.assertEqual(self.catalog.detail_artwork(work)['detail_artwork']['backdrops'],expected)
-        self.assertEqual(self.catalog.browse_backdrop_candidates({**work,'backdrop_url':'/season-one.jpg'}),expected)
-        work_only={**work,'backdrop_url':'/unscoped-legacy.jpg','poster_url':'/unscoped-legacy-poster.jpg'}
-        self.assertEqual(self.catalog.browse_backdrop_candidates(work_only,{}),
-                         ['https://image.tmdb.org/t/p/w1280/season-two.jpg'])
-        self.assertNotIn('https://image.tmdb.org/t/p/w500/unscoped-legacy-poster.jpg',
-                         self.catalog.home_presentation(work_only)['poster_candidates'])
+        expected_two=['https://image.tmdb.org/t/p/w1280/two-gallery.jpg',
+                      'https://image.tmdb.org/t/p/w1280/series-gallery.jpg',
+                      'https://image.tmdb.org/t/p/w1280/season-two.jpg',
+                      'https://image.tmdb.org/t/p/w1280/normal.jpg',
+                      'https://image.tmdb.org/t/p/w1280/series.jpg']
+        self.assertEqual(self.catalog.browse_backdrop_candidates(work),expected_two)
+        self.assertEqual(self.catalog.detail_artwork(work)['detail_artwork']['backdrops'],expected_two)
+        first={**work,'tmdb_season':1,'tmdb_mapping':{**work['tmdb_mapping'],'season':1}}
+        expected_one=['https://image.tmdb.org/t/p/w1280/one-gallery.jpg',
+                      'https://image.tmdb.org/t/p/w1280/series-gallery.jpg',
+                      'https://image.tmdb.org/t/p/w1280/season-one.jpg',
+                      'https://image.tmdb.org/t/p/w1280/normal.jpg',
+                      'https://image.tmdb.org/t/p/w1280/series.jpg']
+        self.assertEqual(self.catalog.browse_backdrop_candidates(first),expected_one)
+        self.assertNotIn('https://image.tmdb.org/t/p/w1280/one-gallery.jpg',expected_two)
+        self.assertNotIn('https://image.tmdb.org/t/p/w1280/two-gallery.jpg',expected_one)
+        self.assertNotIn('https://image.tmdb.org/t/p/w1280/season-one.jpg',expected_two)
+        self.assertNotIn('https://image.tmdb.org/t/p/w1280/season-two.jpg',expected_one)
+        unlinked={**work,'tmdb_mapping':{**work['tmdb_mapping'],'status':'multiple_works'}}
+        self.assertEqual(self.catalog.browse_backdrop_candidates(unlinked),[])
         special={**work,'tmdb_mapping':{**work['tmdb_mapping'],'status':'episode_scope','episode':1}}
         self.assertEqual(self.catalog.browse_backdrop_candidates(special),[])
         self.assertEqual(self.catalog.home_presentation(special)['poster_candidates'],[])
@@ -129,6 +145,46 @@ class CandidateProjection(unittest.TestCase):
         self.assertTrue(self.catalog.queue_tmdb_title(scope))
         self.assertFalse(self.catalog.queue_tmdb_title(scope))
         self.assertEqual(calls,[('tv','77',2)])
+
+    def test_episode_artwork_queue_respects_persisted_retry_after_catalog_restart(self):
+        from email.message import Message
+
+        class Response:
+            def __init__(self):
+                self.headers=Message();self.headers['Content-Type']='image/jpeg'
+            def __enter__(self):return self
+            def __exit__(self,*_):return False
+            def read(self,limit=-1):return (b'\xff\xd8\xff'+b'still')[:limit]
+
+        class HTTP:
+            def __init__(self,fail):self.fail=fail;self.calls=0
+            def open(self,*args,**kwargs):
+                self.calls+=1
+                if self.fail:raise ProviderError('UPSTREAM_UNAVAILABLE','暂时不可用')
+                return Response()
+
+        scope=('tv','77',2,1)
+        source='https://image.tmdb.org/t/p/w780/still.jpg'
+        http=HTTP(True)
+        self.catalog.artwork_cache.http=http
+        with self.assertRaises(ProviderError):
+            self.catalog.artwork_cache.put('tv:77:s2:e1','episode',source)
+        key='episode:tv:77:s2:e1'
+        failure=self.store.one('SELECT next_retry FROM artwork_cache WHERE cache_key=?',(key,))
+        self.assertIsNotNone(failure)
+        self.assertEqual(http.calls,1)
+
+        self.catalog.close()
+        self.catalog=Catalog(self.store,Config(root=self.root,data=self.root/'state'),http=http)
+        self.catalog.pending_refresh=lambda _key,handler:handler()
+        self.assertFalse(self.catalog.queue_episode_artwork(scope,source))
+        self.assertEqual(http.calls,1)
+
+        http.fail=False
+        with mock.patch('mikan115.artwork_cache.time.time',return_value=failure['next_retry']+1):
+            self.assertTrue(self.catalog.queue_episode_artwork(scope,source))
+        self.assertEqual(http.calls,2)
+        self.assertTrue(self.catalog.artwork_cache.get('tv:77:s2:e1','episode'))
 
     def test_episode_page_exposes_missing_rows_and_stays_within_known_total(self):
         self.catalog.local_work=lambda _ : {**self.work,'episodes':[{'episode_number':1,'season_number':2}]}

@@ -3,6 +3,7 @@ import hashlib
 import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest import mock
 import socket
@@ -516,6 +517,180 @@ class ArtworkCacheTests(unittest.TestCase):
         self.assertEqual(do_open.call_count, 1)
         response.close.assert_called_once()
         response.read.assert_not_called()
+
+    def test_clear_discards_inflight_success_and_failure_without_waiting_for_network(self):
+        url = "https://image.tmdb.org/t/p/w500/inflight.jpg"
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                entered, release = threading.Event(), threading.Event()
+
+                def open_source(*args, **kwargs):
+                    entered.set()
+                    if not release.wait(5):
+                        raise AssertionError("fixture did not release network")
+                    if fail:
+                        raise ProviderError("UPSTREAM_UNAVAILABLE", "fixture failure")
+                    return _Response(self.http.body)
+
+                with mock.patch.object(self.http, "open", side_effect=open_source):
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        fetch = pool.submit(self.cache.put, "tv:77:s2", "poster", url, verified_textless=True)
+                        try:
+                            self.assertTrue(entered.wait(3))
+                            # A separate future makes a lock-across-network
+                            # regression fail deterministically instead of hang.
+                            pool.submit(self.cache.clear, "poster").result(timeout=3)
+                        finally:
+                            release.set()
+                        if fail:
+                            with self.assertRaises(ProviderError):
+                                fetch.result(timeout=3)
+                        else:
+                            self.assertIsNone(fetch.result(timeout=3))
+                self.assertIsNone(self.store.one("SELECT 1 FROM artwork_cache WHERE kind='poster'"))
+                self.assertEqual(list(self.cache.root.glob("*.jpg")), [])
+                self.assertEqual(self.cache.stats()["poster"]["items"], 0)
+
+    def test_clear_invalidates_queued_work_before_reuse_and_allows_a_new_queue(self):
+        url = "https://image.tmdb.org/t/p/w500/queued.jpg"
+        self.cache.store_candidate("tv:77:s2", "backdrop", url)
+        with mock.patch.object(self.cache._workers, "submit") as submit:
+            self.assertEqual(self.cache.candidate_url("tv:77:s2", "poster", url), "")
+            old_job = submit.call_args.args
+            self.cache.clear("poster")
+            self.assertEqual(self.cache.candidate_url("tv:77:s2", "poster", url), "")
+            new_job = submit.call_args.args
+            self.assertEqual(submit.call_count, 2)
+        old_job[0](*old_job[1:])
+        self.assertIsNone(self.store.one("SELECT 1 FROM artwork_cache WHERE kind='poster'"))
+        self.assertEqual(len(self.http.urls), 1)
+        # Finishing the old generation must not remove the new queue token.
+        with mock.patch.object(self.cache._workers, "submit") as submit:
+            self.cache.candidate_url("tv:77:s2", "poster", url)
+            submit.assert_not_called()
+        new_job[0](*new_job[1:])
+        self.assertEqual(self.cache.stats()["poster"]["items"], 1)
+        self.assertEqual(len(self.http.urls), 1)
+
+    def test_approved_selection_rewarms_exact_source_after_clear_and_restart(self):
+        approved_url = "https://image.tmdb.org/t/p/w500/approved-selection.jpg"
+        other_url = "https://image.tmdb.org/t/p/w500/unapproved-selection.jpg"
+        candidate = self.cache.register_candidate("tv:77:s2", "poster", approved_url)
+        self.cache.approve_candidate_id(candidate["candidate_id"])
+        self.cache.register_candidate("tv:77:s2", "poster", other_url)
+        self.cache.clear("poster")
+        self.cache.close()
+        self.cache = ArtworkCache(self.store, http=self.http, max_bytes=100)
+        with mock.patch.object(self.cache._workers, "submit") as submit:
+            self.assertIsNone(self.cache.get("tv:77:s3", "poster"))
+            self.assertIsNone(self.cache.get("tv:77:s2", "backdrop"))
+            submit.assert_not_called()
+            self.assertIsNone(self.cache.get("tv:77:s2", "poster"))
+            self.assertIsNone(self.cache.get("tv:77:s2", "poster"))
+            submit.assert_called_once()
+            job = submit.call_args.args
+            self.assertEqual(self.http.urls, [approved_url])
+        job[0](*job[1:])
+        restored = self.cache.get("tv:77:s2", "poster")
+        self.assertEqual(restored["source_url"], approved_url)
+        self.assertEqual(restored["verified_textless"], 1)
+        self.assertEqual(self.http.urls, [approved_url, approved_url])
+
+    def test_approved_selection_rewarms_after_lru_eviction(self):
+        approved_url = "https://image.tmdb.org/t/p/w500/approved-lru.jpg"
+        self.cache.budgets["poster"] = 30
+        previous = self.cache.put("tv:77:s2", "poster", approved_url, verified_textless=True)
+        self.http.body = b"\xff\xd8\xff" + b"b" * 20
+        self.cache.store_candidate("tv:77:s3", "poster", "https://image.tmdb.org/t/p/w500/new-lru.jpg")
+        self.assertIsNone(self.cache.open_binary(previous["cache_key"]))
+        self.http.body = b"\xff\xd8\xff" + b"a" * 20
+        with mock.patch.object(self.cache._workers, "submit") as submit:
+            self.assertIsNone(self.cache.get("tv:77:s2", "poster"))
+            submit.assert_called_once()
+            job = submit.call_args.args
+        job[0](*job[1:])
+        restored = self.cache.get("tv:77:s2", "poster")
+        self.assertEqual((restored["source_url"], restored["verified_textless"]), (approved_url, 1))
+        self.assertLessEqual(self.cache.stats()["poster"]["bytes"], 30)
+
+    def test_retry_due_persists_exact_scope_kind_source_and_boundary(self):
+        url = "https://image.tmdb.org/t/p/w500/cooldown.jpg"
+        for kind, scope in (("poster", "tv:77:s2"), ("episode", "tv:77:s2:e3")):
+            key = self.cache.key(scope, kind) if kind == "episode" else self.cache._candidate_key(scope, kind, url)
+            with mock.patch("mikan115.artwork_cache.time.time", return_value=1000):
+                self.cache._failure(key, kind, url, "UPSTREAM_UNAVAILABLE")
+        self.cache.close()
+        self.cache = ArtworkCache(self.store, http=self.http, max_bytes=100)
+        for kind, scope in (("poster", "tv:77:s2"), ("episode", "tv:77:s2:e3")):
+            with self.subTest(kind=kind):
+                self.assertFalse(self.cache.retry_due(scope, kind, url, now=1899))
+                self.assertTrue(self.cache.retry_due(scope, kind, url, now=1900))
+                self.assertTrue(self.cache.retry_due(scope, kind, url, now=1901))
+                self.assertTrue(self.cache.retry_due(scope + (":e4" if kind == "poster" else "0"), kind, url, now=1001))
+                self.assertTrue(self.cache.retry_due(scope, kind, url.replace("cooldown", "different"), now=1001))
+                self.assertFalse(self.cache.retry_due(scope, kind, "https://example.com/a.jpg", now=1001))
+        self.assertTrue(self.cache.retry_due("tv:77:s2", "backdrop", url, now=1001))
+
+    def test_external_queue_ticket_is_invalidated_only_for_cleared_kind(self):
+        url = "https://image.tmdb.org/t/p/w780/deferred.jpg"
+        old = self.cache.generation("episode")
+        poster = self.cache.generation("poster")
+        self.cache.clear("episode")
+        self.assertEqual(self.cache.generation("poster"), poster)
+        self.assertNotEqual(self.cache.generation("episode"), old)
+        self.assertIsNone(self.cache.put("tv:77:s2:e1", "episode", url, generation=old))
+        self.assertEqual(self.http.urls, [])
+        self.assertIsNotNone(self.cache.put("tv:77:s2:e1", "episode", url, generation=self.cache.generation("episode")))
+
+    def test_retry_due_tracks_failed_new_source_while_retaining_old_bytes_after_restart(self):
+        old_url = "https://image.tmdb.org/t/p/w780/old-still.jpg"
+        new_url = "https://image.tmdb.org/t/p/w780/new-still.jpg"
+        previous = self.cache.put("tv:77:s2:e1", "episode", old_url)
+        with mock.patch.object(self.http, "open", side_effect=ProviderError("UPSTREAM_UNAVAILABLE", "fixture failure")), \
+             mock.patch("mikan115.artwork_cache.time.time", return_value=1000):
+            with self.assertRaises(ProviderError):
+                self.cache.put("tv:77:s2:e1", "episode", new_url)
+        self.cache.close()
+        self.cache = ArtworkCache(self.store, http=self.http, max_bytes=100)
+        retained = self.cache.get("tv:77:s2:e1", "episode")
+        self.assertEqual((retained["source_url"], retained["sha256"]), (old_url, previous["sha256"]))
+        self.assertFalse(self.cache.retry_due("tv:77:s2:e1", "episode", new_url, now=1001))
+        self.assertTrue(self.cache.retry_due("tv:77:s2:e1", "episode", old_url, now=1001))
+        self.assertTrue(self.cache.retry_due("tv:77:s2:e1", "episode", new_url, now=1900))
+        self.cache.put("tv:77:s2:e1", "episode", new_url)
+        self.assertTrue(self.cache.retry_due("tv:77:s2:e1", "episode", new_url, now=1001))
+
+    def test_upgrade_preserves_review_and_existing_retry_metadata(self):
+        url = "https://image.tmdb.org/t/p/w500/upgrade.jpg"
+        self.cache.put("tv:77:s2", "poster", url, verified_textless=True)
+        with mock.patch("mikan115.artwork_cache.time.time", return_value=1000):
+            self.cache._failure("episode:tv:77:s2:e1", "episode", url, "UPSTREAM_UNAVAILABLE")
+        self.cache.close()
+        with self.store.transaction() as connection:
+            connection.execute("DROP TABLE artwork_approved")
+            connection.execute("DROP TABLE artwork_retries")
+        self.cache = ArtworkCache(self.store, http=self.http, max_bytes=100)
+        self.assertFalse(self.cache.retry_due("tv:77:s2:e1", "episode", url, now=1001))
+        self.cache.clear("poster")
+        with mock.patch.object(self.cache._workers, "submit") as submit:
+            self.assertIsNone(self.cache.get("tv:77:s2", "poster"))
+            submit.assert_called_once()
+            job = submit.call_args.args
+        job[0](*job[1:])
+        self.assertEqual(self.cache.get("tv:77:s2", "poster")["source_url"], url)
+
+    def test_queued_rewarm_cannot_replace_a_newer_approved_selection(self):
+        old_url = "https://image.tmdb.org/t/p/w500/old-approved.jpg"
+        new_url = "https://image.tmdb.org/t/p/w500/new-approved.jpg"
+        self.cache.put("tv:77:s2", "poster", old_url, verified_textless=True)
+        self.cache.clear("poster")
+        with mock.patch.object(self.cache._workers, "submit") as submit:
+            self.assertIsNone(self.cache.get("tv:77:s2", "poster"))
+            old_job = submit.call_args.args
+        self.cache.put("tv:77:s2", "poster", new_url, verified_textless=True)
+        old_job[0](*old_job[1:])
+        self.assertEqual(self.http.urls, [old_url, new_url])
+        self.assertEqual(self.cache.get("tv:77:s2", "poster")["source_url"], new_url)
 
 
 if __name__ == "__main__": unittest.main()

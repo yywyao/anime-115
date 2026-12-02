@@ -317,6 +317,33 @@ class ClosedLoop(Harness):
             self.assertEqual(status,410,path)
         self.assertEqual(self.state.submit_count,0)
 
+    def test_artwork_candidate_approval_returns_a_json_safe_cache_projection(self):
+        from email.message import Message
+
+        class ImageResponse:
+            def __init__(self):
+                self.headers=Message();self.headers['Content-Type']='image/jpeg'
+            def __enter__(self):return self
+            def __exit__(self,*_):return False
+            def read(self,limit=-1):return (b'\xff\xd8\xff'+b'image')[:limit]
+
+        class ImageHTTP:
+            def open(self,*args,**kwargs):return ImageResponse()
+
+        cache=self.catalog.artwork_cache
+        cache.http=ImageHTTP()
+        candidate=cache.register_candidate('tv:77:s2','poster',
+            'https://image.tmdb.org/t/p/w500/approved.jpg')
+
+        status,data,_=self.request('POST','/api/artwork/candidates/approve',
+                                   {'candidate_id':candidate['candidate_id']})
+
+        self.assertEqual(status,200,data)
+        self.assertEqual(data['cache_key'],'poster:tv:77:s2')
+        self.assertEqual(data['state'],'ready')
+        self.assertNotIn('path',data)
+        self.assertTrue(cache.open_binary(data['cache_key']))
+
     def test_local_password_change_revokes_all_sessions(self):
         status,data,_=self.request('POST','/api/auth/password/change',{'old_password':'artificial-password-123','new_password':'new-artificial-password'})
         self.assertEqual(status,200,data)

@@ -1111,10 +1111,11 @@ class Catalog:
         work=self.local_work(ident)
         scope=self._artwork_scope_string(self.tmdb_scope(work or {}))
         if not scope:raise AppError('ARTWORK_MAPPING_REQUIRED','作品没有已确认的 TMDB 关联',409)
-        return self.artwork_cache.approve_candidate(scope,kind,source_url=source_url)
+        return self.artwork_cache.public_entry(
+            self.artwork_cache.approve_candidate(scope,kind,source_url=source_url))
 
     def approve_artwork_candidate_id(self,candidate_id):
-        return self.artwork_cache.approve_candidate_id(candidate_id)
+        return self.artwork_cache.public_entry(self.artwork_cache.approve_candidate_id(candidate_id))
 
     def artwork_cache_entry(self,cache_key):
         """Route-safe JSON projection for an exact cache key."""
@@ -1163,13 +1164,17 @@ class Catalog:
     @staticmethod
     def series_artwork_matches(scope,work,public,exact):
         if scope[0]=='movie':return True
-        if scope[2:]!=(1,None):return False
-        seasons={number for number in (
-            *(work.get('known_seasons') or []),*(exact.get('known_seasons') or []),
-            *(row.get('season_number') for row in public.get('seasons') or [] if isinstance(row,dict)),
-        ) if type(number) is int and number>0}
-        count=public.get('number_of_seasons')
-        return seasons.issubset({1}) and (count==1 or (count is None and seasons=={1}))
+        if scope[0]!='tv' or scope[3] is not None or work.get('tmdb_link_conflict'):return False
+        mapping=work.get('tmdb_mapping') or {}
+        if mapping.get('status') not in {None,'linked','episode_scope'}:return False
+        identity=str(scope[1])
+        associated={str(value) for value in (
+            work.get('tmdb_id'),(work.get('provider_ids') or {}).get('tmdb'),mapping.get('id')
+        ) if value is not None}
+        # TMDB series artwork is scoped to this exact, uniquely linked show. It is
+        # safe for each mapped season; season-specific assets still use only the
+        # requested season's exact cache and public season record below.
+        return associated=={identity}
 
     def browse_backdrop_candidates(self,work,artwork_cache=None):
         scope=self.tmdb_scope(work)
@@ -1194,8 +1199,9 @@ class Catalog:
             candidates.extend(row.get('backdrop_url') or row.get('backdrop_path') for row in season_rows
                               if row.get('season_number')==season)
         if allowed_series:
-            candidates.append(work.get('backdrop_url'))
-            candidates.extend((work.get('detail_artwork') or {}).get('backdrops') or [])
+            if public.get('number_of_seasons')==1:
+                candidates.append(work.get('backdrop_url'))
+                candidates.extend((work.get('detail_artwork') or {}).get('backdrops') or [])
             candidates.extend(series_normal)
         poster=normalize(work.get('poster_url'))
         return list(dict.fromkeys(url for value in candidates if (url:=normalize(value)) and url not in blocked and url!=poster))
@@ -1325,7 +1331,8 @@ class Catalog:
                 candidates.extend(row.get('poster_url') or row.get('poster_path') for row in season_rows
                                   if row.get('season_number')==season)
             if allowed_series:
-                candidates.extend([public.get('poster_url'),public.get('poster_path'),work.get('poster_url')])
+                candidates.extend([public.get('poster_url'),public.get('poster_path')])
+                if public.get('number_of_seasons')==1:candidates.append(work.get('poster_url'))
             backdrop=Metadata.artwork_url(work.get('backdrop_url'),'w500')
             tmdb_urls=list(dict.fromkeys(url for value in candidates
                                         if (url:=Metadata.artwork_url(value,'w500')) and url!=backdrop))
@@ -1528,12 +1535,14 @@ class Catalog:
             return False
         cache_scope=self._artwork_scope_string(scope)
         key='artwork:episode:'+cache_scope
-        if self.artwork_cache.get(cache_scope,'episode'):
+        cache=self.artwork_cache
+        if cache.get(cache_scope,'episode'):
             return False
-        safe=self.artwork_cache.allowed_url(source_url)
-        if not safe:
+        safe=cache.allowed_url(source_url)
+        if not safe or not cache.retry_due(cache_scope,'episode',safe):
             return False
-        return self.pending_refresh(key,lambda:self.artwork_cache.put(cache_scope,'episode',safe))
+        generation=cache.generation('episode')
+        return self.pending_refresh(key,lambda:cache.put(cache_scope,'episode',safe,generation=generation))
 
     def episode_artwork_projection(self,work,episodes):
         """Return cached local still URLs while retaining exact remote fallback.
