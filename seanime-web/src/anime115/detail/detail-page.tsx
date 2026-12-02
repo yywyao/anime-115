@@ -67,7 +67,7 @@ function Cover({ work }: { work: Work }) {
 function VoiceActors({ actors }: { actors?: Character['voice_actors'] }) {
   if (!actors?.length) return null
   return <div className="mt-1 space-y-1">{actors.map((actor, index) => <div key={String(actor.id || actor.name) + index} className="flex items-center gap-1.5 text-xs text-[--muted]">
-    <span className="relative size-7 shrink-0 overflow-hidden rounded-full bg-[--muted]/10"><ArtworkImage data-voice-actor-image candidates={[actor.profile_candidates, actor.profile_url]} fallback alt="" fill className="object-cover" /></span>
+    <span className="relative size-7 shrink-0 overflow-hidden rounded-full bg-[--muted]/10"><ArtworkImage data-voice-actor-image candidates={[actor.profile_candidates, actor.profile_url]} fallback alt="" fill loading="lazy" className="object-cover" /></span>
     <span className="min-w-0">配音 {actor.name}</span>
   </div>)}</div>
 }
@@ -356,7 +356,7 @@ export function DetailPage({ id, go, user }: Props) {
       </div>
       {!!people.length && <div className="pt-8 space-y-3"><h3>演职员</h3><div className="grid grid-cols-3 sm:grid-cols-5 lg:grid-cols-8 gap-4">
         {people.map((person, index) => <div key={String(person.id || person.name) + index} className="min-w-0">
-          <div className="relative w-full aspect-[6/8] overflow-hidden rounded-[--radius-md] bg-[--muted]/10"><ArtworkImage candidates={[person.profile_candidates, person.profile_url]} fallback alt="" fill className="object-cover" /></div>
+          <div className="relative w-full aspect-[6/8] overflow-hidden rounded-[--radius-md] bg-[--muted]/10"><ArtworkImage candidates={[person.profile_candidates, person.profile_url]} fallback alt="" fill loading="lazy" className="object-cover" /></div>
           {person.id ? <SeaLink href={'/person/' + person.id} className="line-clamp-2">{person.name}</SeaLink> : <span className="line-clamp-2">{person.name}</span>}
           {person.character && <small className="block line-clamp-2 text-[--muted]">{person.character}</small>}
           {person.job && <small className="block text-[--muted]">{person.job}</small>}
@@ -365,7 +365,7 @@ export function DetailPage({ id, go, user }: Props) {
       </div></div>}
       {!!characters.length && <div className="pt-8 space-y-3"><div className="flex items-center justify-between gap-3"><h3>角色</h3>{characters.length > 12 && <Button size="sm" intent="gray-basic" onClick={() => setShowAllCharacters(value => !value)}>{showAllCharacters ? '收起' : `展开全部（${characters.length}）`}</Button>}</div><div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-4">
         {visibleCharacters.map((character, index) => <div key={String(character.id || character.name) + index} className="min-w-0">
-          <div className="relative w-full aspect-square overflow-hidden rounded-[--radius-md] bg-[--muted]/10"><ArtworkImage data-character-image candidates={[character.profile_candidates, character.profile_url]} fallback alt="" fill className="object-cover object-top" /></div>
+          <div className="relative w-full aspect-square overflow-hidden rounded-[--radius-md] bg-[--muted]/10"><ArtworkImage data-character-image candidates={[character.profile_candidates, character.profile_url]} fallback alt="" fill loading="lazy" className="object-cover object-top" /></div>
           <span className="block line-clamp-2">{character.name}</span>
           {character.role && <small className="block text-[--muted]">{character.role}</small>}
           <VoiceActors actors={character.voice_actors} />

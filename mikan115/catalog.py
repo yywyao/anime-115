@@ -1166,7 +1166,10 @@ class Catalog:
         if scope[0]=='movie':return True
         if scope[0]!='tv' or scope[3] is not None or work.get('tmdb_link_conflict'):return False
         mapping=work.get('tmdb_mapping') or {}
-        if mapping.get('status') not in {None,'linked','episode_scope'}:return False
+        # Series-level artwork is safe only after the work-to-series identity
+        # was explicitly linked.  A raw provider ID or an episode-only mapping
+        # does not establish that shared imagery belongs to this work.
+        if mapping.get('status') not in {'linked','episode_scope'}:return False
         identity=str(scope[1])
         associated={str(value) for value in (
             work.get('tmdb_id'),(work.get('provider_ids') or {}).get('tmdb'),mapping.get('id')

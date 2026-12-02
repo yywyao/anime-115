@@ -1,13 +1,18 @@
+import datetime
 import json
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest import mock
+from zoneinfo import ZoneInfo
 
 from mikan115.catalog import Catalog
 from mikan115.config import Config
 from mikan115.errors import AppError,ProviderError
 from mikan115.store import Store
+
+_REAL_DATETIME = datetime.datetime
 
 
 class FrontendAndCatalog(unittest.TestCase):
@@ -138,8 +143,10 @@ class FrontendAndCatalog(unittest.TestCase):
                 'episodes':[{'season_number':2,'episode_number':1,'air_date':'2026-11-20'},
                             {'season_number':2,'episode_number':2,'air_date':'2026-12-02'}]}
             catalog.public_bangumi_data=lambda *args: {'collection':{'collect':99}}
-            facts=catalog.browse_facts({'provider_ids':{'bangumi':'100'},'status':'NOT_YET_RELEASED',
-                                        'air_date':'2026-11-01'})
+            with mock.patch('mikan115.catalog.datetime.datetime') as clock:
+                clock.now.return_value=_REAL_DATETIME(2026,12,1,tzinfo=ZoneInfo('Asia/Tokyo'))
+                facts=catalog.browse_facts({'provider_ids':{'bangumi':'100'},'status':'NOT_YET_RELEASED',
+                                            'air_date':'2026-11-01'})
             self.assertEqual(facts['aired_episodes'],1)
             self.assertEqual(facts['total_episodes'],12)
             self.assertEqual(facts['latest_air_date'],'2026-11-20')
