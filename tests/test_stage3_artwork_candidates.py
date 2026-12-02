@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -40,10 +41,8 @@ class CandidateProjection(unittest.TestCase):
                                               'poster_url':'https://image.tmdb.org/t/p/w500/series-ja.jpg'})
         self.assertEqual(value['poster_candidates'],[
             'https://image.tmdb.org/t/p/w500/textless.jpg',
-            'https://image.tmdb.org/t/p/w500/series-textless.jpg',
             'https://image.tmdb.org/t/p/w500/japanese.jpg',
             'https://image.tmdb.org/t/p/w500/gallery-ja.jpg',
-            'https://image.tmdb.org/t/p/w500/series-ja.jpg',
             'https://image.tmdb.org/t/p/w500/season.jpg',
         ])
         self.assertNotIn(cover,value['poster_candidates'])
@@ -95,7 +94,7 @@ class CandidateProjection(unittest.TestCase):
         ])
         self.assertEqual(self.catalog.browse_backdrop_candidates({**first,'tmdb_link_conflict':True}),[])
 
-    def test_multi_season_backdrop_keeps_series_art_but_never_borrows_another_season(self):
+    def test_multi_season_backdrop_uses_only_exact_art_for_the_sequel(self):
         self.catalog.public_tmdb_data('tv','77')
         self.catalog._public_tmdb={('tv','77'):{'number_of_seasons':2,'backdrop_path':'/series.jpg',
             'seasons':[{'season_number':1,'backdrop_path':'/season-one.jpg'},
@@ -105,16 +104,13 @@ class CandidateProjection(unittest.TestCase):
         self.store.cache_set('tmdb:v3:tv:77:2',{'season_artwork':{'backdrops':['/two-gallery.jpg']}})
         work={**self.work,'backdrop_url':'/series.jpg','detail_artwork':{'backdrops':['/series-gallery.jpg']}}
         expected_two=['https://image.tmdb.org/t/p/w1280/two-gallery.jpg',
-                      'https://image.tmdb.org/t/p/w1280/series-gallery.jpg',
-                      'https://image.tmdb.org/t/p/w1280/season-two.jpg',
-                      'https://image.tmdb.org/t/p/w1280/normal.jpg',
-                      'https://image.tmdb.org/t/p/w1280/series.jpg']
+                      'https://image.tmdb.org/t/p/w1280/season-two.jpg']
         self.assertEqual(self.catalog.browse_backdrop_candidates(work),expected_two)
         self.assertEqual(self.catalog.detail_artwork(work)['detail_artwork']['backdrops'],expected_two)
         first={**work,'tmdb_season':1,'tmdb_mapping':{**work['tmdb_mapping'],'season':1}}
         expected_one=['https://image.tmdb.org/t/p/w1280/one-gallery.jpg',
-                      'https://image.tmdb.org/t/p/w1280/series-gallery.jpg',
                       'https://image.tmdb.org/t/p/w1280/season-one.jpg',
+                      'https://image.tmdb.org/t/p/w1280/series-gallery.jpg',
                       'https://image.tmdb.org/t/p/w1280/normal.jpg',
                       'https://image.tmdb.org/t/p/w1280/series.jpg']
         self.assertEqual(self.catalog.browse_backdrop_candidates(first),expected_one)
@@ -127,6 +123,47 @@ class CandidateProjection(unittest.TestCase):
         special={**work,'tmdb_mapping':{**work['tmdb_mapping'],'status':'episode_scope','episode':1}}
         self.assertEqual(self.catalog.browse_backdrop_candidates(special),[])
         self.assertEqual(self.catalog.home_presentation(special)['poster_candidates'],[])
+
+    def test_legacy_review_of_series_art_does_not_apply_to_sequel(self):
+        self.catalog.public_tmdb_data('tv','77')
+        self.catalog._public_tmdb={('tv','77'):{'poster_path':'/first.jpg'}}
+        previous={'cache_key':'poster:tv:77:s2','verified_textless':True,
+                  'source_url':'https://image.tmdb.org/t/p/original/first.jpg'}
+        with mock.patch.object(self.catalog.artwork_cache,'get',return_value=previous):
+            value=self.catalog.textless_artwork(self.work,'poster')
+        self.assertFalse(value['verified'])
+        self.assertEqual(value['url'],'')
+
+    def test_public_subject_refresh_shares_one_slot(self):
+        self.catalog.public_overview.should_refresh=lambda *args,**kwargs:True
+        with mock.patch.object(self.catalog,'pending_refresh',return_value=True) as pending:
+            self.catalog.queue_public_presentation('100',need_overview=True,need_poster=False)
+            self.catalog.queue_public_detail('100')
+        self.assertEqual([entry.args[0] for entry in pending.call_args_list],
+                         ['bangumi:subject:100','bangumi:subject:100'])
+
+    def test_public_subject_waits_in_backlog_and_runs_once(self):
+        release=threading.Event()
+        finished=threading.Event()
+        try:
+            for index in range(4):
+                self.assertTrue(self.catalog.background('busy:'+str(index),lambda:release.wait(3)))
+            self.catalog.public_overview.refresh_detail=lambda _:finished.set()
+            self.assertTrue(self.catalog.queue_public_detail('100'))
+            self.assertTrue(self.catalog.queue_public_detail('100'))
+            self.assertEqual(list(self.catalog._subject_backlog),['bangumi:subject:100'])
+            self.assertFalse(finished.is_set())
+        finally:
+            release.set()
+        self.assertTrue(finished.wait(3))
+        self.assertFalse(self.catalog._subject_backlog)
+
+    def test_mismatched_persisted_season_metadata_cannot_supply_artwork(self):
+        self.store.cache_set('tmdb:v3:tv:77:2',{'tmdb_id':77,'defaultSeason':1,
+            'poster_url':'/wrong-poster.jpg','backdrop_url':'/wrong-backdrop.jpg'},60)
+        self.assertNotIn('https://image.tmdb.org/t/p/w500/wrong-poster.jpg',
+                         self.catalog.home_presentation(self.work)['poster_candidates'])
+        self.assertEqual(self.catalog.browse_backdrop_candidates(self.work),[])
 
     def test_admin_cannot_discover_a_backdrop_from_an_unscoped_work_field(self):
         self.catalog.local_work=lambda _:{**self.work,'backdrop_url':'/unscoped.jpg'}

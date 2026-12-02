@@ -20,9 +20,10 @@ STATUS_ALIASES = {
 SEASON_ALIASES = {
     'spring': '春', 'summer': '夏', 'autumn': '秋', 'fall': '秋', 'winter': '冬',
 }
+NON_ALPHANUMERIC = re.compile(r'[\W_]+')
 
 def normalize(value):
-    return ''.join(c for c in unicodedata.normalize('NFKC',str(value)).casefold() if c.isalnum())
+    return NON_ALPHANUMERIC.sub('', unicodedata.normalize('NFKC', str(value)).casefold())
 
 def strings(value):
     if isinstance(value,str):yield value

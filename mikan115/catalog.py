@@ -34,6 +34,7 @@ class Catalog:
         self.metadata=metadata or Metadata(store)
         self.public_overview=PublicOverview(store,http)
         self._lock=threading.RLock();self._inflight={};self._fail_until={};self._closed=False
+        self._subject_backlog={}
         self._search_index=None;self._updater=None;self._update_stop=threading.Event();self._references=None
         self._public_tmdb=None;self._public_bangumi=None;self._original_titles={};self._live_titles=None
         self._public_logos=None;self._public_season_posters=None
@@ -63,7 +64,9 @@ class Catalog:
         self._closed=True;self._update_stop.set()
         if self._updater:self._updater.join(timeout=40)
         if self._presentation_updater:self._presentation_updater.join(timeout=9)
-        with self._lock:threads=list(self._inflight.values())
+        with self._lock:
+            self._subject_backlog.clear()
+            threads=list(self._inflight.values())
         for thread in threads:thread.join(timeout=9)
         if self._artwork_cache is not None:self._artwork_cache.close()
 
@@ -75,15 +78,22 @@ class Catalog:
                 except Exception:
                     with self._lock:self._fail_until[key]=time.time()+30
                 finally:
-                    with self._lock:self._inflight.pop(key,None)
+                    with self._lock:
+                        self._inflight.pop(key,None)
+                        while not self._closed and self._subject_backlog:
+                            next_key=next(iter(self._subject_backlog))
+                            if self.background(next_key,self._subject_backlog.pop(next_key)):break
             thread=threading.Thread(target=run,name='catalog-refresh',daemon=True)
             self._inflight[key]=thread;thread.start();return True
 
-    def pending_refresh(self,key,callback):
-        if self.background(key,callback):return True
+    def pending_refresh(self,key,callback,*,queue_subject=False):
         with self._lock:
-            return key in self._inflight or (not self._closed and len(self._inflight)>=4
-                                            and self._fail_until.get(key,0)<=time.time())
+            if key in self._subject_backlog or self.background(key,callback) or key in self._inflight:return True
+            busy=not self._closed and len(self._inflight)>=4 and self._fail_until.get(key,0)<=time.time()
+            if not busy or not queue_subject:return busy
+            if len(self._subject_backlog)>=64:return False
+            self._subject_backlog[key]=callback
+            return True
 
     def seed_query(self,sql,args=()):
         if not self.seed.exists():return []
@@ -470,7 +480,8 @@ class Catalog:
             season=target['season']
             if season not in seasons:
                 cache_scope=('tv',scope[1],season,None)
-                cached=self.store.cache_get(self.tmdb_cache_key('tmdb:v3',cache_scope),stale=True) or {}
+                cached=self.matching_tmdb_metadata(cache_scope,self.store.cache_get(
+                    self.tmdb_cache_key('tmdb:v3',cache_scope),stale=True)) or {}
                 seasons[season]=self.detail_episodes(cached.get('episodes') or [],season)
                 if not seasons[season] and indexed['verified'] and len(requests)<2 and self.metadata.status()['tmdb_configured']:
                     requests.add(season);self.queue_tmdb_title(cache_scope,cached)
@@ -593,7 +604,7 @@ class Catalog:
                 rows.append(normalized)
         if not rows:raise ProviderError('TMDB_EPISODES_EMPTY','TMDB 未返回该季度剧集')
         key=self.tmdb_cache_key('tmdb:v3',scope)
-        old=self.store.cache_get(key,stale=True) or {}
+        old=self.matching_tmdb_metadata(scope,self.store.cache_get(key,stale=True)) or {}
         merged={**old,**result,'tmdb_id':int(tmdb_id),'defaultSeason':selected,
                 'episodes':rows,'season_episode_count':result.get('season_episode_count') or len(rows)}
         self.store.cache_set(key,merged,86400 if any(row.get('still_url') for row in rows) else 1800)
@@ -1030,6 +1041,16 @@ class Catalog:
     def browse_artwork_key(scope):
         return f'tmdb:artwork:v1:{scope[0]}:{scope[1]}'
 
+    @staticmethod
+    def matching_tmdb_metadata(scope, value):
+        if not isinstance(value,dict):return None
+        _,ident,season,_=scope
+        recorded_id=value.get('tmdb_id')
+        recorded_season=value.get('defaultSeason')
+        if recorded_id is not None and str(recorded_id)!=ident:return None
+        if recorded_season is not None and str(recorded_season)!=str(season):return None
+        return value
+
     @property
     def artwork_cache(self):
         """Lazily open the bounded cache used by public image projections."""
@@ -1153,6 +1174,16 @@ class Catalog:
         if not scope:return {'url':'','cache_key':'','verified':False,'placeholder':True,'reason':'ARTWORK_MAPPING_REQUIRED'}
         cache_scope=self._artwork_scope_string(scope)
         row=self.artwork_cache.get(cache_scope,kind,touch=touch)
+        if row and scope[0]=='tv' and scope[2]!=1:
+            # Older builds allowed series artwork to be approved for a sequel.
+            public=self.public_tmdb_data(scope[0],scope[1])
+            size='w500' if kind=='poster' else 'w1280'
+            other_seasons=[season for season in public.get('seasons') or []
+                           if isinstance(season,dict) and season.get('season_number')!=scope[2]]
+            source=Metadata.artwork_url(row.get('source_url'),size)
+            if source and any(source==Metadata.artwork_url(item.get(kind+'_'+field),size)
+                              for item in [public,*other_seasons] for field in ('path','url')):
+                row=None
         if not row or not row.get('verified_textless'):
             return {'url':'','cache_key':self.artwork_cache.key(cache_scope,kind),
                     'verified':False,'placeholder':True,'reason':'ARTWORK_REVIEW_REQUIRED'}
@@ -1162,9 +1193,12 @@ class Catalog:
                 'mime_type':row.get('mime_type'),'size':row.get('size')}
 
     @staticmethod
-    def series_artwork_matches(scope,work,public,exact):
+    def series_artwork_matches(scope,work):
         if scope[0]=='movie':return True
         if scope[0]!='tv' or scope[3] is not None or work.get('tmdb_link_conflict'):return False
+        # The default series image often depicts season one. Subsequent seasons
+        # must have their own image or use the existing placeholder.
+        if scope[2]!=1:return False
         mapping=work.get('tmdb_mapping') or {}
         # Series-level artwork is safe only after the work-to-series identity
         # was explicitly linked.  A raw provider ID or an episode-only mapping
@@ -1174,9 +1208,6 @@ class Catalog:
         associated={str(value) for value in (
             work.get('tmdb_id'),(work.get('provider_ids') or {}).get('tmdb'),mapping.get('id')
         ) if value is not None}
-        # TMDB series artwork is scoped to this exact, uniquely linked show. It is
-        # safe for each mapped season; season-specific assets still use only the
-        # requested season's exact cache and public season record below.
         return associated=={identity}
 
     def browse_backdrop_candidates(self,work,artwork_cache=None):
@@ -1189,19 +1220,20 @@ class Catalog:
         normalize=lambda value:Metadata.artwork_url(value,'w1280')
         blocked={normalize(url) for url in (artwork.get('excluded_backdrops') or []) if normalize(url)}
         exact_key=self.tmdb_cache_key('tmdb:v3',scope)
-        exact=(self.store.cache_get(exact_key,stale=True) if artwork_cache is None else artwork_cache.get(exact_key)) or {}
+        exact=self.matching_tmdb_metadata(scope,self.store.cache_get(exact_key,stale=True)
+                                         if artwork_cache is None else artwork_cache.get(exact_key)) or {}
         series_textless=artwork.get('backdrops') or []
         series_normal=[*(artwork.get('normal_backdrops') or []),public.get('backdrop_url'),public.get('backdrop_path')]
-        allowed_series=self.series_artwork_matches(scope,work,public,exact)
+        allowed_series=self.series_artwork_matches(scope,work)
         season_artwork=exact.get('season_artwork') or {}
         season_rows=[row for row in public.get('seasons') or [] if isinstance(row,dict)]
-        candidates=[*(season_artwork.get('backdrops') or [])]
-        if allowed_series:candidates.extend(series_textless)
-        candidates.extend([*(season_artwork.get('normal_backdrops') or []),exact.get('backdrop_url'),exact.get('backdrop_path')])
+        candidates=[*(season_artwork.get('backdrops') or []),
+                    *(season_artwork.get('normal_backdrops') or []),exact.get('backdrop_url'),exact.get('backdrop_path')]
         if kind=='tv' and episode is None:
             candidates.extend(row.get('backdrop_url') or row.get('backdrop_path') for row in season_rows
                               if row.get('season_number')==season)
         if allowed_series:
+            candidates.extend(series_textless)
             if public.get('number_of_seasons')==1:
                 candidates.append(work.get('backdrop_url'))
                 candidates.extend((work.get('detail_artwork') or {}).get('backdrops') or [])
@@ -1212,8 +1244,7 @@ class Catalog:
     def browse_backdrop(self,work,artwork_cache=None):
         return next(iter(self.browse_backdrop_candidates(work,artwork_cache)),'')
 
-    def browse_presentations(self,works):
-        rows=list(works)
+    def browse_cache_values(self,rows):
         bids={self.browse_subject(row) for row in rows}-{''}
         scopes=[scope for row in rows if (scope:=self.tmdb_scope(row))]
         same_scope={self.browse_artwork_key(scope) for scope in scopes}
@@ -1223,7 +1254,12 @@ class Catalog:
               *(self.public_overview.facts_key(bid) for bid in bids),
               *(self.public_overview.detail_key(bid) for bid in bids),
               *(self.public_overview.episode_total_key(bid) for bid in bids)]
-        values=self.store.cache_many(keys,stale=True)
+        return self.store.cache_many(keys,stale=True)
+
+    def browse_presentations(self,works):
+        rows=list(works)
+        values=self.browse_cache_values(rows)
+        bids={self.browse_subject(row) for row in rows}-{''}
         missing_totals={bid for bid in bids if self.public_overview.episode_total_key(bid) not in values}
         legacy_totals={}
         if missing_totals:
@@ -1248,12 +1284,13 @@ class Catalog:
                 matches=[row for row in public.get('seasons') or [] if row.get('season_number')==season]
                 if len(matches)==1:overview=self.local_overview(matches[0])
                 if not overview and (kind=='movie' or season==1):overview=self.local_overview(public)
-        data=self.home_presentation(work,posters,cache_values=values,touch=False)
+        backdrops=self.browse_backdrop_candidates(work,values)
+        data=self.home_presentation(work,posters,cache_values=values,touch=False,backdrops=backdrops)
         facts=self.browse_facts(work,values)
         return {'id':work['id'],'title':data['homeTitle'],'title_zh':chinese(data['homeTitle']),
                 'homePoster':data['homePoster'],'homePosterFallback':data['homePosterFallback'],
                 **{key:data[key] for key in ('textlessPoster','textlessPosterState','textlessBackdrop','textlessBackdropState','poster_candidates','backdrop_candidates','logo_candidates')},
-                'backdrop_url':self.browse_backdrop(work,values),'overviewZh':overview,
+                'backdrop_url':next(iter(backdrops),''),'overviewZh':overview,
                 'ratings':self.catalogue_ratings(work),'status':facts.get('status',work.get('status')),'genres':work.get('genres'),
                 'bangumi_id':bid or None,
                 'air_date':work.get('air_date'),'air_weekday':work.get('air_weekday'),
@@ -1301,7 +1338,7 @@ class Catalog:
                 if candidate and candidate not in result:result.append(candidate)
         return result
 
-    def home_presentation(self,work,public_covers=None,cache_values=None,touch=True):
+    def home_presentation(self,work,public_covers=None,cache_values=None,touch=True,*,backdrops=None):
         title=self.home_title(work)
         scope=self.tmdb_scope(work)
         textless_poster=self.textless_artwork(work,'poster',touch=touch)
@@ -1316,17 +1353,16 @@ class Catalog:
             art_key=self.browse_artwork_key(scope)
             art=(self.store.cache_get(art_key,stale=True) if cache_values is None else cache_values.get(art_key)) or {}
             tmdb_key=self.tmdb_cache_key('tmdb:v3',scope)
-            exact=(self.store.cache_get(tmdb_key,stale=True) if cache_values is None else cache_values.get(tmdb_key)) or {}
-            allowed_series=self.series_artwork_matches(scope,work,public,exact)
+            exact=self.matching_tmdb_metadata(scope,self.store.cache_get(tmdb_key,stale=True)
+                                             if cache_values is None else cache_values.get(tmdb_key)) or {}
+            allowed_series=self.series_artwork_matches(scope,work)
             season_artwork=exact.get('season_artwork') or {}
             candidates=list(season_artwork.get('textless_posters') or [])
-            if allowed_series:candidates.extend(art.get('textless_posters') or [])
             if episode is None:
                 key=self.tmdb_cache_key('tmdb:poster-ja:v1',scope[:3])
                 with self._lock:cached=self._home_posters.get(key,('',0))[0]
                 candidates.extend([cached,self._public_posters.get(self.tmdb_cache_key('',scope[:3]).lstrip(':'))])
             candidates.extend(season_artwork.get('ja_posters') or [])
-            if allowed_series:candidates.extend(art.get('ja_posters') or [])
             candidates.extend([exact.get('poster_url'),exact.get('poster_path')])
             season_rows=[row for row in public.get('seasons') or [] if isinstance(row,dict)]
             if kind=='tv' and episode is None:
@@ -1334,6 +1370,8 @@ class Catalog:
                 candidates.extend(row.get('poster_url') or row.get('poster_path') for row in season_rows
                                   if row.get('season_number')==season)
             if allowed_series:
+                candidates.extend(art.get('textless_posters') or [])
+                candidates.extend(art.get('ja_posters') or [])
                 candidates.extend([public.get('poster_url'),public.get('poster_path')])
                 if public.get('number_of_seasons')==1:candidates.append(work.get('poster_url'))
             backdrop=Metadata.artwork_url(work.get('backdrop_url'),'w500')
@@ -1344,7 +1382,8 @@ class Catalog:
             *(self.image_candidates(self._artwork_scope_string(scope),'poster',tmdb_urls) if scope else []),
         ]))
         poster,backup=(candidates+['',''])[:2]
-        backdrops=list(dict.fromkeys(url for url in (textless_backdrop['url'],*self.browse_backdrop_candidates(work,cache_values)) if url))
+        if backdrops is None:backdrops=self.browse_backdrop_candidates(work,cache_values)
+        backdrops=list(dict.fromkeys(url for url in (textless_backdrop['url'],*backdrops) if url))
         logos=[]
         if scope:
             values=art.get('logos',[]) if art.get('logo_language')=='ja' else []
@@ -1409,11 +1448,11 @@ class Catalog:
                      if (value:=chinese(text,overview=True))),'')
 
     def queue_public_presentation(self,bid,*,need_overview,need_poster):
-        key='bangumi:presentation:'+bid
+        key='bangumi:subject:'+bid
         if self.public_overview.should_refresh(bid,need_overview=need_overview,need_poster=need_poster):
             return self.pending_refresh(key,lambda:self.public_overview.refresh(
-                bid,need_overview=need_overview,need_poster=need_poster))
-        with self._lock:return key in self._inflight
+                bid,need_overview=need_overview,need_poster=need_poster),queue_subject=True)
+        with self._lock:return key in self._inflight or key in self._subject_backlog
 
     def present_detail(self,work,*,include_episodes=True):
         out=self.detail_artwork(self.enrich(work))
@@ -1431,12 +1470,15 @@ class Catalog:
                         overview=self.local_overview(row) or overview
                         break
         bid=self.public_overview.valid_id((work.get('provider_ids') or {}).get('bangumi'))
-        if not overview and bid:
-            pending=self.queue_public_presentation(bid,need_overview=True,need_poster=False)
-            overview=chinese(self.public_overview.cached(bid),overview=True)
-            out['metadata_pending']=bool(out.get('metadata_pending') or pending)
-        out['overviewZh']=overview
         detail=self.detail_metadata(out,work,scope=scope,bangumi_id=bid,include_episodes=include_episodes)
+        pending=bool(detail.pop('metadata_pending',False))
+        if not overview and bid:
+            overview=chinese(self.public_overview.cached(bid),overview=True)
+            # A subject detail refresh fills the synopsis cache too.
+            if not overview and not pending:
+                pending=self.queue_public_presentation(bid,need_overview=True,need_poster=False)
+        out['overviewZh']=overview
+        out['metadata_pending']=bool(out.get('metadata_pending') or pending)
         out.update(detail)
         out.update(self.browse_facts(out))
         if not include_episodes:
@@ -1466,7 +1508,8 @@ class Catalog:
             if scope and scope[0]=='tv' and scope[3] is None:
                 # Prefer the exact season cache, including still paths, over
                 # a stale catalogue payload that may only contain titles.
-                cached_season=self.store.cache_get(self.tmdb_cache_key('tmdb:v3',scope),stale=True) or {}
+                cached_season=self.matching_tmdb_metadata(scope,self.store.cache_get(
+                    self.tmdb_cache_key('tmdb:v3',scope),stale=True)) or {}
                 if cached_season.get('episodes'):
                     rows=cached_season['episodes']
                 if self.metadata.status()['tmdb_configured']:
@@ -1504,12 +1547,9 @@ class Catalog:
                     result['relations']=self.detail_related(cached.get('relations') or [],'relation',namespace='bangumi')
                 exact_characters=self.bangumi_characters(cached.get('characters') or [])
                 if exact_characters:result['characters']=exact_characters
-                if self.public_overview.should_refresh_detail(bangumi_id):
-                    result['metadata_pending']=True
-                    self.queue_public_detail(bangumi_id)
-            elif self.public_overview.should_refresh_detail(bangumi_id):
-                result['metadata_pending']=True
-                self.queue_public_detail(bangumi_id)
+            if self.public_overview.should_refresh_detail(bangumi_id):
+                pending=self.queue_public_detail(bangumi_id)
+                result['metadata_pending']=bool(result.get('metadata_pending') or pending)
         return result
 
     @staticmethod
@@ -1731,8 +1771,8 @@ class Catalog:
         return {ident:next(iter(values.values())) for ident,values in matches.items() if len(values)==1}
 
     def queue_public_detail(self,bangumi_id):
-        key='bangumi:detail:'+str(bangumi_id)
-        return self.pending_refresh(key,lambda:self.public_overview.refresh_detail(bangumi_id))
+        key='bangumi:subject:'+str(bangumi_id)
+        return self.pending_refresh(key,lambda:self.public_overview.refresh_detail(bangumi_id),queue_subject=True)
 
     def decorate(self,item,*,known=None,lookup=True):
         bid=str(item.get('bangumiId') or item.get('mikan_id') or '')
@@ -1852,7 +1892,7 @@ class Catalog:
     def queue_tmdb_title(self,scope,cached=None):
         kind,ident,season,episode=scope
         key=self.tmdb_cache_key('tmdb:v3',scope)
-        fresh=self.store.cache_get(key)
+        fresh=self.matching_tmdb_metadata(scope,self.store.cache_get(key))
         # A successful title refresh from an older build may have no episode
         # stills.  Treat that as incomplete metadata and refresh the exact
         # season instead of considering the cache permanently complete.
@@ -1865,7 +1905,7 @@ class Catalog:
                                   and not fresh.get('episode_artwork_checked') and 'season_artwork' not in fresh)
             if not needs_stills and not needs_season_artwork:return False
             if cached is None:cached=fresh
-        if cached is None:cached=self.store.cache_get(key,stale=True)
+        if cached is None:cached=self.matching_tmdb_metadata(scope,self.store.cache_get(key,stale=True))
         def refresh():
             try:result=self.metadata.title(kind,ident,season,episode=episode) if episode is not None else self.metadata.title(kind,ident,season)
             except AppError:
@@ -1901,7 +1941,7 @@ class Catalog:
             out['seasons']=[item for item in work.get('seasons') or [] if item.get('season_number')==season and episode is None]
             out['episodes']=[item for item in work.get('episodes') or [] if item.get('season_number')==season and
                              (episode is None or item.get('episode_number')==episode)]
-        cached=self.store.cache_get(key,stale=True)
+        cached=self.matching_tmdb_metadata(scope,self.store.cache_get(key,stale=True))
         if cached is None and episode is None:
             old=self.store.cache_get(f'tmdb:v2:{kind}:{ident}:{season if season is not None else 1}',stale=True)
             if old and str(old.get('tmdb_id'))==ident and (kind=='movie' or old.get('defaultSeason')==season):
@@ -1962,7 +2002,10 @@ class Catalog:
         cached=self.store.cache_get(key,stale=True) or {}
         pending=self.metadata.status()['tmdb_configured'] and self.queue_tmdb_artwork(identity,cached)
         logos=cached.get('logos',[]) if cached.get('logo_language')=='ja' else []
-        if not logos:
+        reviewed=self.reviewed_logos(work,identity)
+        if reviewed is not None:
+            logos=reviewed
+        elif not logos:
             seed_key=f'tmdb:artwork:seed:v2:{kind}:{ident}'
             seed=self.store.cache_get(seed_key)
             if seed is None:
@@ -1978,7 +2021,7 @@ class Catalog:
                 self.store.cache_set(seed_key,seed,86400)
             logos=seed.get('logos',[]) if seed.get('logo_language')=='ja' else []
         backdrops=self.browse_backdrop_candidates(work)
-        logos=self.scoped_logos(work,identity,logos,public)
+        if reviewed is None:logos=self.scoped_logos(work,identity,logos,public)
         out['detail_artwork']={'backdrops':backdrops,'logos':logos,'logo_language':'ja' if logos else None,
                                'tmdb_id':int(ident),'media_type':kind}
         # Keep the legacy gallery for compatibility, but expose the strict
@@ -1991,10 +2034,9 @@ class Catalog:
         out['metadata_pending']=bool(work.get('metadata_pending') or pending)
         return out
 
-    def scoped_logos(self,work,identity,candidates,public=None):
-        """A series-wide TV logo gallery cannot confirm a season or story arc."""
+    def reviewed_logos(self,work,identity):
         kind,ident=identity
-        if kind!='tv':return candidates
+        if kind!='tv':return None
         scope=self.tmdb_scope(work)
         season=scope[2] if scope and scope[:2]==identity else None
         with self._lock:
@@ -2006,6 +2048,16 @@ class Catalog:
             generic=entry.get('generic') or []
             specific=(entry.get('seasons') or {}).get(str(season),[]) if season is not None else []
             return list(dict.fromkeys(url for value in [*specific,*generic] if (url:=self.metadata.artwork_url(value))))
+        return None
+
+    def scoped_logos(self,work,identity,candidates,public=None):
+        """A series-wide TV logo gallery cannot confirm a season or story arc."""
+        kind,ident=identity
+        if kind!='tv':return candidates
+        reviewed=self.reviewed_logos(work,identity)
+        if reviewed is not None:return reviewed
+        scope=self.tmdb_scope(work)
+        season=scope[2] if scope and scope[:2]==identity else None
         if season is None or not candidates:return []
         known={n for n in work.get('known_seasons') or [] if type(n) is int and n>0}
         known.add(season)
@@ -2014,7 +2066,17 @@ class Catalog:
         with self._lock:
             if self._seed_logo_seasons is None:
                 index={}
-                for row in self.seed_query("SELECT payload FROM works WHERE json_extract(payload,'$.tmdb_id') IS NOT NULL"):
+                # Scope selection only needs identity fields, even when the
+                # seed row contains hundreds of episodes or credit entries.
+                for row in self.seed_query("""SELECT json_object(
+                    'tmdb_id',json_extract(payload,'$.tmdb_id'),
+                    'provider_ids',json_object('tmdb',json_extract(payload,'$.provider_ids.tmdb')),
+                    'tmdb_mapping',json_extract(payload,'$.tmdb_mapping'),
+                    'tmdb_season',json_extract(payload,'$.tmdb_season'),
+                    'tmdb_link_conflict',json_extract(payload,'$.tmdb_link_conflict'),
+                    'media_type',json_extract(payload,'$.media_type'),
+                    'format',json_extract(payload,'$.format')) AS payload
+                    FROM works WHERE json_extract(payload,'$.tmdb_id') IS NOT NULL"""):
                     item=json.loads(row['payload'])
                     linked=self.tmdb_scope(item)
                     if linked and linked[0]=='tv' and linked[2]>0:
@@ -2062,8 +2124,9 @@ class Catalog:
             ident=str(row.get('canonical_id') or row.get('id') or row.get('mikan_id'))
             if ident not in identities:identities[ident]=row
         items=list(identities.values())[offset:offset+limit]
-        posters=self.public_overview.cached_posters({self.browse_subject(row) for row in items}-{''})
-        results=[{**self.summary(row),**self.home_presentation(row,posters),'bangumi_id':self.browse_subject(row) or None} for row in items]
+        values=self.browse_cache_values(items)
+        results=[{**self.summary(row),**self.home_presentation(row,cache_values=values,touch=False),
+                  'bangumi_id':self.browse_subject(row) or None} for row in items]
         return {'query':term,'results':results,'count':len(results),'refreshing':False,
                 'next_offset':offset+limit if len(identities)>offset+limit else None}
 

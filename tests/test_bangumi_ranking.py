@@ -73,6 +73,17 @@ class BangumiRankingTests(unittest.TestCase):
             client.snapshot()
         self.assertEqual(error.exception.code, 'BANGUMI_SCHEMA_CHANGED')
 
+    def test_cold_fallback_returns_before_official_fetch(self):
+        http = FakeHTTP({0: {'data': [subject(101)], 'total': 1}})
+        ranking = BangumiJapaneseRanking(self.store, http)
+        tasks = []
+        local = ranking.snapshot(background=lambda _, fetch: not tasks.append(fetch),
+                                 cold_fallback=lambda refreshing: {'source': 'catalog', 'refreshing': refreshing})
+        self.assertEqual(local, {'source': 'catalog', 'refreshing': True})
+        self.assertEqual(http.calls, [])
+        tasks[0]()
+        self.assertEqual(ranking.snapshot()['source'], 'bangumi')
+
 
 if __name__ == '__main__':
     unittest.main()

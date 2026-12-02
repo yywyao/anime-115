@@ -10,6 +10,7 @@ import urllib.parse
 
 from mikan115.catalog import Catalog
 from mikan115.config import Config
+from mikan115.errors import ProviderError
 from mikan115.metadata import Metadata
 from mikan115.store import Store
 
@@ -19,6 +20,18 @@ def image(path,language=None,width=1920,height=1080,score=5):
 
 
 class ArtworkSelection(unittest.TestCase):
+    def test_tmdb_season_number_does_not_override_a_different_season_id(self):
+        with tempfile.TemporaryDirectory() as temp:
+            metadata=Metadata(Store(Path(temp)))
+            replies={
+                '/tv/77':{'id':77,'seasons':[{'season_number':2,'id':200}]},
+                '/tv/77/season/2':{'id':100,'season_number':2},
+            }
+            metadata.call=lambda path,params:replies[path]
+            with self.assertRaises(ProviderError) as error:
+                metadata.title('tv','77',2)
+            self.assertEqual(error.exception.code,'TMDB_ID_MISMATCH')
+
     def test_only_neutral_landscape_backgrounds_and_japanese_logos_are_selected(self):
         gallery={'backdrops':[image('/ja-title.jpg','ja',score=10),image('/portrait.jpg',width=600,height=900),image('/neutral.jpg')],
                  'logos':[image('/zh.png','zh',score=10),image('/unknown.png'),image('/ja.png','ja',width=900,height=300)]}

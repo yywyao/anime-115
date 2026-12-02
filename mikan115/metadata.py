@@ -224,7 +224,9 @@ class Metadata:
             return result
         details=self.call(path,{'language':'zh-CN','append_to_response':'translations,images',
                                 'include_image_language':'ja,null'})
-        if details.get('season_number',selected)!=selected:
+        expected_season_id=known[selected].get('id')
+        if (details.get('season_number',selected)!=selected
+                or (expected_season_id and details.get('id')!=expected_season_id)):
             raise ProviderError('TMDB_ID_MISMATCH','TMDB 季号不一致，请重试')
         result['seasons']=[{'season_number':selected,'name':details.get('name') or f'第 {selected} 季',
                             'air_date':details.get('air_date'),'episode_count':len(details.get('episodes') or []),
