@@ -51,7 +51,7 @@ function CalendarEvent({ item, compact }: { item: Event; compact?: boolean }) {
         'relative isolate block overflow-hidden rounded-[--radius] border bg-[--paper] transition-colors hover:bg-[--subtle]/30 focus-visible:ring-2 focus-visible:ring-[--brand]',
         compact ? 'px-2 py-1.5 text-xs' : 'min-h-14 px-3 py-2 text-sm',
     )}>
-        {(item.background || item.backdrop_candidates?.length) && <>
+        {Boolean(item.background || item.backdrop_candidates?.length) && <>
             <ArtworkImage candidates={[item.backdrop_candidates, item.background]} alt="" fill loading="lazy" className="-z-20 object-cover opacity-40" />
             <span className="absolute inset-0 -z-10 bg-gradient-to-r from-[--paper] via-[--paper]/75 to-[--paper]/30" />
         </>}

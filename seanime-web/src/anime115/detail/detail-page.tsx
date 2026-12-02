@@ -11,6 +11,7 @@ import { lazy, Suspense, useEffect, useState } from 'react'
 import { BiDotsVerticalRounded } from 'react-icons/bi'
 import { LuCalendar, LuExternalLink, LuFilm, LuPodcast } from 'react-icons/lu'
 import { browseGenres, mapWork, statusLabel, useSeason, type BrowseWork } from '../browse-data'
+import { bangumiSubjectId } from '../business/provider-identifiers.mjs'
 import { BangumiScore } from '../bangumi-score'
 import { TextInput } from '@/components/ui/text-input'
 import { api, post } from '../api.js'
@@ -280,7 +281,7 @@ export function DetailPage({ id, go, user }: Props) {
               {date && <span className="inline-flex items-center gap-2"><LuCalendar aria-hidden="true" />{date}{work.release_season && ' · ' + work.release_season + '季'}</span>}
               {currentStatus && <span className="inline-flex items-center gap-2 text-brand-700 dark:text-brand-200 lg:text-brand-200 font-semibold"><LuPodcast aria-hidden="true" />{currentStatus}</span>}
             </div>
-            <div className="flex flex-wrap items-center justify-center gap-3 lg:justify-start"><BangumiScore score={ratings?.bangumi} bangumiId={String(work.bangumiId || work.bangumi_id || work.provider_ids?.bangumi || '') || undefined} className="lg:!border-white/20 lg:!text-brand-300" />{genres.map(label => <span className="text-[--foreground] dark:text-gray-100 lg:text-gray-100 font-medium" key={label}>{label}</span>)}</div>
+            <div className="flex flex-wrap items-center justify-center gap-3 lg:justify-start"><BangumiScore score={ratings?.bangumi} bangumiId={bangumiSubjectId(work)} className="lg:!border-white/20 lg:!text-brand-300" />{genres.map(label => <span className="text-[--foreground] dark:text-gray-100 lg:text-gray-100 font-medium" key={label}>{label}</span>)}</div>
             {!!work.production_companies?.length && <p className="text-sm text-[--foreground] dark:text-gray-100/90 lg:text-gray-100/90 text-center lg:text-left">{work.production_companies.map(entry => entry.name).join(' · ')}</p>}
             {overview && <button type="button" className={`max-w-3xl text-left text-[--foreground] dark:text-gray-100 lg:text-gray-100 dark:hover:text-white lg:hover:text-white leading-relaxed ${overviewOpen ? 'whitespace-pre-line' : 'line-clamp-3'}`} onClick={() => setOverviewOpen(value => !value)} aria-expanded={overviewOpen}>{overview}</button>}
             <div className="flex flex-wrap items-center justify-center gap-2 lg:justify-start" aria-label="作品操作">

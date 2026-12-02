@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { api } from './api.js'
 import { browseGenres } from './catalogue-genres.js'
 import { artworkCandidates, artworkPlaceholder } from './artwork'
+import { bangumiSubjectId } from './business/provider-identifiers.mjs'
 export { browseGenres, genreLabel } from './catalogue-genres.js'
 
 export type WorkRecord = {
@@ -136,7 +137,7 @@ export function mapWork(work: WorkRecord): BrowseWork | null {
     const backdrops = artworkCandidates(work.backdrop_candidates, work.textlessBackdrop, work.detail_artwork?.backdrops)
     return {
         id: String(work.id),
-        bangumiId: String(work.provider_ids?.bangumi || work.bangumi_id || '') || undefined,
+        bangumiId: bangumiSubjectId(work),
         tmdbId: String(work.tmdb_id || work.provider_ids?.tmdb || '') || undefined,
         title, chineseTitle: work.title_zh,
         poster: images[0] || artworkPlaceholder,

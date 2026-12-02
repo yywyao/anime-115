@@ -23,6 +23,7 @@ export const CloseButton = React.forwardRef<HTMLButtonElement, CloseButtonProps>
             type="button"
             intent="gray-basic"
             size="sm"
+            aria-label="关闭"
             className={cn(
                 "rounded-full text-2xl flex-none",
                 className,
