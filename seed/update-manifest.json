@@ -17,16 +17,16 @@
       "size": 6407
     },
     "mikan115/bangumi_ranking.py": {
-      "sha": "d225a44787df4f4eff2747a0d1bdfe6c4e7bf661",
-      "size": 9886
+      "sha": "904e96a3421df704d1ad01ef22066ac16a28edd2",
+      "size": 10176
     },
     "mikan115/batch.py": {
       "sha": "d037e15638c92486bc604d5cdb7c1275170bbf8f",
       "size": 20165
     },
     "mikan115/catalog.py": {
-      "sha": "2f88759392d29eae624eb935444bc2e6253074ec",
-      "size": 136873
+      "sha": "fd191a6cb337d53ac31f33e68c3e90a3e5553c7a",
+      "size": 140387
     },
     "mikan115/catalog_sync.py": {
       "sha": "17206a1b7817ee9cc419a83a08031746bafde990",
@@ -105,8 +105,8 @@
       "size": 9060
     },
     "mikan115/metadata.py": {
-      "sha": "b6cabbca345f8b0c2568589ab14964f3db580569",
-      "size": 15541
+      "sha": "2b413da60080cdfb270a5747dd1dc4509006acee",
+      "size": 15678
     },
     "mikan115/mikan_parser.py": {
       "sha": "6fc387b4d796b07f588bdcae0636b837f258f0db",
@@ -141,8 +141,8 @@
       "size": 8875
     },
     "mikan115/public_presentation.py": {
-      "sha": "7b175c81ea7a991403ad2610c2163bdeabd9da10",
-      "size": 20781
+      "sha": "9371c3b9717c5bc827de8579460d33ea7cc45df1",
+      "size": 20985
     },
     "mikan115/reconcile.py": {
       "sha": "a05d7824c3f0b641b4bce52ec7437ba7b0c3bdd7",
@@ -169,12 +169,12 @@
       "size": 90
     },
     "mikan115/search.py": {
-      "sha": "64cf1def4db3d9acf8c7403ab9bdca6390df0c15",
-      "size": 7439
+      "sha": "d51e19cad2b670886f9c22518fa83f4bda57bec1",
+      "size": 7472
     },
     "mikan115/server.py": {
-      "sha": "568f2a0ad1cb3d88930c2ced63427ef2ad76c802",
-      "size": 68846
+      "sha": "325d4c72be2563810baac668004176ac1709aecc",
+      "size": 69383
     },
     "mikan115/sonarr.py": {
       "sha": "af4a42f88e2d68b07fc58f4138efeb585a0eda18",
@@ -292,7 +292,7 @@
       "sha": "36036ea0f94ebbe5ac98efa13ca11e9899b321eb",
       "size": 205
     },
-    "static/seanime/static/css/428.42f4185553.css": {
+    "static/seanime/static/css/92.42f4185553.css": {
       "sha": "e32d409b42a0b304072c7b626794b60ba6bd3397",
       "size": 99967
     },
@@ -732,56 +732,56 @@
       "sha": "59621aaa7c3e995b628121d7ea2bda4caf61ebc4",
       "size": 8976
     },
-    "static/seanime/static/js/428.72107af053.js": {
-      "sha": "55489b8dba576ad4634e8b94300b989579b3182e",
-      "size": 474989
+    "static/seanime/static/js/92.6a43914e0c.js": {
+      "sha": "acff1887a8a6911801145bad1809ce3b4b5d5d07",
+      "size": 474994
     },
-    "static/seanime/static/js/async/209.48ea8a3e60.js": {
-      "sha": "08a5678dfad2bd98c15ba2f952777d1cee9f6d96",
+    "static/seanime/static/js/async/209.e53d32a076.js": {
+      "sha": "99192bb35d2a8f59165bc018ffc2f744e1f274a2",
       "size": 3104
     },
-    "static/seanime/static/js/async/27.4d564aaf69.js": {
-      "sha": "1a674890f06281e0accd2d40cfa2d82bc29d399e",
+    "static/seanime/static/js/async/54.52c93d36ee.js": {
+      "sha": "bf0a5dc0cfeb7c62d044a1cbdebc6bbc365bfb71",
+      "size": 11212
+    },
+    "static/seanime/static/js/async/605.0f9f46b36f.js": {
+      "sha": "1d5db989771d5b01707f199309c45bd0adf371f4",
       "size": 8467
     },
-    "static/seanime/static/js/async/54.648f42f6b3.js": {
-      "sha": "40e1f2bb837dfe7b494494f84386602ed04c32d4",
-      "size": 11053
+    "static/seanime/static/js/async/717.df65ad5d0a.js": {
+      "sha": "c919d9359e0d8283f77a5684ff93b5989c96f6cc",
+      "size": 36149
     },
-    "static/seanime/static/js/async/717.d9f1f6182b.js": {
-      "sha": "2dd12eea6f8e9355a3dac9a341e607fae6617cfd",
-      "size": 36151
-    },
-    "static/seanime/static/js/async/738.17818e7d72.js": {
-      "sha": "25e24bcc9c3ce2c6be1a3489daa5c7c1776bc0a1",
+    "static/seanime/static/js/async/806.23229ef5fe.js": {
+      "sha": "ec71ea04f87ee082e3adb2d9b37cbba0c00abd76",
       "size": 15534
     },
-    "static/seanime/static/js/async/779.1e86e3be6c.js": {
-      "sha": "4d1c23940f15dd81b721e4d2fe0f6ca817926b72",
+    "static/seanime/static/js/async/830.831a04168e.js": {
+      "sha": "918dff32a496c75ebcc3dbde9a3ca588dd5ed69b",
       "size": 2427
     },
-    "static/seanime/static/js/async/86.24acef4857.js": {
-      "sha": "cd65e6a79f277a88f5d132004266d6b9130302d9",
-      "size": 12370
+    "static/seanime/static/js/async/929.a5a053e8bb.js": {
+      "sha": "8c0bc98f4e4d4fa75bb15c25251f55e56b341a4b",
+      "size": 81090
     },
-    "static/seanime/static/js/async/929.be607ee88b.js": {
-      "sha": "bd49be2a72cc8472fe8a0e402d39339e7975254e",
-      "size": 81088
+    "static/seanime/static/js/async/983.77d1e3d34e.js": {
+      "sha": "0215939fdc2fa7c24cf36d18d2d8a289237bef4a",
+      "size": 12376
     },
-    "static/seanime/static/js/index.259928d23d.js": {
-      "sha": "538bd4c8b265171c8b3c0cb0bed82224e5a088ee",
-      "size": 203777
+    "static/seanime/static/js/index.3229d79d94.js": {
+      "sha": "5ded6f56353682f6a979d5d811041cc0820d76f1",
+      "size": 203781
     },
-    "static/seanime/static/js/lib-react.ee00c065b8.js": {
-      "sha": "9fece62604a4451aef4a3de82c0808993cccd6ad",
+    "static/seanime/static/js/lib-react.ab2bfc0f27.js": {
+      "sha": "184b296928453fec761963cb4c18c32d9bca5f9d",
       "size": 190178
     },
     "templates/index.html": {
-      "sha": "b12ae88d3f3dbcc9438a9b5ebe07f1e5c00f2c85",
-      "size": 731
+      "sha": "72840c1ba1485fb6c21d86665f9b766606f6aad0",
+      "size": 729
     }
   },
   "protocol": 1,
   "repository": "yywyao/anime-115",
-  "version": "060f148fa0591409fd723af9e20928f377c1d0bd"
+  "version": "472c3f4be0b040b0504d5347fed0add0f6b78ddb"
 }
