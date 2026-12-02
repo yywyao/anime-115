@@ -9,8 +9,8 @@
       "size": 18191
     },
     "mikan115/artwork_cache.py": {
-      "sha": "5b22d6bff4af2c2118ced4bb8b47c3f76113a5cf",
-      "size": 37574
+      "sha": "349d10d8125b7fc01a70831a91a91b9bd4af0649",
+      "size": 43756
     },
     "mikan115/auth.py": {
       "sha": "8bf721cd5c389fffd258ae072de76388d5ee07a6",
@@ -25,8 +25,8 @@
       "size": 20165
     },
     "mikan115/catalog.py": {
-      "sha": "bef83140f86cd622cbdd644aee5f2510316b0c3f",
-      "size": 136070
+      "sha": "de2a541ed5d2446aac4dde3f1dbe58e5606d3bd7",
+      "size": 136650
     },
     "mikan115/catalog_sync.py": {
       "sha": "17206a1b7817ee9cc419a83a08031746bafde990",
@@ -748,9 +748,9 @@
       "sha": "40e1f2bb837dfe7b494494f84386602ed04c32d4",
       "size": 11053
     },
-    "static/seanime/static/js/async/717.debd88f0ea.js": {
-      "sha": "6ead221e203529217af7bcd7eecb837a5561bbd8",
-      "size": 35404
+    "static/seanime/static/js/async/717.e22456d66e.js": {
+      "sha": "d3777e7acfbd9cbeafbc73499cc3dade82c968cd",
+      "size": 35354
     },
     "static/seanime/static/js/async/738.17818e7d72.js": {
       "sha": "25e24bcc9c3ce2c6be1a3489daa5c7c1776bc0a1",
@@ -764,24 +764,24 @@
       "sha": "cd65e6a79f277a88f5d132004266d6b9130302d9",
       "size": 12370
     },
-    "static/seanime/static/js/async/929.55db0d8937.js": {
-      "sha": "0bdf747f39366e23c5c27f392c336eafd93cfc64",
-      "size": 81086
+    "static/seanime/static/js/async/929.be607ee88b.js": {
+      "sha": "bd49be2a72cc8472fe8a0e402d39339e7975254e",
+      "size": 81088
     },
-    "static/seanime/static/js/index.98b0f5a6e9.js": {
-      "sha": "b04a406bef3920ff862471dd03b017d88818534e",
-      "size": 203643
+    "static/seanime/static/js/index.1cc9f19816.js": {
+      "sha": "985295ab90817bf2220e71227b749845a694bb17",
+      "size": 203777
     },
     "static/seanime/static/js/lib-react.ee00c065b8.js": {
       "sha": "9fece62604a4451aef4a3de82c0808993cccd6ad",
       "size": 190178
     },
     "templates/index.html": {
-      "sha": "79aceea59ad0815b89e39d4b37c84a6664b816ea",
+      "sha": "df28ea6b6a16f8a47f072e32af1d9bd491ac98d6",
       "size": 731
     }
   },
   "protocol": 1,
   "repository": "yywyao/anime-115",
-  "version": "b353c459540e2db0c26223429da858584f448f11"
+  "version": "59626ee21b9a65b77122d6b468707c1641999f6c"
 }
