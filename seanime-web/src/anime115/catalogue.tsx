@@ -63,7 +63,7 @@ function MediaGrid({ items, compact = false }: { items: Work[]; compact?: boolea
   </div>
 }
 
-type SearchResponse = { results?: Work[]; count?: number; next_offset?: number | null }
+type SearchResponse = { results?: Work[]; count?: number; next_offset?: number | null; ranking_scope?: string; refreshing?: boolean }
 
 export function Search({ go, query }: { go: Go; query: string }) {
   const [text, setText] = useState(query)
@@ -101,8 +101,11 @@ export function Search({ go, query }: { go: Go; query: string }) {
     initialPageParam: 0,
     getNextPageParam: page => page.next_offset ?? undefined,
     staleTime: 300_000,
+    refetchInterval: query => query.state.data?.pages[0]?.refreshing ? 5000 : false,
   })
   const showingRanking = !debounced && !hasFilters
+  const rankingTitle = ranking.data?.pages[0]?.ranking_scope === 'local-bangumi-score'
+    ? '本地目录 · Bangumi 评分排行' : 'Bangumi 日本标签排行'
   const listing = showingRanking ? ranking : search
   const results = useMemo(() => unique(listing.data?.pages.flatMap(page => page.results || []) || []), [listing.data])
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -124,7 +127,7 @@ export function Search({ go, query }: { go: Go; query: string }) {
       <SeaLink href="/discover"><Button leftIcon={<LuCompass className="text-xl" />} rounded intent="gray-outline" size="md">发现动漫</Button></SeaLink>
     </div>
     <div data-search-page-title className="text-center xl:text-left">
-      <div data-advanced-search-page-title-container><h2 data-advanced-search-page-title className="line-clamp-2">{debounced || (showingRanking ? 'Bangumi 日本标签排行' : '搜索')}</h2></div>
+      <div data-advanced-search-page-title-container><h2 data-advanced-search-page-title className="line-clamp-2">{debounced || (showingRanking ? rankingTitle : '搜索')}</h2></div>
     </div>
     <AppLayoutGrid cols={6} spacing="lg">
       <AppLayoutStack data-advanced-search-options-container className="px-4 xl:px-0 space-y-3">

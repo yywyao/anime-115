@@ -136,7 +136,7 @@ class BangumiJapaneseRanking:
             'results': rows[:self.default_limit],
         }
 
-    def snapshot(self, *, force=False, background=None):
+    def snapshot(self, *, force=False, background=None, cold_fallback=None):
         """Return fresh or stale data; keep the previous snapshot on outage."""
         with self._lock:
             memory = self._snapshot
@@ -150,6 +150,10 @@ class BangumiJapaneseRanking:
             if not self.store.cache_get(self.cache_key + ':retry'):
                 background(self.cache_key,lambda:self.snapshot(force=True))
             return stale
+        if cold_fallback is not None and background and not force:
+            queued = not self.store.cache_get(self.cache_key + ':retry') and background(
+                self.cache_key, lambda: self.snapshot(force=True))
+            return cold_fallback(bool(queued))
         with self._fetch_lock:
             cached=self.store.cache_get(self.cache_key)
             if cached and not force:return cached

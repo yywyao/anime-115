@@ -275,6 +275,16 @@ class PublicOverview:
             data=self.http.json('GET',self.endpoint+ident,headers={'User-Agent':'Mikan115/1.0 (public catalog)'})
             if str(data.get('id'))!=ident or data.get('type') not in (None,2):
                 raise ProviderError('BANGUMI_ID_MISMATCH','Bangumi 作品不一致，请重试')
+            # Save first-render facts before auxiliary requests such as credits.
+            images=data.get('images') or {}
+            poster=next((url for key in ('large','medium','common','small','grid')
+                         if (url:=self.poster_url(images.get(key)))),'')
+            if poster:self.store.cache_set(self.poster_key(ident),poster,self.ttl)
+            overview=chinese(data.get('summary'),overview=True)
+            if overview:self.store.cache_set(self.cache_key(ident),overview,self.ttl)
+            count=(data.get('collection') or {}).get('collect') if isinstance(data.get('collection'),dict) else None
+            if type(count) is int and count>=0:
+                self.store.cache_set(self.facts_key(ident),{'collection':{'collect':count}},86400)
         headers={'User-Agent':'Mikan115/1.0 (public catalog)'}
         previous=self.cached_detail(ident)
         complete=True
@@ -320,15 +330,6 @@ class PublicOverview:
         relations=data.get('relations') or listing(subject_url+'/subjects',allow_list=True)
         episodes=data.get('episodes') or listing(self.endpoint.replace('/subjects/','/episodes')+'?'+
                          urllib.parse.urlencode({'subject_id':ident,'type':0,'limit':24,'offset':0}))
-        images=data.get('images') or {}
-        poster=next((url for key in ('large','medium','common','small','grid') if (url:=self.poster_url(images.get(key)))),'')
-        if poster:self.store.cache_set(self.poster_key(ident),poster,self.ttl)
-        overview=chinese(data.get('summary'),overview=True)
-        if overview:self.store.cache_set(self.cache_key(ident),overview,self.ttl)
-        collection=data.get('collection')
-        count=collection.get('collect') if isinstance(collection,dict) else None
-        if type(count) is int and count>=0:
-            self.store.cache_set(self.facts_key(ident),{'collection':{'collect':count}},86400)
         eps_count=data.get('eps_count')
         if type(eps_count) is not int or eps_count<=0:
             eps_count=data.get('eps') if type(data.get('eps')) is int and data['eps']>0 else data.get('total_episodes')
@@ -346,6 +347,7 @@ class PublicOverview:
         try:result=self.fetch_detail(ident)
         except ProviderError:
             self.store.cache_set(self.detail_retry_key(ident),True,retry_ttl)
+            self.store.cache_set(self.retry_key(ident),True,self.retry_ttl)
             return old
         self.store.cache_set(self.detail_key(ident),result,ttl)
         if not result.get('complete'):self.store.cache_set(self.detail_retry_key(ident),True,retry_ttl)

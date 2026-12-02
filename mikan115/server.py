@@ -848,12 +848,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise AppError('INVALID_PAGE','榜单页码无效')
         ranking=self.app.bangumi_ranking
         catalogue=self.app.catalog
-        snapshot=ranking.snapshot(background=catalogue.background)
+        limit,offset=min(int(limit),ranking.default_limit),int(offset)
+        def local_snapshot(refreshing):
+            return {'source':'catalog','results':[],'refreshing':refreshing}
+        snapshot=ranking.snapshot(background=catalogue.pending_refresh,cold_fallback=local_snapshot)
+        if snapshot['source']=='catalog':
+            result=catalogue.search('',limit=limit,offset=offset,sort='rating',min_score='0.1')
+            return {**result,'mode':'bangumi-japanese','ranking_scope':'local-bangumi-score',
+                    'source':'catalog','complete':False,'refreshing':snapshot['refreshing']}
         ids=[row['bangumiId'] for row in snapshot['results']]
         candidates=catalogue.seed_rows("WHERE CAST(json_extract(payload,'$.provider_ids.bangumi') AS TEXT) IN ("
             +','.join('?' for _ in ids)+')',ids,700)
         result=ranking.entries(catalogue.browse_unique(row for row in candidates if catalogue.browse_subject(row)),
-            limit=int(limit),offset=int(offset),snapshot=snapshot)
+            limit=limit,offset=offset,snapshot=snapshot)
         public=[row for row in result['results'] if str(row['id']).startswith('public:bangumi:')]
         if public:
             missing=catalogue.seed_rows('WHERE id IN ('+','.join('?' for _ in public)+')',[r['id'] for r in public],len(public))
