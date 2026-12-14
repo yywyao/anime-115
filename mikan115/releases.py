@@ -32,8 +32,9 @@ def parse(title,group_id='',group_name=''):
     def has(pattern):return bool(re.search(pattern,lower,re.I))
     chs=has(r'简[体中日繁]|簡[体體中日繁]|简繁|簡繁|(?<![a-z])(?:chs|sc|gb|gb2312)(?![a-z])')
     cht=has(r'繁[体體中日]|简繁|簡繁|(?<![a-z])(?:cht|tc|big5)(?![a-z])')
-    ja=has(r'(?:简|簡|繁|中)日|简繁日|簡繁日|日[语語文]|(?<![a-z])(?:jpn|jp|japanese)(?![a-z])')
-    if has(r'(?:chs|cht|sc|tc)\s*[&+_/ -]\s*(?:jp|jpn)'):ja=True
+    # Audio language declarations do not establish the subtitle language.
+    subtitle_text=re.sub(r'(?:日[语語文]|jpn?|japanese)\s*(?:原声|原聲|音[轨軌声聲]|配音|audio)|(?:audio|音[轨軌声聲])\s*[:：]?\s*(?:日[语語文]|japanese|jpn?)',' ',lower)
+    ja=bool(re.search(r'(?:简|簡|繁|中)日|简繁日|簡繁日|日[语語文]\s*(?:字幕|sub)|(?<![a-z])(?:jpn|jp|japanese)(?![a-z])',subtitle_text))
     version='-'.join(k for k,v in [('chs',chs),('cht',cht),('ja',ja)] if v)
     if not chs and not cht and has(r'中日'):version='zh-ja'
     if version not in VERSIONS:version='unknown'
@@ -49,6 +50,20 @@ def parse(title,group_id='',group_name=''):
         (r'\b(?:blu[ ._-]?ray|bdrip|bdr|bdremux|bd)(?![a-z0-9])','bluray'),
         (r'\bweb(?:[ ._-]?(?:dl|rip))?\b','web'),(r'\b(?:hdtv|tv[ ._-]?rip)\b','broadcast')) if has(pattern)),'unknown')
     season=None;episodes=[];explicit=False
+    # A single season/episode list cannot represent a multi-season pack.
+    markers=list(re.finditer(r'(?<![a-z0-9])S(\d{1,2})[ ._-]*E(\d{1,4})(?!\d)',title,re.I))
+    review=''
+    if len(markers)>1:
+        first,last=markers[0],markers[-1]
+        if len({int(m[1]) for m in markers})>1:
+            review='跨季合集需核对'
+        elif len(markers)==2 and re.fullmatch(r'\s*[-~至]\s*',title[first.end():last.start()]):
+            if int(first[2])<=int(last[2])<=int(first[2])+500:
+                title=title[:first.start()]+f'S{first[1]}E{first[2]}-E{last[2]}'+title[last.end():]
+            else:
+                review='集号范围需核对'
+        else:
+            review='多个季集标记需核对'
     match=re.search(r'\bS(\d{1,2})[ ._-]*E(\d{1,4})(?:(\s*[-~至]\s*)E?(\d{1,4})(?![A-Za-z0-9])|[ ._]*E(\d{1,4}))?',title,re.I)
     if match:
         season=int(match[1]);start=int(match[2]);explicit=True
@@ -76,7 +91,7 @@ def parse(title,group_id='',group_name=''):
         # repeated marker is deliberately limited to episode markers so a
         # date such as ``2026-01-03`` cannot become a three-episode pack.
         match=re.search(r'(?:第\s*|\b(?:episode|ep|e)[ ._-]*)(\d{1,4})(?:\s*[-~至]\s*(?:(?:episode|ep|e)[ ._-]*)?(\d{1,4}))?\s*(?:集|话|話|\b)',title,re.I)
-        if not match:match=re.search(r'(?:\s-\s*|[\[【])(\d{1,3})(?:\s*[-~至]\s*(\d{1,3}))?(?=v\d|[\]】\s_.(]|$)',title,re.I)
+        if not match:match=re.search(r'(?:\s-\s*|[\[【])((?:1[0-8]\d{2}|\d{1,3}))(?:\s*[-~至]\s*(1[0-8]\d{2}|\d{1,3}))?(?=v\d|[\]】\s_.(]|$)',title,re.I)
         if match:
             start=int(match[1]);end=int(match[2]) if match[2] else start
             if start<=end<=start+500:episodes=list(range(start,end+1))
@@ -112,7 +127,10 @@ def parse(title,group_id='',group_name=''):
     batch=len(episodes)>1 or has(r'全集|合集|合辑|合集|\b(?:batch|complete)\b|全\s*\d+\s*[话話集]')
     revision=re.search(r'(?:\b\d{1,3}|[\]】 ])v(\d)\b',lower)
     first=re.match(r'^[\[【]([^\]】]+)[\]】]',title)
+    if review:
+        season,episodes,explicit,batch=None,[],False,True
     return {'group_id':str(group_id or ''),'group':str(group_name or (first[1] if first else ''))[:120],
+        **({'episode_review_reason':review} if review else {}),
         'version':version,'version_label':VERSIONS[version],'resolution':resolution,'subtitle_mode':mode,'codec':codec,'profile':profile,
         'season':season,'episodes':episodes,'explicit_season':explicit,'batch':batch,'revision':int(revision[1]) if revision else 1}
 
@@ -129,7 +147,7 @@ def rules(value=None):
         values=out[key]
         if not isinstance(values,list) or len(values)>limit or any(not isinstance(v,str) or len(v)>100 for v in values):raise AppError('INVALID_RULES','筛选条件过长')
         out[key]=list(dict.fromkeys(v.strip() for v in values if v.strip()))
-    if any(not re.fullmatch(r'(?:\d+|(?:dmhy|nyaa|acgrip):[A-Za-z0-9_-]{1,64})',v)
+    if any(not re.fullmatch(r'(?:\d+|(?:garden|dmhy|nyaa|acgrip):[A-Za-z0-9_-]{1,64})',v)
            for v in out['group_ids']+out['group_priority']):raise AppError('INVALID_GROUP','字幕组标识无效')
     if any(set(out[key])-set(tokens) for key,tokens in vocab.items()):raise AppError('INVALID_RULES','资源偏好无效')
     if out['dedupe'] not in {'episode','episode_version','hash'}:raise AppError('INVALID_RULES','去重方式无效')
@@ -214,6 +232,7 @@ def upgrade_allowed(current,existing,rule):
 
 def admit(item,rule):
     r=item['release'];title=unicodedata.normalize('NFKC',item['title']).casefold()
+    if r.get('episode_review_reason'):return r['episode_review_reason']
     if rule['group_ids'] and r['group_id'] not in rule['group_ids']:return '字幕组不符'
     if rule['versions'] and r['version'] not in rule['versions']:return '字幕版本不符'
     if rule['resolutions'] and r['resolution'] not in rule['resolutions']:return '分辨率不符'

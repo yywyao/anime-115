@@ -32,6 +32,9 @@ CREATE TABLE IF NOT EXISTS binding (
  account_name TEXT NOT NULL, cookie_encrypted TEXT NOT NULL,
  root_cid TEXT NOT NULL, root_name TEXT NOT NULL, mount_path TEXT NOT NULL,
  storage_id INTEGER NOT NULL, ready INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS cloud_mounts (
+ service TEXT NOT NULL, account_uid TEXT NOT NULL, cid TEXT NOT NULL,
+ mount_path TEXT NOT NULL, storage_id INTEGER NOT NULL, PRIMARY KEY(service,account_uid,cid));
 CREATE TABLE IF NOT EXISTS transfers (
  id TEXT PRIMARY KEY, account_uid TEXT NOT NULL, infohash TEXT NOT NULL, magnet TEXT NOT NULL,
  title TEXT NOT NULL, work_id TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
@@ -57,6 +60,9 @@ CREATE TABLE IF NOT EXISTS transfer_files (
 CREATE TABLE IF NOT EXISTS transfer_episode_numbers (
  file_id TEXT PRIMARY KEY REFERENCES transfer_files(id) ON DELETE CASCADE,
  season INTEGER NOT NULL, episodes TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS transfer_source_episode_numbers (
+ file_id TEXT PRIMARY KEY REFERENCES transfer_files(id) ON DELETE CASCADE,
+ season INTEGER, episodes TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS subscriptions (
  id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), work_id TEXT NOT NULL,
  bangumi_id TEXT NOT NULL, subgroup_id TEXT NOT NULL, title TEXT NOT NULL,
@@ -72,6 +78,24 @@ CREATE TABLE IF NOT EXISTS subscription_sources (
  PRIMARY KEY(subscription_id,source_key));
 CREATE TABLE IF NOT EXISTS catalog_cache (
  key TEXT PRIMARY KEY, payload TEXT NOT NULL, expires_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS calendar_bangumi_subjects (
+ subject_id INTEGER PRIMARY KEY, title TEXT NOT NULL, premiere_date TEXT, observed_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS calendar_bangumi_premiere ON calendar_bangumi_subjects(premiere_date);
+CREATE TABLE IF NOT EXISTS calendar_bangumi_dates (
+ subject_id INTEGER NOT NULL, episode_id INTEGER NOT NULL, episode_number INTEGER NOT NULL,
+ air_date TEXT NOT NULL, source TEXT NOT NULL, observed_at REAL NOT NULL, PRIMARY KEY(subject_id,episode_id));
+CREATE INDEX IF NOT EXISTS calendar_bangumi_air_date ON calendar_bangumi_dates(air_date);
+CREATE TABLE IF NOT EXISTS calendar_date_revisions (
+ subject_id INTEGER NOT NULL, episode_id INTEGER NOT NULL, partial_date TEXT NOT NULL,
+ observed_at REAL NOT NULL, PRIMARY KEY(subject_id,episode_id));
+CREATE TABLE IF NOT EXISTS calendar_announced_dates (
+ subject_id INTEGER NOT NULL, episode_number INTEGER NOT NULL, season INTEGER NOT NULL,
+ bangumi_episode_id INTEGER, air_date TEXT NOT NULL, source_url TEXT NOT NULL, observed_at REAL NOT NULL,
+ PRIMARY KEY(subject_id,episode_number));
+CREATE INDEX IF NOT EXISTS calendar_announced_air_date ON calendar_announced_dates(air_date);
+CREATE TABLE IF NOT EXISTS calendar_bangumi_imports (
+ digest TEXT NOT NULL, first_day TEXT NOT NULL, last_day TEXT NOT NULL, name TEXT NOT NULL,
+ observed_at REAL NOT NULL, counts TEXT NOT NULL, PRIMARY KEY(digest,first_day,last_day));
 CREATE TABLE IF NOT EXISTS favorites (
  user_id INTEGER NOT NULL REFERENCES users(id), work_id TEXT NOT NULL,
  PRIMARY KEY(user_id,work_id));
@@ -85,6 +109,19 @@ CREATE INDEX IF NOT EXISTS catalog_mikan ON catalog_works(mikan_id);
 CREATE TABLE IF NOT EXISTS catalog_sync (
  key TEXT PRIMARY KEY,last_success REAL NOT NULL DEFAULT 0,next_due REAL NOT NULL DEFAULT 0,
  failures INTEGER NOT NULL DEFAULT 0,details TEXT NOT NULL DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS episode_mappings (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ work_id TEXT NOT NULL,
+ bangumi_subject_id TEXT NOT NULL DEFAULT '', bangumi_episode_id TEXT NOT NULL DEFAULT '',
+ bangumi_episode_number INTEGER, tmdb_id TEXT NOT NULL DEFAULT '',
+ tmdb_season_number INTEGER, tmdb_episode_number INTEGER,
+ source TEXT NOT NULL DEFAULT 'exact', confidence TEXT NOT NULL DEFAULT 'verified',
+ manual INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL,
+ UNIQUE(work_id,bangumi_episode_id,tmdb_id,tmdb_season_number,tmdb_episode_number));
+CREATE INDEX IF NOT EXISTS episode_mappings_work ON episode_mappings(work_id,tmdb_season_number,tmdb_episode_number);
+CREATE TABLE IF NOT EXISTS catalog_metadata_overrides (
+ work_id TEXT PRIMARY KEY, payload TEXT NOT NULL, provenance TEXT NOT NULL DEFAULT 'manual',
+ updated_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS work_groups (
  bangumi_id TEXT NOT NULL,group_id TEXT NOT NULL,name TEXT NOT NULL,seen_at REAL NOT NULL,
  PRIMARY KEY(bangumi_id,group_id));
@@ -99,6 +136,10 @@ CREATE TABLE IF NOT EXISTS subscription_releases (
  status TEXT NOT NULL,reason TEXT NOT NULL DEFAULT '',transfer_id TEXT,first_seen REAL NOT NULL,updated_at REAL NOT NULL,
  PRIMARY KEY(subscription_id,item_key));
 CREATE INDEX IF NOT EXISTS subscription_releases_pending ON subscription_releases(subscription_id,status,first_seen);
+CREATE TABLE IF NOT EXISTS subscription_release_aliases (
+ subscription_id TEXT NOT NULL,alias TEXT NOT NULL,item_key TEXT NOT NULL,
+ PRIMARY KEY(subscription_id,alias),
+ FOREIGN KEY(subscription_id,item_key) REFERENCES subscription_releases(subscription_id,item_key) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS subscription_claims (
  user_id INTEGER NOT NULL REFERENCES users(id),episode_key TEXT NOT NULL,
  subscription_id TEXT NOT NULL,item_key TEXT NOT NULL,transfer_id TEXT,
@@ -166,6 +207,9 @@ class Store:
             rename_columns={r['name'] for r in c.execute('PRAGMA table_info(rename_operations)')}
             for name in ['remote_id','parent_cid']:
                 if name not in rename_columns:c.execute('ALTER TABLE rename_operations ADD COLUMN '+name+" TEXT NOT NULL DEFAULT ''")
+            episode_columns={r['name'] for r in c.execute('PRAGMA table_info(transfer_episode_numbers)')}
+            if {'source_season','source_episodes'}<=episode_columns:
+                c.execute("INSERT OR IGNORE INTO transfer_source_episode_numbers SELECT file_id,source_season,source_episodes FROM transfer_episode_numbers WHERE source_episodes<>'[]'")
             c.commit()
         self.path.chmod(0o600)
         with self.transaction() as c:
@@ -242,6 +286,22 @@ class Store:
         if row and (stale or row['expires_at'] > time.time()):
             return json.loads(row['payload'])
         return None
+
+    def cache_many(self, keys, stale=False, *, max_staleness=0):
+        items = list(dict.fromkeys(key for key in keys if key))
+        if not items:
+            return {}
+        now = time.time()
+        result = {}
+        for start in range(0, len(items), 400):
+            batch = items[start:start + 400]
+            rows = self.all(
+                'SELECT key,payload,expires_at FROM catalog_cache WHERE key IN ('
+                + ','.join('?' for _ in batch) + ')', batch)
+            for row in rows:
+                if stale or row['expires_at'] > now-max_staleness:
+                    result[row['key']] = json.loads(row['payload'])
+        return result
 
     def cache_set(self, key, data, ttl=300):
         with self.transaction() as c:

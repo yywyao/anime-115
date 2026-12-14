@@ -7,15 +7,16 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 import urllib.error
 import urllib.request
 
 from mikan115.alist import Alist
-from mikan115.auth import password_hash,password_matches
+from mikan115.auth import password_hash,password_matches,public_user
 from mikan115.catalog import Catalog
 from mikan115.config import Config
 from mikan115.errors import AppError
-from mikan115.pan115 import Pan115,normalize_cookie
+from mikan115.pan115 import Pan115,Pan115RateLimit,normalize_cookie
 from mikan115.server import Application,Server
 from mikan115.store import Store
 from mikan115.torrent import torrent_magnet
@@ -62,24 +63,68 @@ class Harness(unittest.TestCase):
         status,data,_=self.request('POST','/api/settings/connection',{'cookie':COOKIE,'cookie_source':'third_party'})
         self.assertEqual(status,200,data);self.assertTrue(data['ready']);return data
 
+    def legacy_user(self,username,password,*,admin=False):
+        """Preserve historical account fixtures without enabling account creation."""
+        with self.store.transaction() as db:
+            ident=db.execute('INSERT INTO users(username,password_hash,is_admin,created_at) VALUES(?,?,?,?)',
+                             (username,password_hash(password),int(admin),time.time())).lastrowid
+        return public_user(self.store.one('SELECT * FROM users WHERE id=?',(ident,)))
+
+    def legacy_client(self,username,password):
+        client=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        status,body,headers=self.request('POST','/api/auth/login',{'username':username,'password':password},client=client)
+        self.assertEqual(status,401,body)
+        self.assertNotIn('csrf_token',body)
+        self.assertNotIn('Set-Cookie',headers)
+        return client
+
     def create(self,ident=HASH):
-        status,data,_=self.request('POST','/api/transfers',{'magnet':'magnet:?xt=urn:btih:'+ident,'title':'Artificial episode'})
-        self.assertEqual(status,202,data);return data['task']
+        return self.app.workflow.create(self.user,'magnet:?xt=urn:btih:'+ident,'Artificial episode','')
 
 
 class ClosedLoop(Harness):
+    def test_unbound_magnet_http_requires_confirmation_without_creating_a_transfer(self):
+        status,body,_=self.request('POST','/api/transfers',{'magnet':'magnet:?xt=urn:btih:'+HASH,'title':'Artificial episode'})
+        self.assertEqual(status,202,body)
+        self.assertTrue(body['approval_required'])
+        self.assertEqual(len(body['pending']),1)
+        self.assertEqual(self.store.all('SELECT id FROM transfers'),[])
+        self.assertEqual(self.state.submit_count,0)
+
+    def test_rate_limited_read_defers_transfer_without_resubmitting(self):
+        self.bind()
+        with patch.object(Pan115,'ensure_task_folder',side_effect=Pan115RateLimit(120)):
+            task=self.create()
+        self.assertEqual(task['state'],'NEW')
+        self.assertEqual(task['error_code'],'PAN115_RATE_LIMITED')
+        self.app.workflow.tick()
+        self.assertEqual(self.state.submit_count,0)
+        self.assertGreater(self.store.one('SELECT next_poll_at FROM transfers WHERE id=?',(task['id'],))['next_poll_at'],time.time()+100)
+        self.app.workflow.update(task['id'],next_poll_at=0)
+        self.app.workflow.tick()
+        self.app.workflow.tick()
+        self.assertEqual(self.state.submit_count,1)
+
     def test_ready_task_pages_are_stable_and_limited_to_the_current_owner(self):
-        _,owner,_=self.request('POST','/api/admin/users',{'username':'fixture-owner','password':'fixture-owner-password'})
-        _,other,_=self.request('POST','/api/admin/users',{'username':'fixture-other','password':'fixture-other-password'})
+        owner=self.legacy_user('fixture-owner','fixture-owner-password')
+        other=self.legacy_user('fixture-other','fixture-other-password')
         with self.store.transaction() as db:
             for number in range(64):
                 ident=f'{number:032x}';state='FILES_READY' if number<60 else 'NEW'
                 db.execute('INSERT INTO transfers(id,account_uid,infohash,magnet,title,state,created_at,updated_at) VALUES(?,?,?,?,?,?,1,1)',
                            (ident,'fixture',f'{number:040x}','',f'fixture {number}',state))
-                db.execute('INSERT INTO transfer_owners VALUES(?,?)',(ident,owner['user']['id'] if number<54 else other['user']['id']))
-        self.request('POST','/api/auth/login',{'username':'fixture-owner','password':'fixture-owner-password'})
-        _,first,_=self.request('GET','/api/transfers?page=1&ready=1')
-        _,second,_=self.request('GET','/api/transfers?page=2&ready=1')
+                db.execute('INSERT INTO transfer_owners VALUES(?,?)',(ident,owner['id'] if number<54 else other['id']))
+            db.execute("INSERT INTO cloud_series(series_key,name) VALUES('fixture','Fixture')")
+            for number,status in ((53,'PUBLISHED'),(54,'PUBLISHED'),(52,'WAITING'),(63,'PUBLISHED')):
+                ident=f'{number:032x}'
+                db.execute("INSERT INTO cloud_layouts(transfer_id,series_key,stage_cid,stage_path,status,updated_at) VALUES(?,'fixture','1','stage',?,1)",
+                           (ident,status))
+            db.execute('INSERT INTO transfer_owners VALUES(?,?)',(f'{53:032x}',self.user['id']))
+        _,published,_=self.request('GET','/api/transfers?page=1&scope=mine&published=1')
+        self.assertEqual([row['id'] for row in published['tasks']],[f'{53:032x}'])
+        self.legacy_client('fixture-owner','fixture-owner-password')
+        first=self.app.workflow.page(owner,1,ready=True)
+        second=self.app.workflow.page(owner,2,ready=True)
         self.assertEqual((len(first['tasks']),first['has_more'],len(second['tasks']),second['has_more']),(50,True,4,False))
         ids=[row['id'] for page in (first,second) for row in page['tasks']]
         self.assertEqual(ids,[f'{number:032x}' for number in reversed(range(54))])
@@ -225,6 +270,17 @@ class ClosedLoop(Harness):
         self.assertEqual(self.app.workflow.get(self.user,task['id'])['state'],'CLOUD_DOWNLOADING')
         self.state.complete();self.app.workflow.poll(task['id']);self.assertEqual(self.app.workflow.get(self.user,task['id'])['state'],'FILES_READY')
 
+    def test_local_intent_during_cloud_progress(self):
+        self.bind();task=self.create();tid=task['id']
+        self.app.workflow.update(tid,state='CLOUD_DOWNLOADING',progress=99)
+        for _ in range(2):
+            status,data,_=self.request('POST',f'/api/tasks/{tid}/vps-download',{})
+            self.assertEqual(status,202,data)
+            self.assertEqual(data['status'],'waiting_cloud')
+        self.assertEqual(self.store.one('SELECT count(*) n FROM library_requests')['n'],1)
+        self.assertFalse(self.store.one('SELECT 1 FROM library_items'))
+        self.assertEqual(self.state.submit_count,1)
+
     def test_unknown_submit_without_remote_record_never_resends(self):
         self.bind();task=self.create();self.state.cloud.clear()
         self.app.workflow.update(task['id'],state='SUBMIT_UNKNOWN',alist_task_id=None)
@@ -294,13 +350,13 @@ class ClosedLoop(Harness):
         status,_,_=self.request('POST','/api/transfers',{'magnet':'magnet:?xt=urn:btih:'+HASH},headers={'Origin':'https://another-site.invalid'});self.assertEqual(status,403)
 
     def test_other_user_cannot_read_or_download_private_task(self):
-        self.bind();task=self.create();other=self.app.auth.create_user('anotheruser','different-test-password')
+        self.bind();task=self.create();other=self.legacy_user('anotheruser','different-test-password')
         with self.assertRaises(AppError) as ctx:self.app.workflow.get(other,task['id'])
         self.assertEqual(ctx.exception.status,404)
-        jar=http.cookiejar.CookieJar();client=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
-        _,data,_=self.request('POST','/api/auth/login',{'username':'anotheruser','password':'different-test-password'},client=client)
-        status,_,_=self.request('GET','/api/settings/connection',client=client);self.assertEqual(status,403)
-        status,_,_=self.request('GET',f'/api/transfers/{task["id"]}',client=client);self.assertEqual(status,404)
+        client=self.legacy_client('anotheruser','different-test-password')
+        status,_,_=self.request('GET','/api/settings/connection',client=client);self.assertEqual(status,401)
+        status,body,_=self.request('GET',f'/api/transfers/{task["id"]}',client=client);self.assertEqual(status,401)
+        self.assertNotIn(task['id'],json.dumps(body))
 
     def test_original_approval_and_media_login_routes_removed(self):
         self.bind()
@@ -308,6 +364,37 @@ class ClosedLoop(Harness):
             status,_,_=self.request('POST',path,{})
             self.assertEqual(status,410,path)
         self.assertEqual(self.state.submit_count,0)
+
+    def test_artwork_candidate_approval_returns_a_json_safe_cache_projection(self):
+        from email.message import Message
+        import io
+        from PIL import Image
+
+        class ImageResponse:
+            def __init__(self):
+                self.headers=Message();self.headers['Content-Type']='image/png'
+            def __enter__(self):return self
+            def __exit__(self,*_):return False
+            def read(self,limit=-1):
+                output=io.BytesIO();Image.new('RGB',(2,2)).save(output,format='PNG')
+                return output.getvalue()[:limit]
+
+        class ImageHTTP:
+            def open(self,*args,**kwargs):return ImageResponse()
+
+        cache=self.catalog.artwork_cache
+        cache.http=ImageHTTP()
+        candidate=cache.register_candidate('tv:77:s2','poster',
+            'https://image.tmdb.org/t/p/w500/approved.jpg')
+
+        status,data,_=self.request('POST','/api/artwork/candidates/approve',
+                                   {'candidate_id':candidate['candidate_id']})
+
+        self.assertEqual(status,200,data)
+        self.assertEqual(data['cache_key'],'poster:tv:77:s2')
+        self.assertEqual(data['state'],'ready')
+        self.assertNotIn('path',data)
+        self.assertTrue(cache.open_binary(data['cache_key']))
 
     def test_local_password_change_revokes_all_sessions(self):
         status,data,_=self.request('POST','/api/auth/password/change',{'old_password':'artificial-password-123','new_password':'new-artificial-password'})

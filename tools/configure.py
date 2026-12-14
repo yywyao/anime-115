@@ -4,6 +4,13 @@ import argparse
 from pathlib import Path
 import secrets
 
+def selected_storage_backend(profiles=None):
+    """Choose the managed storage service enabled for a new installation."""
+    if profiles is None:
+        profiles=os.environ.get('COMPOSE_PROFILES','')
+    enabled={profile.strip() for profile in profiles.split(',') if profile.strip()}
+    return 'openlist' if 'openlist' in enabled else 'alist'
+
 def configure(root):
     root=Path(root).resolve()
     dest=root/'.env'
@@ -11,9 +18,11 @@ def configure(root):
     gid=os.getgid() if hasattr(os,'getgid') else 10001
     if uid==0:uid=gid=10001
     target=root/'runtime'/'app'
-    if not target.resolve().is_relative_to(root):raise SystemExit('Unsafe runtime directory')
+    library=target/'library'
+    if not target.resolve().is_relative_to(root) or library.resolve().parent!=target.resolve() or library.is_symlink():
+        raise SystemExit('Unsafe runtime directory')
     existing=dest.is_file()
-    if existing and target.is_dir():
+    if existing and target.is_dir() and library.is_dir():
         print('Existing private configuration retained.')
         return
     if existing and hasattr(os,'geteuid') and os.geteuid()==0:
@@ -26,15 +35,24 @@ def configure(root):
                 if not value.isascii() or not value.isdecimal():raise SystemExit(f'Invalid {name} in .env')
                 saved[name]=int(value)
         uid=saved.get('APP_UID',10001);gid=saved.get('APP_GID',10001)
-    target.mkdir(parents=True,exist_ok=True,mode=0o700)
-    target.chmod(0o700)
-    if hasattr(os,'geteuid') and os.geteuid()==0:os.chown(target,uid,gid)
+    for directory in (target,library):
+        if directory.is_dir():continue
+        directory.mkdir(parents=True,exist_ok=True,mode=0o700)
+        directory.chmod(0o700)
+        if hasattr(os,'geteuid') and os.geteuid()==0:os.chown(directory,uid,gid)
     if dest.exists():
         print('Existing private configuration retained.')
         return
+    storage_backend=selected_storage_backend()
     settings={
         'MIKAN_SETUP_TOKEN':secrets.token_urlsafe(32),
         'ALIST_PASSWORD':secrets.token_urlsafe(32),
+        'SONARR_API_KEY':secrets.token_hex(32),
+        'OPENLIST_ADMIN_PASSWORD':secrets.token_urlsafe(32),
+        'MIKAN_STORAGE_BACKEND':storage_backend,
+        'OPENLIST_MANAGED':'1' if storage_backend=='openlist' else '0',
+        'ALIST_MANAGED':'1' if storage_backend=='alist' else '0',
+        'MIKAN_ANILIST_ENABLED':'0',
         'APP_UID':str(uid),'APP_GID':str(gid),'MIKAN_PORT':'8788',
         'MIKAN_SECURE_COOKIE':'0','MIKAN_URL':'https://mikanani.me',
     }

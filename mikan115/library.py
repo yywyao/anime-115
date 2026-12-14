@@ -6,6 +6,8 @@ stream; this module only stages a verified stream into the local library.
 """
 import json
 import contextlib
+import errno
+import hashlib
 import http.client
 import os
 from pathlib import Path, PurePosixPath
@@ -16,9 +18,12 @@ import datetime
 import unicodedata
 
 from .errors import AppError,ProviderError
-from . import releases
+from . import naming_templates, releases
+from .download_resume import item_lock, partial_identity, response_matches, validator
 from .subtitles import match_subtitles
-from .library_paths import migrate_library,storage_root_name,plan_root
+from .library_paths import (assert_directory_identity,check_cross_device,contained_directory,hold_download_directory,
+                            migrate_library,plan_root,rename_noreplace,resolve_root,snapshot_default_root_id)
+from .notifications import emit, enqueue, observe_episodes
 from .resource_limits import ResourceLimits
 
 
@@ -29,6 +34,8 @@ CREATE TABLE IF NOT EXISTS library_tasks (
  expected_episodes TEXT NOT NULL, aired_episodes TEXT NOT NULL DEFAULT '[]', episodes TEXT NOT NULL, missing_episodes TEXT NOT NULL,
  error TEXT NOT NULL DEFAULT '', lease_until REAL NOT NULL DEFAULT 0,
  lease_owner TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS library_roots (
+ id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, device TEXT NOT NULL, inode TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS library_items (
  id TEXT PRIMARY KEY, library_task_id TEXT NOT NULL REFERENCES library_tasks(id),
  file_id TEXT NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL,
@@ -37,16 +44,25 @@ CREATE TABLE IF NOT EXISTS library_items (
 CREATE INDEX IF NOT EXISTS library_tasks_transfer ON library_tasks(transfer_id);
 CREATE TABLE IF NOT EXISTS library_publish (
  item_id TEXT PRIMARY KEY REFERENCES library_items(id) ON DELETE CASCADE, identity TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS library_verified (
+ item_id TEXT PRIMARY KEY REFERENCES library_items(id) ON DELETE CASCADE, identity TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS library_partial (
+ item_id TEXT PRIMARY KEY REFERENCES library_items(id) ON DELETE CASCADE,
+ identity TEXT NOT NULL, etag TEXT NOT NULL, committed INTEGER NOT NULL, digest TEXT NOT NULL,
+ basename TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS library_requests (
  transfer_id TEXT NOT NULL REFERENCES transfers(id), user_id INTEGER NOT NULL REFERENCES users(id),
  status TEXT NOT NULL DEFAULT 'WAITING', error TEXT, next_retry REAL NOT NULL DEFAULT 0,
+ file_ids TEXT,
  PRIMARY KEY(transfer_id,user_id));
 CREATE TABLE IF NOT EXISTS library_postprocess (
  task_id TEXT PRIMARY KEY REFERENCES library_tasks(id), attempts INTEGER NOT NULL DEFAULT 0,
  due_at REAL NOT NULL, state TEXT NOT NULL DEFAULT 'PENDING');
 CREATE INDEX IF NOT EXISTS library_postprocess_due ON library_postprocess(state,due_at);
 '''
-_TRANSIENT={'UPSTREAM_UNAVAILABLE','UPSTREAM_HTTP_ERROR','LIBRARY_UPSTREAM_FAILED','LIBRARY_STREAM_INTERRUPTED','LIBRARY_LEASE_LOST'}
+_TRANSIENT={'UPSTREAM_UNAVAILABLE','UPSTREAM_HTTP_ERROR','LIBRARY_UPSTREAM_FAILED','LIBRARY_STREAM_INTERRUPTED',
+            'LIBRARY_LEASE_LOST','LIBRARY_RESUME_LIMIT','PAN115_RATE_LIMITED'}
+_CHECKPOINT_BYTES=8*1024*1024
 
 
 def _episodes(name, confirmed_season=None):
@@ -88,18 +104,42 @@ def _is_video(name):
 class Library:
     def __init__(self,store,workflow,root=None,catalog=None):
         self.store,self.workflow,self.catalog=store,workflow,catalog
+        self.workflow.library=self
         base=Path(store.data).resolve()
-        target=(base/'library' if root is None else Path(root).resolve())
+        target=(base/'library' if root is None else Path(root).absolute())
         if not target.is_relative_to(base):
             raise AppError('INVALID_LIBRARY_ROOT','入库目录必须位于应用数据目录内',503)
-        self.root=target
+        self.root=contained_directory(base,target)
         self.root.mkdir(parents=True,exist_ok=True)
         self.limits=ResourceLimits(store)
         with self.store.transaction() as db:
             db.executescript(_SCHEMA)
+            db.execute('''CREATE TABLE IF NOT EXISTS transfer_destination_defaults (
+                transfer_id TEXT PRIMARY KEY REFERENCES transfers(id) ON DELETE CASCADE,
+                cloud_directory_id TEXT, vps_root_id TEXT)''')
             columns={row['name'] for row in db.execute('PRAGMA table_info(library_tasks)')}
             if 'aired_episodes' not in columns:db.execute("ALTER TABLE library_tasks ADD COLUMN aired_episodes TEXT NOT NULL DEFAULT '[]'")
             if 'retry_count' not in columns:db.execute('ALTER TABLE library_tasks ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0')
+            columns={row['name'] for row in db.execute('PRAGMA table_info(library_requests)')}
+            if 'file_ids' not in columns:db.execute('ALTER TABLE library_requests ADD COLUMN file_ids TEXT')
+        if self.store.setting('destination_defaults_migration_pending')=='1':
+            root_id=snapshot_default_root_id(self)
+            with self.store.transaction() as db:
+                db.execute('UPDATE transfer_destination_defaults SET vps_root_id=? WHERE vps_root_id IS NULL',(root_id,))
+                db.execute("INSERT INTO settings VALUES('destination_defaults_migration_pending','0') ON CONFLICT(key) DO UPDATE SET value='0'")
+
+    def get_default_root(self):
+        selected=self.store.setting('library_selected_root','')
+        if selected:
+            row=self.store.one('SELECT id,path FROM library_roots WHERE id=?',(selected,))
+            if not row:raise AppError('LIBRARY_ROOT_NOT_REGISTERED','默认 VPS 目录未登记',409)
+            resolve_root(self,selected)
+            return {'id':row['id'],'name':row['path'] or '/'}
+        from .library_paths import storage_root_name
+        return {'id':None,'name':self.store.setting('library_root_name') or storage_root_name(self.store)}
+
+    def snapshot_root_id(self,root_id=None):
+        return snapshot_default_root_id(self,root_id)
 
     @staticmethod
     def _user_id(user):
@@ -123,30 +163,52 @@ class Library:
         if season is not None and record['season']!=season:return set()
         return {(record['season'],number) for number in json.loads(record['episodes']) if type(number) is int and 0<number<=9999}
 
-    def _destination(self,tid,task_id):
+    def _destination(self,tid,task_id,subdirectory='',root_id=None):
         layout=getattr(self.workflow,'layout',None)
         series=layout.row(tid) if layout else None
+        base=resolve_root(self,root_id)
         if series and series['status']=='PUBLISHED':
             name=str(series['series_name'])
             if self._safe_name(name).parts!=(name,):raise AppError('UNSAFE_LIBRARY_PATH','系列目录无效',409)
-            target=(self.root/storage_root_name(self.store)/name).resolve()
+            target=base/name
             if series.get('directory_mode') in {'season','custom'}:
                 season_name=str(series.get('target_name') or '')
                 if self._safe_name(season_name).parts!=(season_name,):raise AppError('UNSAFE_LIBRARY_PATH','季目录无效',409)
-                target=(target/season_name).resolve()
-        else:target=(self.root/storage_root_name(self.store)/'未分类'/task_id).resolve()
-        if not target.is_relative_to(self.root):raise AppError('UNSAFE_LIBRARY_PATH','入库目录不安全',503)
-        return target
+                target=target/season_name
+        else:target=base/'未分类'/task_id
+        if subdirectory:
+            if not series or series['status']!='PUBLISHED':
+                raise AppError('FILES_ORGANIZING','请先完成系列和季集整理',409)
+            target=target/naming_templates.vps_subdirectory(subdirectory)
+        return contained_directory(self.root,target)
 
-    @staticmethod
-    def _reserve_targets(db,items):
-        """A shared series directory cannot adopt another task's equal-size file."""
+    def _reserve_targets(self,db,items):
+        """Defer hashing to the worker, outside the reservation transaction."""
         existing={unicodedata.normalize('NFKC',str(Path(r['target_path']).resolve())).casefold()
                   for r in db.execute('SELECT target_path FROM library_items')}
         for item in items:
             target=Path(item[5]);key=unicodedata.normalize('NFKC',str(target.resolve())).casefold()
-            if key in existing or target.exists():raise AppError('LIBRARY_FILE_CONFLICT','系列中已有同名文件，未覆盖，请核对文件名',409)
+            if (key in existing or os.path.lexists(target)) and not (target.is_file() and not target.is_symlink() and self._source_digest(item[2],db)):
+                raise AppError('LIBRARY_FILE_CONFLICT','系列中已有同名文件，未覆盖，请核对文件名',409)
             existing.add(key)
+
+    @staticmethod
+    def _source_digest(file_id,db):
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='cloud_outputs'").fetchone():return ''
+        row=db.execute("SELECT digest FROM cloud_outputs WHERE file_id=? AND status='DONE'",(file_id,)).fetchone()
+        return row['digest'] if row else ''
+
+    def _reuse_local_file(self,row,item,target):
+        with contextlib.closing(self.store.connect()) as db:expected=self._source_digest(item['file_id'],db)
+        identity=self._file_identity(target)
+        if not expected or not identity or target.stat().st_size!=item['size']:return False
+        def nofollow(path,flags):return os.open(path,flags|getattr(os,'O_NOFOLLOW',0))
+        with open(target,'rb',opener=nofollow) as source:
+            if hashlib.file_digest(source,'sha1').hexdigest()!=expected or self._file_identity(target)!=identity:return False
+        with self.store.transaction() as db:
+            if not self._lease_owned(row,db):raise ProviderError('LIBRARY_LEASE_LOST','入库任务已由其他工作进程接管')
+            db.execute('INSERT OR REPLACE INTO library_publish VALUES(?,?)',(item['id'],identity))
+        return True
 
     def _task_row(self,library_id):
         return self.store.one('SELECT * FROM library_tasks WHERE id=?',(library_id,))
@@ -181,16 +243,15 @@ class Library:
                     db.execute("UPDATE library_tasks SET status='QUEUED',error='',lease_until=0,lease_owner=NULL,updated_at=? WHERE id=?",(time.time(),row['id']))
             return self.task(user,row['id'])
         if row['status']=='DOWNLOADING':raise AppError('LIBRARY_TASK_BUSY','入库任务正在处理，请稍后再选择文件',409)
-        root=Path(row['root_path']).resolve()
-        if not root.is_relative_to(self.root):raise AppError('UNSAFE_LIBRARY_PATH','入库目录不安全',503)
+        root=contained_directory(self.root,Path(row['root_path']))
         taken={str(Path(item['target_path']).resolve()) for item in existing};items=[];pairs=set()
         metadata=json.loads(row['metadata'] or '{}');season=metadata.get('season')
         for file_id in new_ids:
             file=source_files[file_id];relative=self._safe_name(str(file.get('name') or ''))
             try:size=int(file.get('size'))
             except (TypeError,ValueError):raise AppError('LIBRARY_SIZE_INVALID','文件大小未确认',409)
-            target=str((root/relative).resolve())
-            if not Path(target).is_relative_to(root) or target in taken:raise AppError('LIBRARY_FILE_CONFLICT','本地入库文件路径冲突',409)
+            target=str(root/relative)
+            if (root/relative).resolve()!=Path(target) or target in taken:raise AppError('LIBRARY_FILE_CONFLICT','本地入库文件路径冲突',409)
             taken.add(target)
             if _is_video(str(relative)):pairs.update(self.episodes_for(file_id,str(relative),season))
             items.append((secrets.token_hex(16),row['id'],file_id,str(relative),size,target,'QUEUED',''))
@@ -253,6 +314,7 @@ class Library:
         if len(set(ids))!=len(ids) or any(value not in source_files for value in ids):
             raise AppError('LIBRARY_FILE_ID_INVALID','入库文件未通过任务校验',409)
         season,expected,aired=self._catalog_episodes(mikan_id)
+        media_type=self._catalog_media_type(mikan_id)
         lock=getattr(self.workflow,'connection_lock',None)
         with lock if lock is not None else contextlib.nullcontext():
             self.migrate_root()
@@ -266,11 +328,17 @@ class Library:
                 ids.extend(key for key,(video,_) in match_subtitles(videos,paths).items() if video in chosen and key not in chosen)
             existing=self.store.one('SELECT * FROM library_tasks WHERE transfer_id=? ORDER BY created_at DESC LIMIT 1',(str(tid),))
             if existing:return self._extend_existing(user,existing,source_files,ids,owner,following)
-            task_id=secrets.token_hex(16);now=time.time();root=self._destination(tid,task_id)
+            subdirectory=naming.get('vps_subdirectory') or ''
+            destination_defaults=self.store.one('SELECT vps_root_id FROM transfer_destination_defaults WHERE transfer_id=?',(str(tid),))
+            root_id=naming.get('vps_root_id') or (destination_defaults['vps_root_id'] if destination_defaults else None) or self.store.setting('library_selected_root')
+            task_id=secrets.token_hex(16);now=time.time();root=self._destination(tid,task_id,subdirectory,root_id)
             if not root.is_relative_to(self.root):raise AppError('UNSAFE_LIBRARY_PATH','入库目录不安全',503)
             metadata={'mikan_id':mikan_id,'title':str(source.get('title') or ''),'season':season,
                       'transfer_id':str(tid),'release_hash':str(naming.get('resource_hash') or source.get('infohash') or ''),
                       'owner_is_admin':bool(user.get('is_admin'))}
+            if media_type:metadata['media_type']=media_type
+            if subdirectory:metadata['vps_subdirectory']=subdirectory
+            if root_id:metadata['vps_root_id']=root_id
             pairs=set()
             items=[]
             for file_id in ids:
@@ -300,28 +368,53 @@ class Library:
         """Durable, explicit VPS intent; a cloud-only action never creates one."""
         data=data or {}
         source=self.workflow.get(user,tid)
+        owner=self._user_id(user)
+        selection=None
         if data:
             if source['state']!='FILES_READY':raise AppError('FILES_NOT_READY','转存完成后可选择文件',409)
-            return self.enqueue(user,tid,data)
+            requested=data.get('file_ids')
+            if not isinstance(requested,list) or not requested:
+                raise AppError('LIBRARY_FILES_REQUIRED','请选择要入库的文件',400)
+            source_files={str(f['id']):f for f in source.get('files') or [] if f.get('id') is not None}
+            selection=[str(value) for value in requested]
+            if len(set(selection))!=len(selection) or any(value not in source_files for value in selection):
+                raise AppError('LIBRARY_FILE_ID_INVALID','入库文件未通过任务校验',409)
         with self.store.transaction() as db:
-            db.execute("INSERT INTO library_requests(transfer_id,user_id) VALUES(?,?) ON CONFLICT(transfer_id,user_id) DO UPDATE SET status='WAITING',error=NULL,next_retry=0",(tid,self._user_id(user)))
-        self.enqueue_requests(tid)
+            db.execute("INSERT INTO library_requests(transfer_id,user_id,file_ids) VALUES(?,?,?) ON CONFLICT(transfer_id,user_id) DO UPDATE SET status='WAITING',error=NULL,next_retry=0,file_ids=excluded.file_ids",
+                       (tid,owner,json.dumps(selection) if selection is not None else None))
+        self.enqueue_requests(tid,raise_errors=bool(selection))
         return self.task(user,tid)
 
-    def enqueue_requests(self,tid=None):
+    def _enqueue_ready(self,tid,state):
+        if state!='FILES_READY':return False
+        layout=getattr(self.workflow,'layout',None)
+        if layout and not layout.ready(tid):return False
+        naming=self.store.one('SELECT auto_rename,status FROM transfer_naming WHERE transfer_id=?',(tid,))
+        return not naming or not naming['auto_rename'] or naming['status']=='DONE'
+
+    def enqueue_requests(self,tid=None,*,raise_errors=False):
         rows=self.store.all('''SELECT r.*,u.is_admin,t.state FROM library_requests r JOIN users u ON u.id=r.user_id
             JOIN transfers t ON t.id=r.transfer_id WHERE r.status='WAITING' AND r.next_retry<=? AND u.disabled=0'''+
             (' AND r.transfer_id=?' if tid else '')+' LIMIT 10',(time.time(),tid) if tid else (time.time(),))
         for row in rows:
-            if row['state']!='FILES_READY':continue
-            layout=getattr(self.workflow,'layout',None)
-            if layout and not layout.ready(row['transfer_id']):continue
-            naming=self.store.one('SELECT * FROM transfer_naming WHERE transfer_id=?',(row['transfer_id'],))
-            if naming and naming['auto_rename'] and naming['status']!='DONE':continue
-            with self.workflow.connection_lock:
-                try:self.enqueue({'id':row['user_id'],'is_admin':row['is_admin']},row['transfer_id'])
+            if not self._enqueue_ready(row['transfer_id'],row['state']):continue
+            try:selection=json.loads(row['file_ids']) if row['file_ids'] is not None else None
+            except (TypeError,ValueError):
+                with self.store.transaction() as db:
+                    db.execute("UPDATE library_requests SET error=?,next_retry=? WHERE transfer_id=? AND user_id=?",
+                               ('入库文件选择已损坏，请重新选择',time.time()+60,row['transfer_id'],row['user_id']))
+                if raise_errors:raise AppError('LIBRARY_REQUEST_INVALID','入库文件选择已损坏，请重新选择',409)
+                continue
+            data={'file_ids':selection} if selection is not None else None
+            lock=getattr(self.workflow,'connection_lock',None)
+            with lock if lock is not None else contextlib.nullcontext():
+                try:self.enqueue({'id':row['user_id'],'is_admin':row['is_admin']},row['transfer_id'],data)
                 except AppError as error:
                     with self.store.transaction() as db:db.execute('UPDATE library_requests SET error=?,next_retry=? WHERE transfer_id=? AND user_id=?',(error.message,time.time()+60,row['transfer_id'],row['user_id']))
+                    if raise_errors and error.code not in {'FILES_NOT_READY','FILES_ORGANIZING'}:
+                        with self.store.transaction() as db:
+                            db.execute("DELETE FROM library_requests WHERE transfer_id=? AND user_id=? AND status='WAITING'",(row['transfer_id'],row['user_id']))
+                        raise
                 else:
                     with self.store.transaction() as db:db.execute("UPDATE library_requests SET status='SUBMITTED',error=NULL WHERE transfer_id=? AND user_id=?",(row['transfer_id'],row['user_id']))
 
@@ -349,9 +442,26 @@ class Library:
                          and isinstance(e.get('air_date'),str) and e.get('air_date')[:10] <= today})
         return season,expected,aired
 
+    def _catalog_media_type(self,mikan_id):
+        if not mikan_id or self.catalog is None:return ''
+        try:
+            work=self.catalog.work(mikan_id) or {}
+            has_scope=hasattr(self.catalog,'tmdb_scope')
+            scope=self.catalog.tmdb_scope(work) if has_scope else None
+            if has_scope and not scope:return ''
+            media_type=str(scope[0] if scope else work.get('media_type') or '').lower()
+            return media_type if media_type in {'tv','movie'} else ''
+        except Exception:return ''
+
     def _claim(self,library_id=None):
         lock=getattr(self.workflow,'connection_lock',None)
         with lock if lock is not None else contextlib.nullcontext():return self._claim_locked(library_id)
+
+    def _notify_download_limits(self, db, reasons):
+        if '已达到流量配额' in reasons:
+            enqueue(self.store,db,'quota_reached',self.limits.period())
+        if '磁盘空间不足' in reasons:
+            enqueue(self.store,db,'disk_low',int(time.time())//86400)
 
     def _claim_locked(self,library_id=None):
         now=time.time();owner=secrets.token_hex(8)
@@ -363,8 +473,7 @@ class Library:
             row=dict(candidate)
             if row['status'] not in {'QUEUED','PAUSED','DOWNLOADING'} or row['lease_until']>now:
                 continue
-            pending=self.store.one("SELECT COALESCE(SUM(size),0) AS bytes FROM library_items WHERE library_task_id=? AND status!='COMPLETE'",(row['id'],))
-            expected=int(pending['bytes'] if pending else 0)
+            expected=self._pending_bytes(row['id'])
             check=self.limits.check(row['root_path'],expected)
             with self.store.transaction() as db:
                 eligible=db.execute("SELECT 1 FROM library_tasks WHERE id=? AND status IN ('QUEUED','PAUSED','DOWNLOADING') AND lease_until<=?",(row['id'],now)).fetchone()
@@ -376,6 +485,7 @@ class Library:
                 if not reserved:
                     db.execute('DELETE FROM traffic_reservations WHERE task_id=?',(row['id'],))
                     db.execute("UPDATE library_tasks SET status='PAUSED',error=?,lease_until=0,lease_owner=NULL,updated_at=? WHERE id=?",(error,now,row['id']))
+                    self._notify_download_limits(db,check['reasons'] if not check['allowed'] else (error,))
                     continue
                 db.execute("UPDATE library_tasks SET status='DOWNLOADING',error='',lease_until=?,lease_owner=?,updated_at=? WHERE id=?",(now+180,owner,now,row['id']))
             row['status']='DOWNLOADING';row['lease_owner']=owner;return row
@@ -398,7 +508,42 @@ class Library:
             and float(current['lease_until'] or 0) > time.time()
         )
 
+    def _local_notice(self,task_id):
+        """A COMPLETE label alone is not evidence of readable physical media."""
+        row=self._task_row(task_id)
+        if not row:return None
+        metadata=json.loads(row['metadata'] or '{}')
+        season=metadata.get('season')
+        scope='mikan:'+str(metadata['mikan_id']) if str(metadata.get('mikan_id') or '').isdigit() else ''
+        if not scope or type(season) is not int:return None
+        episodes=set()
+        for item in self.store.all('''SELECT i.*,v.identity FROM library_items i
+                JOIN library_verified v ON v.item_id=i.id WHERE i.library_task_id=? AND i.status='COMPLETE' ''',(task_id,)):
+            if not _is_video(item['name']) or int(item['size'])<=0:continue
+            path=Path(item['target_path'])
+            try:
+                if path.resolve()!=path or not path.is_relative_to(self.root.resolve()):continue
+                if not item['identity'] or self._file_identity(path)!=item['identity']:continue
+                def nofollow(name,flags):return os.open(name,flags|getattr(os,'O_NOFOLLOW',0))
+                with open(path,'rb',opener=nofollow) as source:
+                    if os.fstat(source.fileno()).st_size!=int(item['size']) or not source.read(1):continue
+                    source.seek(-1,os.SEEK_END)
+                    if not source.read(1) or self._file_identity(path)!=item['identity']:continue
+                episodes.update(number for item_season,number in self.episodes_for(item['file_id'],item['name'],season)
+                                if item_season in (None,season))
+            except OSError:continue
+        title=metadata.get('title')
+        naming=self.store.one('SELECT metadata FROM transfer_naming WHERE transfer_id=?',(row['transfer_id'],))
+        if naming:
+            identity=(json.loads(naming['metadata'] or '{}').get('naming_identity') or {})
+            title=identity.get('name') or title
+        return row['owner_user_id'],scope,season,episodes,title
+
     def _finish(self,task_id,status,error='',owner=None):
+        notice=None
+        if status=='COMPLETE':
+            try:notice=self._local_notice(task_id)
+            except (OSError,ValueError,TypeError,AppError):pass
         with self.store.transaction() as db:
             params=[status,error,time.time(),task_id]
             guard=''
@@ -406,10 +551,10 @@ class Library:
                 guard=" AND status='DOWNLOADING' AND lease_owner=?"
                 params.append(owner)
             updated=db.execute('UPDATE library_tasks SET status=?,error=?,lease_until=0,lease_owner=NULL,updated_at=? WHERE id=?'+guard,params)
-            if updated.rowcount and status=='COMPLETE':
-                from .notifications import enqueue
-                enqueue(self.store,db,'vps_ready',task_id)
-                if getattr(self,'media',None):
+            if updated.rowcount and status in {'COMPLETE','FAILED'}:
+                enqueue(self.store,db,'vps_ready' if status=='COMPLETE' else 'vps_failed',task_id)
+                if notice:observe_episodes(self.store,db,'local_ready',*notice)
+                if status=='COMPLETE' and getattr(self,'media',None):
                     nfo=db.execute("SELECT 1 FROM settings WHERE key='nfo_enabled' AND value='1'").fetchone()
                     if nfo or db.execute('SELECT 1 FROM media_servers WHERE enabled=1 LIMIT 1').fetchone():
                         db.execute("""INSERT INTO library_postprocess(task_id,due_at) VALUES(?,?) ON CONFLICT(task_id) DO UPDATE SET
@@ -418,38 +563,164 @@ class Library:
             self.limits.release(task_id)
 
     def _download_item(self,row,item):
+        if not re.fullmatch('[a-f0-9]{32}',item['id']):
+            raise AppError('UNSAFE_LIBRARY_PATH','下载文件标识无效',409)
+        lock_dir=self.store.data.resolve()/'download-locks'
+        lock_dir.mkdir(mode=0o700,exist_ok=True)
+        if lock_dir.resolve()!=lock_dir:
+            raise AppError('UNSAFE_LIBRARY_PATH','下载锁目录无效',409)
+        # Use a bounded set of locks and release them automatically if a process exits.
+        with item_lock(lock_dir/item['id'][:3]):
+            self._write_download(row,item)
+
+    @staticmethod
+    def _partial_path(item,basename,directory=None):
+        if not re.fullmatch(r'\.anime115-part-[a-f0-9]{32}',basename or ''):
+            raise AppError('UNSAFE_LIBRARY_PATH','下载临时文件标识无效',409)
+        return (directory or Path(item['target_path']).parent)/basename
+
+    def _pending_bytes(self,task_id):
+        items=self.store.all("""SELECT i.*,p.identity,p.etag,p.committed,p.digest,p.basename,j.identity AS published
+            FROM library_items i LEFT JOIN library_partial p ON p.item_id=i.id
+            LEFT JOIN library_publish j ON j.item_id=i.id
+            WHERE i.library_task_id=? AND i.status!='COMPLETE'""",(task_id,))
+        expected=0
+        for item in items:
+            target=Path(item['target_path'])
+            if item['published'] and target.resolve()==target and self._file_identity(target)==item['published']:
+                continue
+            expected+=item['size']
+            if item['etag'] and item['digest'] and 0<item['committed']<item['size']:
+                try:
+                    path=self._partial_path(item,item['basename'])
+                    info=path.lstat()
+                    if path.resolve()==path and partial_identity(info)==item['identity'] and info.st_size>=item['committed']:
+                        expected-=item['committed']
+                except (AppError,OSError):pass
+        return expected
+
+    def _checkpoint(self,row,item,output,etag,written,digest):
+        identity=partial_identity(os.fstat(output.fileno()))
+        if not identity:return
+        output.flush();os.fsync(output.fileno())
+        with self.store.transaction() as db:
+            if not self._lease_owned(row,db):raise ProviderError('LIBRARY_LEASE_LOST','下载任务已由其他进程接管')
+            db.execute('INSERT OR REPLACE INTO library_partial VALUES(?,?,?,?,?,?)',
+                       (item['id'],identity,etag,written,digest,Path(output.name).name))
+
+    def _clear_partial(self,item,path):
+        row=self.store.one('SELECT identity FROM library_partial WHERE item_id=?',(item['id'],))
+        if row and path.exists():
+            info=path.lstat()
+            if not path.is_symlink() and f'{info.st_dev}:{info.st_ino}'==row['identity']:
+                path.unlink()
+        with self.store.transaction() as db:db.execute('DELETE FROM library_partial WHERE item_id=?',(item['id'],))
+
+    def _reserve_restart(self,row):
+        expected=self._pending_bytes(row['id'])
+        check=self.limits.check(row['root_path'],expected,include_concurrency=False)
+        if not check['allowed']:
+            with self.store.transaction() as db:
+                self._notify_download_limits(db,check['reasons'])
+            raise ProviderError('LIBRARY_RESUME_LIMIT','上游拒绝续传，剩余配额不足以重新下载')
+        with self.store.transaction() as db:
+            if not self._lease_owned(row,db):raise ProviderError('LIBRARY_LEASE_LOST','下载任务已由其他进程接管')
+            reserved,error=self.limits.reserve(row['id'],expected,connection=db,free_bytes=check['free_bytes'])
+            if not reserved:self._notify_download_limits(db,(error,))
+        if not reserved:raise ProviderError('LIBRARY_RESUME_LIMIT','上游拒绝续传，剩余配额不足以重新下载')
+
+    def _write_download(self,row,item):
         if not self._lease_owned(row):
             raise ProviderError('LIBRARY_LEASE_LOST','入库任务已由其他工作进程接管，请稍后重试')
         target=Path(item['target_path'])
         if target.resolve()!=target or not target.is_relative_to(self.root):raise AppError('UNSAFE_LIBRARY_PATH','入库目录不安全',503)
-        target.parent.mkdir(parents=True,exist_ok=True)
+        root_id=json.loads(row['metadata'] or '{}').get('vps_root_id')
+        approved=resolve_root(self,root_id,with_identity=True) if root_id else None
+        if approved and not target.is_relative_to(approved[0]):
+            raise AppError('LIBRARY_ROOT_CHANGED','下载目标超出已登记目录',409)
+        with hold_download_directory(self.root,target.parent,approved) as (directory,descriptor):
+            self._write_download_to(row,item,target,directory,descriptor,approved)
+
+    def _write_download_to(self,row,item,destination,directory,descriptor,approved):
+        target=directory/destination.name
+        partial=self.store.one('SELECT * FROM library_partial WHERE item_id=?',(item['id'],))
+        temp=self._partial_path(item,partial['basename'] if partial else '.anime115-part-'+secrets.token_hex(16),directory)
         if target.exists():
             journal=self.store.one('SELECT identity FROM library_publish WHERE item_id=?',(item['id'],))
-            if journal and self._file_identity(target)==journal['identity']:return
+            if (journal and self._file_identity(target)==journal['identity']) or self._reuse_local_file(row,item,target):
+                self._confirm_download_directory(destination,descriptor,approved)
+                self._clear_partial(item,temp)
+                return
             raise AppError('LIBRARY_FILE_CONFLICT','本地文件已存在，未覆盖',409)
-        stream=None;temp=None;written=0;last_renew=time.time();started=time.monotonic()
+        stream=None;written=0;last_renew=time.time();started=time.monotonic();retain=False
+        size=int(item['size'])
+        digest=hashlib.sha256()
+        with contextlib.closing(self.store.connect()) as db:expected_digest=self._source_digest(item['file_id'],db)
+        source_digest=hashlib.sha1() if expected_digest else None
         meter=self.limits.meter('vps_download',task_id=row['id'],lease_owner=row['lease_owner'])
+        def private_file(path,flags):
+            return os.open(path,flags|getattr(os,'O_NOFOLLOW',0),0o600)
         try:
             owner=json.loads(row['metadata'])
-            file_info,stream=self.workflow.download({'id':row['owner_user_id'],'is_admin':bool(owner.get('owner_is_admin'))},row['transfer_id'],item['file_id'])
-            if str(file_info.get('id'))!=str(item['file_id']) or int(file_info.get('size'))!=int(item['size']):
+            identity={'id':row['owner_user_id'],'is_admin':bool(owner.get('owner_is_admin'))}
+            download=(identity,row['transfer_id'],item['file_id'])
+            if temp.exists() or temp.is_symlink():
+                info=temp.lstat()
+                if not partial or partial_identity(info)!=partial['identity']:
+                    raise AppError('UNSAFE_LIBRARY_PATH','下载临时文件身份无法确认',409)
+                if partial['etag'] and 0<partial['committed']<size and info.st_size>=partial['committed']:
+                    with open(temp,'rb',opener=private_file) as prefix:
+                        if partial_identity(os.fstat(prefix.fileno()))!=partial['identity']:
+                            raise AppError('UNSAFE_LIBRARY_PATH','断点续传临时文件已变化',409)
+                        left=partial['committed']
+                        while left and (block:=prefix.read(min(left,1024*1024))):
+                            digest.update(block);left-=len(block)
+                            if source_digest is not None:source_digest.update(block)
+                    if not left and digest.hexdigest()==partial['digest']:
+                        written=partial['committed']
+            offset=written
+            if offset:
+                try:file_info,stream=self.workflow.download(*download,f'bytes={offset}-')
+                except AppError as error:
+                    if error.code!='UPSTREAM_HTTP_ERROR':raise
+                if stream is None or not response_matches(stream,size,offset=offset,etag=partial['etag']):
+                    if stream is not None:stream.close();stream=None
+                    offset=written=0
+            if not offset:
+                self._clear_partial(item,temp)
+                if partial and partial['committed']:self._reserve_restart(row)
+                temp=self._partial_path(item,'.anime115-part-'+secrets.token_hex(16),directory)
+                digest=hashlib.sha256()
+                if source_digest is not None:source_digest=hashlib.sha1()
+                file_info,stream=self.workflow.download(*download)
+            if str(file_info.get('id'))!=str(item['file_id']) or int(file_info.get('size'))!=size:
                 raise AppError('LIBRARY_FILE_CHANGED','任务文件已改变，未写入本地目录',409)
-            if getattr(stream,'status',200) not in (200,206):raise AppError('LIBRARY_UPSTREAM_FAILED','Alist 未返回文件流',502)
-            target.parent.mkdir(parents=True,exist_ok=True)
-            temp=target.parent/('.part-'+secrets.token_hex(12))
+            if not response_matches(stream,size,offset=offset,etag=partial['etag'] if offset else ''):
+                raise AppError('LIBRARY_SIZE_MISMATCH','上游文件范围或长度校验失败',409)
+            etag=validator(stream)
             rate=self.limits.config()['bandwidth_limit_bps']
             chunk_size=min(1024*1024,max(1,rate//2)) if rate else 1024*1024
-            with open(temp,'xb') as output:
+            with open(temp,'r+b' if offset else 'xb',opener=private_file) as output:
+                if offset:
+                    if partial_identity(os.fstat(output.fileno()))!=partial['identity']:
+                        raise AppError('UNSAFE_LIBRARY_PATH','断点续传临时文件已变化',409)
+                    output.seek(offset);output.truncate()
+                else:self._checkpoint(row,item,output,etag,0,digest.hexdigest())
+                last_checkpoint=offset
                 while True:
                     try:chunk=stream.read(chunk_size)
                     except (OSError,http.client.HTTPException):
+                        if etag and 0<written<size:self._checkpoint(row,item,output,etag,written,digest.hexdigest())
                         raise ProviderError('LIBRARY_STREAM_INTERRUPTED','下载连接中断，稍后重试') from None
                     if not chunk:break
                     written+=len(chunk);meter.add(len(chunk))
-                    if written>int(item['size']):raise AppError('LIBRARY_SIZE_MISMATCH','文件大小校验失败，未提交入库文件',409)
-                    output.write(chunk)
+                    if written>size:raise AppError('LIBRARY_SIZE_MISMATCH','文件大小校验失败，未提交入库文件',409)
+                    output.write(chunk);digest.update(chunk)
+                    if source_digest is not None:source_digest.update(chunk)
+                    if etag and written<size and written-last_checkpoint>=_CHECKPOINT_BYTES:
+                        self._checkpoint(row,item,output,etag,written,digest.hexdigest());last_checkpoint=written
                     if rate:
-                        expected_elapsed=written/float(rate)
+                        expected_elapsed=(written-offset)/float(rate)
                         delay=expected_elapsed-(time.monotonic()-started)
                         if delay>0:time.sleep(min(delay,5))
                     if time.time()-last_renew>=30:
@@ -459,22 +730,56 @@ class Library:
                             raise ProviderError('LIBRARY_LEASE_LOST','入库任务已由其他工作进程接管，请稍后重试')
                         last_renew=time.time()
                 output.flush();os.fsync(output.fileno())
-            if written!=int(item['size']):raise AppError('LIBRARY_SIZE_MISMATCH','文件大小校验失败，未提交入库文件',409)
-            identity=self._file_identity(temp)
-            with self.store.transaction() as db:
-                if not self._lease_owned(row,db):raise ProviderError('LIBRARY_LEASE_LOST','入库任务已由其他工作进程接管，请稍后重试')
-                db.execute('INSERT OR REPLACE INTO library_publish VALUES(?,?)',(item['id'],identity or ''))
-            with self.store.transaction() as db:
-                if not self._lease_owned(row,db):raise ProviderError('LIBRARY_LEASE_LOST','入库任务已由其他工作进程接管，请稍后重试')
-                try:os.link(temp,target)
-                except FileExistsError:raise AppError('LIBRARY_FILE_CONFLICT','本地文件已存在且未覆盖',409) from None
-            os.unlink(temp)
-        except OSError:
+                if 0<written<size and etag:
+                    self._checkpoint(row,item,output,etag,written,digest.hexdigest())
+                    raise ProviderError('LIBRARY_STREAM_INTERRUPTED','下载未接收完整，稍后继续')
+            if written!=size:raise AppError('LIBRARY_SIZE_MISMATCH','文件大小校验失败，未提交入库文件',409)
+            if source_digest is not None and source_digest.hexdigest()!=expected_digest:
+                raise AppError('LIBRARY_INTEGRITY_MISMATCH','文件内容校验失败，未提交入库文件',409)
+            with open(temp,'rb',opener=private_file) as confirmed:
+                state=os.fstat(confirmed.fileno())
+                marker=self.store.one('SELECT identity FROM library_partial WHERE item_id=?',(item['id'],))
+                if not marker or partial_identity(state)!=marker['identity'] or state.st_size!=size:
+                    raise AppError('UNSAFE_LIBRARY_PATH','下载临时文件已变化，未提交入库文件',409)
+                self._confirm_download_directory(destination,descriptor,approved)
+                identity=f'{state.st_dev}:{state.st_ino}:{state.st_size}:{state.st_mtime_ns}'
+                with self.store.transaction() as db:
+                    if not self._lease_owned(row,db):raise ProviderError('LIBRARY_LEASE_LOST','入库任务已由其他工作进程接管，请稍后重试')
+                    db.execute('INSERT OR REPLACE INTO library_publish VALUES(?,?)',(item['id'],identity))
+                with self.store.transaction() as db:
+                    if not self._lease_owned(row,db):raise ProviderError('LIBRARY_LEASE_LOST','入库任务已由其他工作进程接管，请稍后重试')
+                    # Windows needs the source file closed for a native rename.
+                    # The parent is pinned for the entire download on both platforms.
+                    if os.name=='nt':confirmed.close()
+                    if self._file_identity(temp)!=identity:
+                        raise AppError('UNSAFE_LIBRARY_PATH','下载临时文件已变化，未提交入库文件',409)
+                    try:
+                        if descriptor is not None:
+                            rename_noreplace(temp.name,destination.name,directory_fd=descriptor)
+                        else:rename_noreplace(temp,target)
+                    except FileExistsError:raise AppError('LIBRARY_FILE_CONFLICT','本地文件已存在且未覆盖',409) from None
+                    except OSError as error:
+                        check_cross_device(error)
+                        raise
+                    if self._file_identity(target)!=identity:
+                        raise AppError('UNSAFE_LIBRARY_PATH','入库文件身份变化，请核对',409)
+        except AppError as error:
+            retain=error.code in _TRANSIENT or error.code=='LIBRARY_CROSS_DEVICE'
+            raise
+        except OSError as error:
+            if error.errno==errno.ENOSPC:
+                emit(self.store,'disk_low',int(time.time())//86400)
             raise AppError('LIBRARY_WRITE_FAILED','本地文件写入失败，未提交入库文件',507)
         finally:
             meter.flush()
             if stream is not None:stream.close()
-            if temp is not None and temp.exists():temp.unlink()
+            if not retain:self._clear_partial(item,temp)
+
+    def _confirm_download_directory(self,destination,descriptor,approved):
+        parent=contained_directory(self.root,destination.parent)
+        if approved:assert_directory_identity(approved,approved[0].stat())
+        if descriptor is not None and not os.path.samestat(parent.stat(),os.fstat(descriptor)):
+            raise AppError('UNSAFE_LIBRARY_PATH','入库目录发生变化，未提交入库文件',409)
 
     @staticmethod
     def _file_identity(path):
@@ -495,20 +800,24 @@ class Library:
                     with self.store.transaction() as db:
                         if not self._lease_owned(row,db):raise ProviderError('LIBRARY_LEASE_LOST','入库任务已由其他工作进程接管，请稍后重试')
                         db.execute("UPDATE library_items SET status='COMPLETE',error='' WHERE id=?",(item['id'],))
+                        db.execute('INSERT OR REPLACE INTO library_verified SELECT item_id,identity FROM library_publish WHERE item_id=? AND identity<>\'\'',(item['id'],))
                         db.execute('DELETE FROM library_publish WHERE item_id=?',(item['id'],))
                 except AppError as error:
+                    status = 'QUEUED' if error.code == 'PAN115_RATE_LIMITED' else 'FAILED'
                     with self.store.transaction() as db:
-                        if self._lease_owned(row,db):db.execute("UPDATE library_items SET status='FAILED',error=? WHERE id=?",(error.message,item['id']))
+                        if self._lease_owned(row,db):db.execute('UPDATE library_items SET status=?,error=? WHERE id=?',(status,error.message,item['id']))
                     raise
             self._finish(library_id,'COMPLETE',owner=row.get('lease_owner'))
         except AppError as error:
             self.store.log('error','library','TASK_ERROR',row['transfer_id'],code=error.code)
-            if error.code in _TRANSIENT and row['retry_count']<6:
-                now=time.time();due=now+min(1800,30*2**row['retry_count'])
+            rate_limited = error.code == 'PAN115_RATE_LIMITED'
+            if rate_limited or (error.code in _TRANSIENT and row['retry_count']<6):
+                now=time.time()
+                delay=getattr(error,'retry_after',120) if rate_limited else min(1800,30*2**row['retry_count'])
                 with self.store.transaction() as db:
-                    updated=db.execute("""UPDATE library_tasks SET status='QUEUED',retry_count=retry_count+1,
+                    updated=db.execute("""UPDATE library_tasks SET status='QUEUED',retry_count=retry_count+?,
                         lease_until=?,lease_owner=NULL,error=?,updated_at=? WHERE id=? AND lease_owner=?""",
-                               (due,error.message,now,library_id,row['lease_owner']))
+                                (int(not rate_limited),now+delay,error.message,now,library_id,row['lease_owner']))
                 if updated.rowcount:
                     self.limits.release(library_id)
             else:self._finish(library_id,'FAILED',error.message,row.get('lease_owner'))
@@ -553,7 +862,13 @@ class Library:
         metadata={'title_zh':title,'original_title':work.get('title_original'),'tmdb_id':scope[1],
                   'year':work.get('year'),'media_type':scope[0]}
         layout=self.workflow.layout.row(row['transfer_id']) if self.workflow.layout else None
-        if series_path is None:series_path=self.root/storage_root_name(self.store)/layout['series_name'] if layout else Path(row['root_path'])
+        if series_path is None:
+            series_path=Path(row['root_path'])
+            if layout:
+                subdirectory=json.loads(row['metadata'] or '{}').get('vps_subdirectory')
+                if subdirectory:series_path=series_path.parent
+                if layout['directory_mode'] in {'season','custom'}:series_path=series_path.parent
+            contained_directory(self.root,series_path)
         for item in items:
             numbers=self.episodes_for(item['file_id'],item['name'],scope[2])
             episode=None
@@ -603,7 +918,9 @@ class Library:
         if user is not None:self._authorize(user,row)
         items=self.store.all('SELECT file_id,name,size,status,error FROM library_items WHERE library_task_id=? ORDER BY name',(row['id'],))
         metadata=json.loads(row['metadata']);expected=json.loads(row['expected_episodes']);episodes=json.loads(row['episodes'])
-        return {'available':True,'task_id':row['id'],'transfer_id':row['transfer_id'],'status':row['status'].lower(),'state':row['status'].lower(),'error':row['error'],
+        registration=self.store.one('SELECT state,updated_at FROM sonarr_library_jobs WHERE task_id=?',(row['id'],)) if self.store.one("SELECT 1 FROM sqlite_master WHERE name='sonarr_library_jobs'") else None
+        registered=bool(registration and registration['state']=='DONE' and registration['updated_at']>=row['updated_at'] and row['status']=='COMPLETE')
+        return {'sonarr_registered':registered,'available':True,'task_id':row['id'],'transfer_id':row['transfer_id'],'status':row['status'].lower(),'state':row['status'].lower(),'error':row['error'],
                 'metadata':metadata,'episodes':episodes,'missing_episodes':json.loads(row['missing_episodes']),
                 'expected_episodes':expected,'episode_count':len(expected),'aired_episodes':json.loads(row['aired_episodes'] or '[]'),'files':items}
 
@@ -628,7 +945,7 @@ class Library:
         for key in requested:
             matches=grouped[key];expected=sorted({e for row in matches for e in json.loads(row['expected_episodes'])})
             aired=sorted({e for row in matches for e in json.loads(row['aired_episodes'] or '[]')})
-            episodes=set();hashes=set()
+            episodes=set();hashes=set();movie_files=False
             for row in matches:
                 metadata=json.loads(row['metadata']);hashes.update(x for x in [metadata.get('release_hash')] if x)
                 for file in self.store.all('SELECT file_id,name,size,target_path,status FROM library_items WHERE library_task_id=?',(row['id'],)):
@@ -636,11 +953,15 @@ class Library:
                     path=Path(file['target_path'])
                     try:valid=path.is_file() and path.stat().st_size==int(file['size'])
                     except (OSError,TypeError,ValueError):valid=False
-                    if valid:episodes.update(ep for _,ep in self.episodes_for(file['file_id'],file['name'],metadata.get('season')))
+                    if valid:
+                        if metadata.get('media_type')=='movie':movie_files=True
+                        episodes.update(ep for _,ep in self.episodes_for(file['file_id'],file['name'],metadata.get('season')))
             episodes=sorted(episodes)
             statuses={row['status'] for row in matches}
             missing=sorted(set(aired)-set(episodes))
-            if not matches or not episodes:status='not_in_library'
+            if not matches:status='not_in_library'
+            elif movie_files and not expected and not aired:status='complete'
+            elif not episodes:status='not_in_library'
             elif expected and set(expected)<=set(episodes):status='complete'
             elif aired and set(aired)<=set(episodes):status='caught_up'
             else:status='partial'
@@ -651,4 +972,5 @@ class Library:
 
     def migrate_root(self):return migrate_library(self)
 
-    def validate_root(self,name):return plan_root(self,name)
+    def validate_root(self,name):
+        if not self.store.setting('library_selected_root'):return plan_root(self,name)

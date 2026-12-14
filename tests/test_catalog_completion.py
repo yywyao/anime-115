@@ -36,6 +36,18 @@ class IdentityRegression(unittest.TestCase):
         self.assertEqual(result['provider_ids']['tvdb'],'1234')
         self.assertEqual(result['tvdb_season'],3)
         self.assertEqual(result['tvdb_mapping'],{'source':'Fribb/anime-lists','id':'1234','season':3,'tmdb_id':77,'tmdb_season':2})
+    def test_extlinker_adds_exact_missing_ids_and_keeps_episode_scope(self):
+        links=[{'bgm_id':515759,'anilist_id':182255,'mal_id':59978,
+                'tmdb_id':'tv/209867/season/1/episode/29'}]
+        index=CrossReferences({'items':[]},[],{'subjects':[]},links)
+        result=index.enrich({'id':'frieren2','provider_ids':{'bangumi':'515759'}})
+        self.assertEqual(result['provider_ids']['anilist'],'182255')
+        self.assertEqual(result['tmdb_mapping']['episode'],29)
+        self.assertEqual(result['tmdb_mapping']['status'],'episode_scope')
+        self.assertIn('Rhilip/BangumiExtLinker',result['tmdb_mapping']['sources'])
+        conflict=index.enrich({'id':'other','provider_ids':{'bangumi':'515759','anilist':'154587'}})
+        self.assertNotIn('tmdb_id',conflict)
+
     def test_similar_title_without_explicit_source_id_is_never_merged(self):
         result=self.make([{'type':'tv','id':77,'season':2}]).enrich({'id':'other','title':'第二季'})
         self.assertNotIn('tmdb_id',result)
@@ -87,6 +99,14 @@ class IdentityRegression(unittest.TestCase):
     def test_episode_scope_with_conflicting_season_does_not_keep_episode(self):
         result=self.make([{'type':'tv','id':77,'season':0,'episode':9},{'type':'tv','id':77,'season':1}]).enrich({'id':'x','provider_ids':{'bangumi':'200'}})
         self.assertEqual(result['tmdb_mapping']['status'],'linked');self.assertNotIn('episode',result['tmdb_mapping']);self.assertEqual(result['tmdb_season'],1)
+
+    def test_ranged_episode_target_stays_linked_and_records_range(self):
+        result=self.make([{'type':'tv','id':306721,'season':1,'episode':1,'episodeEnd':39}]).enrich({'id':'x','provider_ids':{'bangumi':'200'}})
+        self.assertEqual(result['tmdb_mapping']['status'],'linked')
+        self.assertEqual(result['tmdb_mapping']['episode_start'],1)
+        self.assertEqual(result['tmdb_mapping']['episode_end'],39)
+        self.assertNotIn('episode',result['tmdb_mapping'])
+        self.assertEqual(result['tmdb_season'],1)
     def test_corrected_source_identity_drops_stale_original_title_and_score(self):
         index=self.make([{'type':'movie','id':77}]);result=index.enrich({'id':'catalog~999','title':'蜜柑标题','title_original':'错误的特典','ratings':{'mal':8},'provider_ids':{'anilist':'100'}})
         self.assertEqual(result['title_original'],'第二季');self.assertEqual(result['ratings'],{})
@@ -100,6 +120,19 @@ class PersistentUpdates(unittest.TestCase):
         self.assertEqual(self.catalog.search('名侦探可南')['results'][0]['mikan_id'],'99')
         self.catalog.close();self.catalog=Catalog(self.store,Config(root=self.root,data=self.root/'state'))
         self.assertEqual(self.catalog.work('99')['title'],'名侦探柯南')
+
+    def test_bulk_catalogue_refresh_reads_overrides_in_the_write_transaction(self):
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO catalog_metadata_overrides(work_id,payload,updated_at) VALUES(?,?,?)',
+                       ('catalog~17',json.dumps({'provider_ids':{'bangumi':'100'}}),0))
+        read_override=self.catalog.metadata_override
+        def refuse_second_connection(_):
+            raise AssertionError('Bulk updates must not open another SQLite connection')
+        self.catalog.metadata_override=refuse_second_connection
+        self.catalog.save_works([{'id':'catalog~17','title':'示例作品'}, {'id':'catalog~18','title':'其他作品'}])
+        self.catalog.metadata_override=read_override
+        payload=json.loads(self.store.one("SELECT payload FROM catalog_works WHERE id='catalog~17'")['payload'])
+        self.assertEqual(payload['provider_ids'],{'bangumi':'100'})
     def test_new_seed_replaces_stale_public_overlay_and_preserves_runtime_only_work(self):
         self.catalog.save_works([{'id':'known','title':'旧缓存'},{'id':'runtime-only','title':'新发现'}])
         (self.root/'seed').mkdir()

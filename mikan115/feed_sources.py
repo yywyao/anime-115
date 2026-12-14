@@ -1,10 +1,12 @@
 """Allowlisted anime feed adapters. No arbitrary feed or torrent URL proxy."""
+import sqlite3
 import hashlib
 import html
 import re
 import urllib.parse
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from datetime import datetime
 from email.utils import parsedate_to_datetime
 
 from .errors import AppError,ProviderError
@@ -20,6 +22,7 @@ class FeedSource:
     kind:str='external'
     mikan_id:str=''
     group_id:str='0'
+    subject_id:str=''
 
     @property
     def key(self):return 'feed:'+hashlib.sha256(self.url.encode()).hexdigest()[:24]
@@ -29,7 +32,8 @@ def local_name(tag):return tag.rsplit('}',1)[-1].casefold()
 
 
 class FeedSources:
-    names={'mikan':'蜜柑','dmhy':'动漫花园','nyaa':'Nyaa','acgrip':'ACG.RIP'}
+    names={'mikan':'蜜柑计划','garden':'Anime Garden','dmhy':'动漫花园','nyaa':'Nyaa','acgrip':'ACG.RIP'}
+    MAX_ENTRIES=1000
     def __init__(self,config,catalog,http=None):
         self.config,self.catalog=config,catalog;self.http=http or HTTP(timeout=12)
 
@@ -71,6 +75,12 @@ class FeedSources:
             q={'bangumiId':bid,**({'subgroupid':group} if group!='0' else {})}
             return FeedSource('mikan',base+'/RSS/Bangumi?'+urllib.parse.urlencode(q),'bangumi',bid,group)
         if port not in (None,443) or p.fragment:raise AppError('INVALID_FEED','RSS 地址无效')
+        if p.hostname in {'api.animes.garden','www.animes.garden','animes.garden'}:
+            params=self._query(p,['subject'] if p.path=='/feed.xml' else [])
+            subject=params.get('subject','')
+            if p.path!='/feed.xml' or not re.fullmatch(r'[1-9][0-9]{0,11}',subject):
+                raise AppError('INVALID_FEED','请使用 Anime Garden 的单部作品 RSS 链接')
+            return FeedSource('garden','https://api.animes.garden/feed.xml?'+urllib.parse.urlencode(params),subject_id=subject)
         if p.hostname in {'share.dmhy.org','dmhy.org','www.dmhy.org'}:
             if p.path not in {'/topics/rss/rss.xml','/topics/list','/topics/list/','/'}:raise AppError('INVALID_FEED','请使用动漫花园搜索或 RSS 链接')
             q=self._query(p,['keyword','sort_id','team_id','order'])
@@ -96,6 +106,10 @@ class FeedSources:
         if provider=='mikan':
             if not bid.isdigit():raise AppError('MIKAN_SOURCE_REQUIRED','此作品尚未关联蜜柑，请选择其他来源',409)
             return self.normalize(self.config.mikan_url+'/RSS/Bangumi?'+urllib.parse.urlencode({'bangumiId':bid,**({'subgroupid':group_id} if group_id!='0' else {})}))
+        if provider=='garden':
+            subject=self.catalog.browse_subject(work)
+            if not subject:raise AppError('BANGUMI_SOURCE_REQUIRED','此作品尚未关联 Bangumi',409)
+            return self.normalize('https://api.animes.garden/feed.xml?'+urllib.parse.urlencode({'subject':subject}))
         if provider=='dmhy':return self.normalize('https://share.dmhy.org/topics/rss/rss.xml?'+urllib.parse.urlencode({'keyword':title,'sort_id':'2'}))
         if provider=='nyaa':
             names=work.get('aliases') or []
@@ -111,6 +125,31 @@ class FeedSources:
             p=urllib.parse.urlsplit(source.url)
             return self.catalog.fetch(p.path+('?' + p.query if p.query else ''),binary=True)
         return self.http.bytes('GET',source.url,limit=4*1024*1024,headers={'Accept':'application/rss+xml, application/atom+xml, application/xml, text/xml'})
+
+    def resolve_mikan_rows(self,items):
+        """Bind torrent-only rows to explicit magnets on the same work page."""
+        pending={}
+        for item in items:
+            if (item['provider']=='mikan' and item.get('episode_path') and item.get('torrent')
+                    and item.get('bangumi_id') and not item.get('infohash')):
+                pending.setdefault(item['bangumi_id'],[]).append(item)
+        for bid,batch in pending.items():
+            try:detail=self.catalog.mikan_detail(bid)
+            except AppError:continue  # The feed remains usable without the optional page.
+            matches={}
+            for group in detail['subgroups']:
+                for row in group['resources']:
+                    try:btih,magnet=normalize_magnet(row.get('magnetUrl') or '')
+                    except AppError:continue
+                    path=urllib.parse.urlsplit(row.get('torrentUrl') or '').path
+                    matches.setdefault((row['resourceHash'],path),{})[btih]=magnet
+            for item in batch:
+                identity=(item['resource_hash'].lower(),urllib.parse.urlsplit(item['torrent']).path)
+                candidates=matches.get(identity,{})
+                if len(candidates)!=1:continue
+                btih,magnet=next(iter(candidates.items()))
+                item.update(torrent_key=item['key'],key=hashlib.sha256(btih.encode()).hexdigest(),
+                            infohash=btih,magnet=magnet)
 
     def torrent_url(self,source,url):
         try:p=urllib.parse.urlsplit(urllib.parse.urljoin(source.url,url));port=p.port
@@ -136,18 +175,24 @@ class FeedSources:
         if len(raw)>4*1024*1024 or b'\0' in raw or b'<!DOCTYPE' in raw.upper() or b'<!ENTITY' in raw.upper():raise ProviderError('RSS_INVALID','RSS 内容无效')
         try:root=ET.fromstring(raw)
         except ET.ParseError:raise ProviderError('RSS_INVALID','RSS 格式不正确')
-        nodes=[n for n in root.iter() if local_name(n.tag) in {'item','entry'}][:1000];out=[]
+        nodes=[n for n in root.iter() if local_name(n.tag) in {'item','entry'}]
+        if len(nodes)>self.MAX_ENTRIES:raise ProviderError('RSS_INCOMPLETE','RSS 条目超过安全上限')
+        out=[]
         origin=urllib.parse.urlsplit(self.config.mikan_url)
         for item in nodes:
-            values={};urls=[]
+            values={};urls=[];lengths=[]
             for node in item.iter():
                 name=local_name(node.tag);text=html.unescape(''.join(node.itertext()).strip())
-                if name in {'title','guid','id','link','pubdate','published','updated','infohash'}:values.setdefault(name,text)
+                if name in {'title','guid','id','link','pubdate','published','updated','infohash','subjectid','contentlength','size','seeders'}:values.setdefault(name,text)
+                if name=='enclosure' and node.attrib.get('length'):lengths.append(node.attrib['length'])
                 for attr in ('url','href'):
                     if node.attrib.get(attr):urls.append(html.unescape(node.attrib[attr]))
                 if text.startswith('magnet:?'):urls.append(text)
                 urls.extend(html.unescape(m) for m in re.findall(r'''(?:href|url)=["'](magnet:\?[^"']+)["']''',text,re.I))
             title=values.get('title','RSS 资源')[:500];magnets={}
+            if source.provider=='garden':
+                ids=[(n.text or '').strip() for n in item.iter() if local_name(n.tag)=='subjectid']
+                if ids!=[str(source.subject_id)]:continue
             if re.fullmatch('[a-fA-F0-9]{40}',values.get('infohash','')):urls.append('magnet:?xt=urn:btih:'+values['infohash'])
             for url in urls:
                 if url.startswith('magnet:?'):
@@ -165,10 +210,27 @@ class FeedSources:
             if source.provider!='mikan' and not group and release['group']:
                 release['group_id']=source.provider+':'+hashlib.sha256(release['group'].casefold().encode()).hexdigest()[:16]
             published=None
-            try:published=parsedate_to_datetime(values.get('pubdate') or values.get('published') or '').timestamp()
-            except (TypeError,ValueError,OverflowError):pass
+            stamp=values.get('pubdate') or values.get('published') or values.get('updated') or ''
+            try:date=parsedate_to_datetime(stamp)
+            except (TypeError,ValueError,OverflowError):
+                try:date=datetime.fromisoformat(stamp)
+                except (TypeError,ValueError,OverflowError):date=None
+            if date is not None and date.tzinfo is not None:
+                try:published=date.timestamp()
+                except (OSError,ValueError,OverflowError):pass
+            numeric=lambda value: int(value) if value and re.fullmatch(r'[0-9]{1,15}',value) else None
+            size=next((n for value in [values.get('contentlength'),values.get('size'),*lengths] if (n:=numeric(value))),None)
+            seeders=numeric(values.get('seeders'))
             resource_hash=episode.rsplit('/',1)[-1] if episode else next(iter(magnets),'')
             out.append({'key':hashlib.sha256(identity.encode()).hexdigest(),'legacy_key':hashlib.sha256(guid.encode()).hexdigest(),'source_key':source.key,
                 'resource_hash':resource_hash,'infohash':next(iter(magnets),''),'title':title,'magnet':magnet,'torrent':torrent,'episode_path':episode,
-                'bangumi_id':source.mikan_id,'provider':source.provider,'published_at':published,'release':release})
+                'bangumi_id':source.mikan_id,'provider':source.provider,'published_at':published,'release':release,'size':size,'seeders':seeders,
+                **({'garden_subject_id':source.subject_id} if source.provider=='garden' else {})})
+        observe=getattr(self,'observe_public_releases',None)
+        source_id=source.mikan_id if source.provider=='mikan' else source.subject_id if source.provider=='garden' else ''
+        if observe and out and re.fullmatch(r'[1-9][0-9]{0,11}',str(source_id or '')):
+            # Only the public provider ID and release hashes leave the parser.
+            # A full or locked preview cache must never break RSS processing.
+            try:observe(source.provider,str(source_id),[row['infohash'] or row['resource_hash'] for row in out])
+            except (OSError,ValueError,sqlite3.Error):pass
         return out

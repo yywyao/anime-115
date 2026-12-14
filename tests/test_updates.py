@@ -13,6 +13,7 @@ from mikan115.errors import AppError,ProviderError
 from mikan115.store import Store
 from mikan115.supervisor import Supervisor
 from mikan115.updater import Updates,API,RAW,REQUIRED,REPOSITORY,atomic_json,blob_sha,managed_path,pinned_requirements,read_json
+from mikan115.distribution_policy import LOCAL_SEED_FILES
 from tests.test_workflow import Harness
 
 
@@ -86,6 +87,20 @@ class UpdateSnapshots(unittest.TestCase):
         self.assertFalse((target/'.env').exists());self.assertFalse((target/'data').exists())
         self.assertEqual((self.root/'mikan115/server.py').read_bytes(),self.files['mikan115/server.py'])
 
+    def test_update_channel_excludes_remote_seeds_and_preserves_local_seed(self):
+        seed=self.root/'seed';seed.mkdir()
+        (seed/'catalog.sqlite').write_bytes(b'local private seed fixture')
+        (seed/'tmdb-logo-scopes.json').write_text('{"local":true}',encoding='utf-8')
+        for name in LOCAL_SEED_FILES:
+            self.git.files['seed/'+name]=b'must not be downloadable'
+        manifest=self.updates.manifest()
+        self.assertFalse(any(name.startswith('seed/') for name in manifest['files']))
+        self.assertFalse(any(name.startswith('seed/') for name in self.git.downloads))
+        self.updates.stage();target=self.updates.home/'versions'/self.git.version/'seed'
+        self.assertEqual((target/'catalog.sqlite').read_bytes(),b'local private seed fixture')
+        self.assertEqual((target/'tmdb-logo-scopes.json').read_text(encoding='utf-8'),' {"local":true}'.strip())
+        self.assertEqual((seed/'catalog.sqlite').read_bytes(),b'local private seed fixture')
+
     def test_bad_hash_and_truncated_manifest_never_become_ready(self):
         self.git.files['mikan115/server.py']=b'# changed\n';self.git.corrupt=True
         with self.assertRaises(AppError):self.updates.stage()
@@ -149,6 +164,29 @@ class UpdateSnapshots(unittest.TestCase):
         self.store.set_setting('resource_limits','{"monthly_limit_bytes":1024,"timezone":"UTC+08:00"}')
         self.assertFalse(self.updates.layout_compatible(self.root))
         module.write_text('AUTOMATION_STORAGE_VERSION=3\n',encoding='utf-8')
+        self.assertTrue(self.updates.layout_compatible(self.root))
+
+    def test_openlist_and_auto_downloader_require_compatible_update_snapshots(self):
+        module=self.root/'mikan115/updater.py'
+        module.write_text('AUTOMATION_STORAGE_VERSION=3\n',encoding='utf-8')
+        self.assertTrue(self.updates.layout_compatible(self.root))
+        self.store.set_setting('storage_backend','openlist')
+        self.assertFalse(self.updates.layout_compatible(self.root))
+        self.store.set_setting('storage_backend','alist')
+        self.assertTrue(self.updates.layout_compatible(self.root))
+        self.store.set_setting('auto_downloader:1','{"enabled":false}')
+        self.assertFalse(self.updates.layout_compatible(self.root))
+        module.write_text('AUTOMATION_STORAGE_VERSION=4\n',encoding='utf-8')
+        self.assertTrue(self.updates.layout_compatible(self.root))
+
+    def test_sonarr_library_import_jobs_block_rollback_to_pre_job_snapshot(self):
+        module=self.root/'mikan115/updater.py'
+        module.write_text('AUTOMATION_STORAGE_VERSION=4\n',encoding='utf-8')
+        with self.store.transaction() as db:
+            db.execute('CREATE TABLE sonarr_library_jobs(id TEXT PRIMARY KEY)')
+            db.execute("INSERT INTO sonarr_library_jobs VALUES('job-1')")
+        self.assertFalse(self.updates.layout_compatible(self.root))
+        module.write_text('AUTOMATION_STORAGE_VERSION=5\n',encoding='utf-8')
         self.assertTrue(self.updates.layout_compatible(self.root))
 
     def test_anime_layout_blocks_incompatible_code_rollback_and_updates(self):
@@ -259,7 +297,8 @@ class UpdateAuthorization(Harness):
     def test_admin_and_csrf_required_for_update_actions(self):
         status,_,_=self.request('POST','/api/settings/updates',{'auto_update':True},csrf=False)
         self.assertEqual(status,403)
-        self.request('POST','/api/admin/users',{'username':'ordinary','password':'artificial-password-123'})
-        self.request('POST','/api/auth/login',{'username':'ordinary','password':'artificial-password-123'})
+        self.legacy_user('ordinary','artificial-password-123')
+        client=self.legacy_client('ordinary','artificial-password-123')
         for method,body in [('GET',None),('POST',{'auto_update':True}),('POST',{'action':'apply'})]:
-            status,_,_=self.request(method,'/api/settings/updates',body);self.assertEqual(status,403)
+            status,result,_=self.request(method,'/api/settings/updates',body,client=client);self.assertEqual(status,401)
+            self.assertNotIn('versions',result)

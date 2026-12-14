@@ -38,11 +38,26 @@ def public_user(row):
 class Auth:
     def __init__(self, store, config):
         self.store,self.config=store,config
+        # Pin the original administrator once. Disabling or demoting that user
+        # must not silently promote a historical second administrator.
+        with store.transaction() as db:
+            if not db.execute("SELECT 1 FROM settings WHERE key='single_admin_user_id'").fetchone():
+                row=db.execute('SELECT id FROM users WHERE is_admin=1 ORDER BY created_at,id LIMIT 1').fetchone()
+                if row:db.execute("INSERT INTO settings VALUES('single_admin_user_id',?)",(str(row['id']),))
+
+    def _primary_id(self, db=None):
+        value=self.store.setting('single_admin_user_id') if db is None else db.execute(
+            "SELECT value FROM settings WHERE key='single_admin_user_id'").fetchone()
+        if db is not None:value=value['value'] if value else None
+        try:return int(value) if str(value).isdigit() and int(value)>0 else None
+        except (TypeError,ValueError):return None
 
     def setup_required(self):
         return not self.store.one('SELECT id FROM users LIMIT 1')
 
     def create_user(self, username, password, *, admin=False, first=False, setup_token=''):
+        if not first:raise AppError('REGISTRATION_DISABLED','仅支持初始化管理员账号',403)
+        admin=True
         if not isinstance(username,str) or not re.fullmatch(r'[A-Za-z0-9_\-\u4e00-\u9fff]{3,40}',username):
             raise AppError('INVALID_USERNAME','用户名须为 3–40 个汉字、字母、数字、下划线或短横线')
         if first:
@@ -57,6 +72,7 @@ class Auth:
                     raise AppError('SETUP_COMPLETE','网站已完成初始化',409)
             try:
                 cur=c.execute('INSERT INTO users(username,password_hash,is_admin,created_at) VALUES(?,?,?,?)',(username,hashed,int(admin),time.time()))
+                c.execute("INSERT OR REPLACE INTO settings VALUES('single_admin_user_id',?)",(str(cur.lastrowid),))
             except sqlite3.IntegrityError as error:
                 if error.sqlite_errorcode==sqlite3.SQLITE_CONSTRAINT_UNIQUE:
                     raise AppError('USERNAME_EXISTS','用户名已存在',409) from None
@@ -73,7 +89,8 @@ class Auth:
         if attempt and attempt['reset_at']>now and attempt['failures']>=8:
             raise AppError('LOGIN_RATE_LIMIT','尝试次数过多，请 15 分钟后再试',429)
         row=self.store.one('SELECT * FROM users WHERE username=? COLLATE NOCASE',(username,))
-        valid=row and password_matches(password,row['password_hash']) and not row['disabled']
+        valid=(row and password_matches(password,row['password_hash']) and not row['disabled']
+               and row['is_admin'] and row['id']==self._primary_id())
         if not row:
             hashlib.pbkdf2_hmac('sha256',encoded,b'unknown-local-user',600000)
         if not valid:
@@ -84,8 +101,8 @@ class Auth:
             raise AppError('INVALID_CREDENTIALS','用户名或密码不正确',401)
         token=secrets.token_urlsafe(32);csrf=secrets.token_urlsafe(32)
         with self.store.transaction() as c:
-            current=c.execute('SELECT * FROM users WHERE id=? AND password_hash=? AND disabled=0',
-                              (row['id'],row['password_hash'])).fetchone()
+            current=c.execute('SELECT * FROM users WHERE id=? AND password_hash=? AND disabled=0 AND is_admin=1 AND id=?',
+                              (row['id'],row['password_hash'],self._primary_id(c))).fetchone()
             if not current:raise AppError('INVALID_CREDENTIALS','用户名或密码不正确',401)
             c.execute('DELETE FROM login_attempts WHERE key=?',(key,))
             c.execute('DELETE FROM sessions WHERE expires_at<=?',(now,))
@@ -94,7 +111,7 @@ class Auth:
 
     def session(self,token):
         if not token:return None
-        row=self.store.one('SELECT u.*,s.csrf FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>? AND u.disabled=0',(hashlib.sha256(token.encode()).hexdigest(),time.time()))
+        row=self.store.one('SELECT u.*,s.csrf FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>? AND u.disabled=0 AND u.is_admin=1 AND u.id=?',(hashlib.sha256(token.encode()).hexdigest(),time.time(),self._primary_id()))
         return {'user':public_user(row),'csrf':row['csrf']} if row else None
 
     def logout(self,token):
@@ -102,10 +119,10 @@ class Auth:
 
     def change_password(self,uid,old,new):
         row=self.store.one('SELECT * FROM users WHERE id=?',(uid,))
-        if not row or not password_matches(old,row['password_hash']):raise AppError('INVALID_PASSWORD','原密码不正确',403)
+        if not row or row['id']!=self._primary_id() or not row['is_admin'] or not password_matches(old,row['password_hash']):raise AppError('INVALID_PASSWORD','原密码不正确',403)
         hashed=password_hash(new)
         with self.store.transaction() as c:
-            updated=c.execute('UPDATE users SET password_hash=? WHERE id=? AND password_hash=? AND disabled=0',
-                              (hashed,uid,row['password_hash']))
+            updated=c.execute('UPDATE users SET password_hash=? WHERE id=? AND password_hash=? AND disabled=0 AND is_admin=1 AND id=?',
+                              (hashed,uid,row['password_hash'],self._primary_id(c)))
             if updated.rowcount!=1:raise AppError('INVALID_PASSWORD','原密码不正确',403)
             c.execute('DELETE FROM sessions WHERE user_id=?',(uid,))

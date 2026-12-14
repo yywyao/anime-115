@@ -49,6 +49,9 @@ class StrmLibrary:
 
     def put(self, db, user, tid, episodes=(), following=None, *, retry=False):
         sid, revision = following or ('',0)
+        if sid and not db.execute("SELECT 1 FROM subscriptions WHERE id=? AND user_id=? AND source_kind!='automatic'",
+                                  (sid,user['id'])).fetchone():
+            raise AppError('INVALID_DESTINATION','此规则不支持 STRM',409)
         previous=db.execute('SELECT episodes,state FROM strm_queue WHERE transfer_id=? AND user_id=? AND subscription_id=?',
                             (tid,user['id'],sid)).fetchone()
         values=sorted(set(episodes)|set(json.loads(previous['episodes']) if previous else []))
@@ -240,7 +243,7 @@ class StrmLibrary:
     def current(self,row):
         sid=row['subscription_id']
         if not sid:return True
-        sub=self.store.one('SELECT revision,enabled,removed,lifecycle FROM subscriptions WHERE id=?',(sid,))
+        sub=self.store.one("SELECT revision,enabled,removed,lifecycle FROM subscriptions WHERE id=? AND source_kind!='automatic'",(sid,))
         return bool(sub and sub['revision']==row['revision'] and sub['enabled'] and not sub['removed']
                     and sub['lifecycle']=='following' and self.store.setting('rss_paused','0')!='1')
 
@@ -251,7 +254,8 @@ class StrmLibrary:
             JOIN cloud_layouts l ON l.transfer_id=t.id LEFT JOIN subscriptions s ON s.id=q.subscription_id
             WHERE q.state='WAITING'
             AND q.next_retry<=? AND t.state='FILES_READY' AND l.status='PUBLISHED' AND u.disabled=0
-            AND (q.subscription_id='' OR (?=0 AND s.enabled=1 AND s.removed=0 AND s.lifecycle='following' AND s.revision=q.revision))
+            AND (q.subscription_id='' OR (?=0 AND s.enabled=1 AND s.removed=0 AND s.lifecycle='following'
+                 AND s.revision=q.revision AND s.user_id=q.user_id AND s.source_kind!='automatic'))
             ORDER BY q.next_retry LIMIT 5""",(time.time(),int(self.store.setting('rss_paused','0')=='1')))
         for row in rows:
             key=(row['transfer_id'],row['user_id'],row['subscription_id'])

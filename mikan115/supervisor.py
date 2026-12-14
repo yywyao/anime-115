@@ -37,7 +37,7 @@ def runtime_lock(path):
 
 
 class Supervisor:
-    health_timeout=60
+    health_timeout=120
     stop_timeout=90
     def __init__(self,config):
         self.config=config;self.store=Store(config.data);self.home=config.data/'updates'
@@ -67,7 +67,7 @@ class Supervisor:
         host='127.0.0.1' if self.config.host in {'0.0.0.0','::'} else self.config.host
         try:
             opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            with opener.open(f'http://{host}:{self.config.port}/api/health',timeout=1) as response:
+            with opener.open(f'http://{host}:{self.config.port}/api/health',timeout=3) as response:
                 result=json.loads(response.read(4096))
                 return result.get('ok') is True and result.get('boot_id')==self.boot_id
         except (OSError,ValueError):return False
@@ -130,7 +130,10 @@ class Supervisor:
             self.store.set_setting('update_maintenance','0');self.control(active=True)
             self.status(phase='current',available=False,error=None,staged=None)
             return True
-        self.root(desired)
+        target=self.root(desired)
+        updates=Updates(self.store,self.config)
+        if not updates.layout_compatible(target):
+            raise AppError('UPDATE_LAYOUT_INCOMPATIBLE','此版本与现有存储或自动化记录不兼容',409)
         if self.child and self.child.poll() is None:
             busy=self.store.one('SELECT 1 FROM transfers WHERE lease_until>? LIMIT 1',(time.time(),))
             if self.store.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='library_tasks'"):
@@ -144,6 +147,8 @@ class Supervisor:
             self.store.set_setting('update_maintenance','0');self.spawn(self.current['version'])
             if self.await_health():self.control(active=True)
             return True
+        if not updates.layout_compatible(target):
+            raise AppError('UPDATE_LAYOUT_INCOMPATIBLE','此版本与现有存储或自动化记录不兼容',409)
         backup=self.backup()
         atomic_json(self.home/'activation.json',{'previous':previous,'target':desired,'backup':backup.name})
         self.status(phase='installing',error=None)
@@ -198,8 +203,11 @@ class Supervisor:
             if self.stopping:return
             self.current=read_json(self.home/'current.json') or {'version':'bundled'}
             self.recover_interrupted()
-            self.spawn(self.current['version'])
-            if not self.await_health():raise SystemExit('Application did not become ready; runtime data retained.')
+            if self.legacy_bootstrap_required():
+                self.activate({'kind':'apply','version':'bundled'})
+            if self.child is None:
+                self.spawn(self.current['version'])
+                if not self.await_health():raise SystemExit('Application did not become ready; runtime data retained.')
             # On a host restart, interrupted activation is retried before
             # admitting work. A single child owns all jobs throughout.
             if not read_json(self.home/'request.json'):self.store.set_setting('update_maintenance','0');self.control(active=True)
@@ -218,6 +226,13 @@ class Supervisor:
                 time.sleep(.5)
         finally:
             self.stop_child();(self.home/'supervisor.json').unlink(missing_ok=True)
+
+    def legacy_bootstrap_required(self):
+        version=self.current['version']
+        if os.environ.get('MIKAN_BOOT_BUNDLED')!='1' or version=='bundled' or read_json(self.home/'request.json'):
+            return False
+        previous=self.root(version)
+        return 'seed/catalog.sqlite' in Updates.verify(previous)['files']
 
 
 def main():

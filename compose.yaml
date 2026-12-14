@@ -1,3 +1,9 @@
+x-logging: &bounded-logging
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   app:
     build:
@@ -5,6 +11,7 @@ services:
       args:
         INSTALL_FFPROBE: "${MIKAN_INSTALL_FFPROBE:-0}"
     restart: unless-stopped
+    logging: *bounded-logging
     stop_grace_period: 90s
     user: "${APP_UID:-10001}:${APP_GID:-10001}"
     environment:
@@ -15,16 +22,32 @@ services:
       MIKAN_SECURE_COOKIE: "${MIKAN_SECURE_COOKIE:-0}"
       ALIST_URL: http://alist:5244
       ALIST_USERNAME: admin
-      ALIST_MANAGED: "1"
+      ALIST_MANAGED: "${ALIST_MANAGED:-1}"
       ALIST_PASSWORD: "${ALIST_PASSWORD:?Run python3 tools/configure.py first}"
+      MIKAN_STORAGE_BACKEND: "${MIKAN_STORAGE_BACKEND:-alist}"
+      MIKAN_BOOT_BUNDLED: "${MIKAN_BOOT_BUNDLED:-0}"
+      OPENLIST_URL: http://openlist:5244
+      OPENLIST_USERNAME: admin
+      OPENLIST_MANAGED: "${OPENLIST_MANAGED:-0}"
+      OPENLIST_PASSWORD: "${OPENLIST_ADMIN_PASSWORD:-}"
+      OPENLIST_TOKEN: "${OPENLIST_TOKEN:-}"
+      OPENLIST_MOUNT_SUFFIX: "${OPENLIST_MOUNT_SUFFIX:-}"
+      MIKAN_ANILIST_ENABLED: "${MIKAN_ANILIST_ENABLED:-0}"
+      MIKAN_EXTERNAL_EPISODE_ARTWORK: "${MIKAN_EXTERNAL_EPISODE_ARTWORK:-0}"
       MIKAN_URL: "${MIKAN_URL:-https://mikanani.me}"
-      SONARR_MANAGED: "1"
+      SONARR_MANAGED: "${SONARR_MANAGED:-1}"
       SONARR_URL: http://sonarr:8989
       SONARR_API_VERSION: v3
+      SONARR_API_KEY: "${SONARR_API_KEY:-}"
     ports:
       - "127.0.0.1:${MIKAN_PORT:-8788}:8788"
     volumes:
       - ./runtime/app:/app/data
+      - type: bind
+        source: ${MIKAN_LIBRARY_HOST_PATH:-./runtime/app/library}
+        target: /app/data/library
+        bind:
+          create_host_path: false
     read_only: true
     tmpfs:
       - /tmp:size=16m,mode=1777
@@ -36,34 +59,116 @@ services:
       - alist
       - sonarr
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8788/api/health', timeout=5)"]
+      test: ["CMD", "python", "-c", "from http.client import HTTPConnection; c=HTTPConnection('127.0.0.1',8788,timeout=8); c.request('GET','/api/health'); raise SystemExit(c.getresponse().status != 200)"]
+      start_period: 120s
       interval: 30s
-      timeout: 8s
+      timeout: 12s
       retries: 3
   alist:
-    image: xhofe/alist:v3.66.0-ffmpeg
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.alist
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:5244/api/public/settings"]
+      start_period: 60s
+      interval: 15s
+      timeout: 8s
+      retries: 5
     restart: unless-stopped
+    logging: *bounded-logging
     environment:
       ALIST_PASSWORD: "${ALIST_PASSWORD:?Run python3 tools/configure.py first}"
     entrypoint: ["/bin/sh", "/mikan115-alist-start.sh"]
-    tmpfs:
-      - /opt/alist/data:mode=0700
     volumes:
+      - alist-data:/opt/alist/data
       - ./deploy/alist-start.sh:/mikan115-alist-start.sh:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
-  sonarr:
-    image: lscr.io/linuxserver/sonarr@sha256:339814bbf50599ac3b59077c252f29833d0138b59a062d0e82ce37bdc7f04f86
+  openlist:
+    build: &openlist_build
+      context: .
+      dockerfile: deploy/Dockerfile.openlist
+    profiles: ["openlist"]
     restart: unless-stopped
+    logging: *bounded-logging
+    user: "1001:1001"
+    depends_on:
+      openlist-init:
+        condition: service_completed_successfully
+    environment:
+      OPENLIST_ADMIN_PASSWORD: "${OPENLIST_ADMIN_PASSWORD:-}"
+      TZ: "${TZ:-Asia/Shanghai}"
+      UMASK: "077"
+    entrypoint: ["/bin/sh", "/mikan115-openlist-start.sh"]
+    volumes:
+      - openlist-data:/opt/openlist/data
+      - ./deploy/openlist-start.sh:/mikan115-openlist-start.sh:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:5244/api/public/settings"]
+      interval: 30s
+      timeout: 8s
+      retries: 3
+  openlist-init:
+    build: *openlist_build
+    profiles: ["openlist"]
+    user: "0:0"
+    logging: *bounded-logging
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - FOWNER
+    security_opt:
+      - no-new-privileges:true
+    entrypoint: ["/bin/sh", "-euc", "chown 1001:1001 /opt/openlist/data && chmod 0700 /opt/openlist/data"]
+    volumes:
+      - openlist-data:/opt/openlist/data
+  sonarr:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.sonarr
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8989/ping"]
+      start_period: 60s
+      interval: 15s
+      timeout: 8s
+      retries: 5
+    restart: unless-stopped
+    logging: *bounded-logging
     environment:
       PUID: "${APP_UID:-10001}"
       PGID: "${APP_GID:-10001}"
       TZ: "${TZ:-Asia/Shanghai}"
-      MIKAN_SONARR_SECRET: "${ALIST_PASSWORD:-}"
+      MIKAN_SONARR_SECRET: "${SONARR_API_KEY:-${ALIST_PASSWORD:-}}"
+      SONARR_API_KEY: "${SONARR_API_KEY:-}"
     entrypoint: ["/bin/sh", "/mikan115-sonarr-start.sh"]
     volumes:
+      - sonarr-config:/config
+      - type: bind
+        source: ${MIKAN_LIBRARY_HOST_PATH:-./runtime/app/library}
+        target: /app/data/library
+        read_only: true
+        bind:
+          create_host_path: false
       - ./deploy/sonarr-start.sh:/mikan115-sonarr-start.sh:ro
-    tmpfs:
-      - /config:mode=0700
     security_opt:
       - no-new-privileges:true
+
+volumes:
+  alist-data:
+  openlist-data:
+  sonarr-config:

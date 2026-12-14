@@ -10,24 +10,29 @@ import mimetypes
 import os
 from pathlib import Path
 import re
+import shutil
 import secrets
 import sqlite3
 import threading
+import time
 import urllib.parse
 
 from . import releases
-from .alist import Alist
+from .artwork_cache import ArtworkCache
 from .auth import Auth,public_user
 from .batch import Batch
 from .catalog import Catalog
 from .config import Config
 from .errors import AppError
 from .library import Library
+from .library_paths import browse_directories, register_root
 from .rss import RSS
 from .store import Store
+from .storage import BACKENDS,create_storage_backend,select_storage_backend,selected_storage_backend
 from .workflow import Workflow
 from .metadata import Metadata
 from .sonarr import Sonarr
+from .sonarr_library import ManagedSonarrLibrary
 from .organizer import Organizer
 from .cloud_layout import CloudLayout
 from .inventory import Inventory
@@ -38,6 +43,10 @@ from .releases import VERSIONS
 from .diagnostics import Diagnostics
 from .notifications import Notifications
 from .follow_calendar import FollowCalendar
+from .collections import Collections
+from .release_calendar import ReleaseCalendar
+from .resource_finder import ResourceFinder
+from .bangumi_ranking import BangumiJapaneseRanking
 from .episode_alignment import evaluate as evaluate_numbering
 from . import naming_templates
 from .media import MediaServerManager, NfoWriter, StrmManager, _url as media_url
@@ -49,7 +58,14 @@ from .reconcile import MediaReconciler
 class Application:
     def __init__(self,config,*,store=None,alist=None,pan_factory=None,catalog=None):
         self.config=config;self.store=store or Store(config.data)
-        self.auth=Auth(self.store,config);self.alist=alist or Alist(config,self.store)
+        self.auth=Auth(self.store,config)
+        self.storage_backend=selected_storage_backend(config,self.store)
+        if not self.store.setting('storage_backend'):
+            if self.has_storage_state():self.storage_backend='alist'
+            select_storage_backend(config,self.store,self.storage_backend)
+        self.storage_adapters={}
+        self.alist=alist or self.storage_adapter(self.storage_backend)
+        self.storage_adapters[self.storage_backend]=self.alist
         self.workflow=Workflow(self.store,config,self.alist,**({'pan_factory':pan_factory} if pan_factory else {}))
         self.catalog=catalog or Catalog(self.store,config)
         self.layout=CloudLayout(self.store,self.workflow,self.catalog);self.workflow.layout=self.layout
@@ -58,6 +74,7 @@ class Application:
         self.rss.episode_aligner=self.align_episode
         self.sonarr=Sonarr(self.store,config=config);self.organizer=Organizer(self.store,self.workflow,self.catalog,self.sonarr)
         self.library=Library(self.store,self.workflow,catalog=self.catalog)
+        self.sonarr_library=ManagedSonarrLibrary(self.store,self.sonarr,self.library,self.catalog)
         self.limits=self.library.limits
         self.media_probe=MediaProbe(self.store,self.library.root)
         self.media=MediaServerManager(self.store,self.library.root)
@@ -71,7 +88,18 @@ class Application:
         self.inventory.reconcile=self.reconciler
         self.inventory.strm=self.strm_library
         self.calendar=FollowCalendar(self.store,self.inventory)
+        self.collections=Collections(self.store,self.catalog)
+        self.rss.collections=self.collections
+        self.release_calendar=ReleaseCalendar(self.store,self.catalog,self.collections)
+        self.bangumi_ranking=getattr(self.catalog,'bangumi_ranking',None) or BangumiJapaneseRanking(self.store)
         self.batch=Batch(self.catalog,self.workflow,self.library,self.inventory)
+        self.batch.resource_finder=ResourceFinder(self.store,self.catalog,self.batch)
+        self.preview_workers=[]
+        self.preview_wake=threading.Event()
+        self.preview_catalog_changed=threading.Event()
+        self.rss.feeds.observe_public_releases=self.batch.resource_finder.observe_public_releases
+        if isinstance(self.catalog,Catalog):
+            self.catalog.resource_warm_callback=self.preview_catalog_changed.set
         self.rss.inventory=self.inventory
         self.rss.strm=self.strm_library
         self.batch.strm=self.strm_library
@@ -81,9 +109,55 @@ class Application:
         self.diagnostics=Diagnostics(self.store,config)
         self.notifications=Notifications(self.store)
         self.magnet_import=MagnetImport(self.workflow,self.inventory,self.library,self.catalog)
+        self.rss.pending_imports=self.magnet_import.pending
+        self.pending_worker=None
         if self.auth.setup_required() and not config.setup_token and not self.store.setting('setup_token'):
             self.store.set_setting('setup_token',secrets.token_urlsafe(32))
-        self.stop_event=threading.Event();self.worker=None;self.library_worker=None;self.notification_worker=None;self.media_worker=None;self.reconcile_worker=None
+        self.stop_event=threading.Event();self.worker=None;self.library_worker=None;self.notification_worker=None;self.media_worker=None;self.reconcile_worker=None;self.sonarr_worker=None
+
+    def has_storage_state(self):
+        return self.store.binding(False) is not None or self.store.one('SELECT 1 FROM transfers LIMIT 1') is not None
+
+    def storage_adapter(self,backend):
+        if backend not in self.storage_adapters:
+            self.storage_adapters[backend]=create_storage_backend(self.config,self.store,backend=backend)
+        return self.storage_adapters[backend]
+
+    def storage_backend_status(self):
+        with self.workflow.connection_lock:
+            return {'backend':self.storage_backend,'can_switch':not self.has_storage_state()}
+
+    def switch_storage_backend(self,body):
+        backend=body.get('backend')
+        if set(body)!={'backend'} or not isinstance(backend,str) or backend not in BACKENDS:
+            raise AppError('INVALID_STORAGE_BACKEND','请选择 AList 或 OpenList')
+        with self.workflow.connection_lock:
+            if backend!=self.storage_backend:
+                if self.has_storage_state():
+                    raise AppError('STORAGE_BACKEND_BOUND','已有 115 绑定或任务记录，无法直接切换文件服务',409)
+                adapter=self.storage_adapter(backend)
+                select_storage_backend(self.config,self.store,backend)
+                self.alist=self.workflow.alist=adapter
+                self.storage_backend=backend
+            return self.storage_backend_status()
+
+    def storage_service_settings(self,backend,body=None):
+        if body is None:
+            with self.workflow.connection_lock:
+                adapter=self.storage_adapter(backend)
+                selected=backend==self.storage_backend
+            return {**adapter.status(check=selected),'selected':selected}
+        with self.workflow.connection_lock:
+            adapter=self.storage_adapter(backend)
+            selected=backend==self.storage_backend
+            if selected:
+                result=self.workflow.configure_alist(body)
+            elif body.get('check') is True:
+                if set(body)!={'check'}:raise AppError('INVALID_STORAGE_SETTINGS','文件服务设置无效')
+                result=adapter.status(check=True)
+            else:
+                result=adapter.configure(body)
+            return {**result,'selected':selected}
 
     def align_episode(self,item,sub,rule):
         if item.get('binding_error') or not item.get('scope_key'):
@@ -97,9 +171,41 @@ class Application:
         if not alignment:return item,''
         return {**item,'release':{**item['release'],'alignment':alignment}},alignment.get('reason','')
 
+    def start_public_previews(self):
+        # Separate from transfers. A directory refresh only signals the worker.
+        if self.preview_workers or not self.config.catalog_auto_update:return
+        finder=self.batch.resource_finder
+        def run(source):
+            next_index=time.monotonic()+1800
+            while not self.stop_event.is_set():
+                delay=30
+                try:
+                    if source=='garden' and self.preview_catalog_changed.is_set() and not finder.preview_cache.is_paused():
+                        self.preview_catalog_changed.clear()
+                        finder.reconcile_public_previews()
+                    if (source=='garden' and time.monotonic()>=next_index
+                            and not finder.preview_cache.is_paused() and not finder.preview_cache.retry_delay(source)):
+                        # Refresh the public feed away from the browse request.
+                        next_index=time.monotonic()+1800
+                        finder.available_subjects()
+                        delay=2.1
+                    else:
+                        batch=finder.warm_public_previews(source=source,stop_event=self.stop_event)
+                        if batch.get('episode_pending'):delay=max(2.1,min(30,finder.preview_cache.retry_delay(source)+.05))
+                        elif batch['checked']:delay=max(.15,min(30,finder.preview_cache.retry_delay(source)+.05))
+                except Exception:
+                    self.store.log('warning','server','WORKER_FAILED',code='RESOURCE_PREVIEW_FAILED',source='public')
+                self.preview_wake.wait(delay)
+                self.preview_wake.clear()
+        for provider in ('garden','mikan'):
+            worker=threading.Thread(target=run,args=(provider,),name='public-previews-'+provider,daemon=True)
+            self.preview_workers.append(worker)
+            worker.start()
+
     def start_worker(self):
+        self.start_public_previews()
         self.updates.start()
-        if hasattr(self.catalog,'start_updates'):self.catalog.start_updates()
+        if hasattr(self.catalog,'start_updates'):self.catalog.start_updates(self.release_calendar.refresh_scheduled)
         self.rss.start()
         def run():
             while not self.stop_event.is_set():
@@ -138,6 +244,13 @@ class Application:
                     self.store.log('warning','library','WORKER_FAILED',code='MEDIA_WORKER_FAILED')
                 self.stop_event.wait(5)
         self.media_worker=threading.Thread(target=run_media,name='mikan115-media',daemon=True);self.media_worker.start()
+        def run_sonarr():
+            while not self.stop_event.wait(5):
+                try:
+                    self.sonarr_library.tick()
+                except Exception:
+                    self.store.log('warning','library','WORKER_FAILED',code='SONARR_LIBRARY_WORKER_FAILED')
+        self.sonarr_worker=threading.Thread(target=run_sonarr,name='mikan115-sonarr-library',daemon=True);self.sonarr_worker.start()
         def run_reconcile():
             while not self.stop_event.wait(30):
                 try:
@@ -158,16 +271,28 @@ class Application:
                 self.stop_event.wait(5)
         self.notification_worker=threading.Thread(target=run_notifications,name='mikan115-notifications',daemon=True)
         self.notification_worker.start()
+        def refresh_pending():
+            while not self.stop_event.is_set():
+                try:self.magnet_import.pending.tick()
+                except Exception:self.store.log('error','server','PENDING_LOOKUP_FAILED')
+                self.stop_event.wait(30)
+        self.pending_worker=threading.Thread(target=refresh_pending,name='mikan115-pending',daemon=True)
+        self.pending_worker.start()
 
     def close(self):
         self.stop_event.set()
+        self.preview_wake.set()
+        for worker in self.preview_workers:worker.join(timeout=25)
+        if self.pending_worker:self.pending_worker.join(timeout=25)
         if self.worker:self.worker.join(timeout=25)
         if self.library_worker:self.library_worker.join(timeout=2)
         if self.notification_worker:self.notification_worker.join(timeout=2)
         if self.media_worker:self.media_worker.join(timeout=2)
+        if self.sonarr_worker:self.sonarr_worker.join(timeout=2)
         if self.reconcile_worker:self.reconcile_worker.join(timeout=2)
         self.rss.close()
         self.updates.close()
+        self.batch.resource_finder.close()
         if hasattr(self.catalog,'close'):self.catalog.close()
 
 
@@ -241,7 +366,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header('Referrer-Policy','same-origin')
         self.send_header('X-Frame-Options','DENY')
         self.send_header('Cache-Control',cache_control)
-        self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+        self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 
     def send_json(self,data,status=200,cookie=None):
         if status>=400:
@@ -336,21 +461,81 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send_json({'authenticated':bool(s),'user':s['user'] if s else None,'csrf_token':s['csrf'] if s else None})
             if path in ('/api/seasons','/api/config'):return self.send_json(self.app.catalog.seasons() if path.endswith('seasons') else {'download_provider':'115','approval_required':False,'local_accounts':True,'cloud_folder_scope':'dedicated'})
             if path in ('/api/mikan/weekdays','/api/season'):
+                if path=='/api/season' and q.get('presentation')=='1':
+                    return self.send_json(self.app.catalog.browse_season(q.get('year'),q.get('season')))
                 return self.send_json(self.app.catalog.schedule(q.get('year'),q.get('season')))
             if path=='/api/homepage':
                 data=self.app.catalog.schedule();items=[x for g in data['days'] for x in g['items']]
                 return self.send_json({'works':items,'count':len(items),'source':data['source']})
-            if path=='/api/search':return self.send_json(self.app.catalog.search(q.get('q','')))
+            if path=='/api/search':
+                if q.get('ranking')=='bangumi-japanese':return self.send_json(self.search_japanese_ranking(q))
+                filters={key:q[key] for key in ('format','year','season','status','genre','tag','min_score','max_score','sort') if key in q}
+                limit,offset=q.get('limit','100'),q.get('offset','0')
+                if not re.fullmatch(r'[1-9][0-9]{0,2}',limit) or not re.fullmatch(r'[0-9]{1,5}',offset):
+                    raise AppError('INVALID_PAGE','搜索页码无效')
+                return self.send_json(self.app.catalog.search(q.get('q',''),limit=min(100,int(limit)),offset=int(offset),**filters))
             if path=='/api/discovery/rankings':raise AppError('ROUTE_REMOVED','功能已移除',410)
+            if path=='/api/catalog/available':return self.send_json(self.app.batch.resource_finder.available_subjects())
+            if path=='/api/catalog/anilist/ranking':
+                if not self.app.config.anilist_catalog_enabled:
+                    raise AppError('ANILIST_DISABLED','此实例未启用 AniList',503)
+                return self.send_json(self.app.catalog.anilist_ranking(q.get('category','now'),q.get('page','1'),q.get('format'),q.get('genre')))
             if path.startswith('/api/bangumi/'):
                 ident=path[len('/api/bangumi/'):]
                 if q.get('resources')=='1':
                     data=self.app.catalog.resources(ident);return self.send_json({'subgroups':data['groups'],'subgroupsCount':len(data['groups']),'source_required':data['source_required']})
                 return self.send_json(self.app.catalog.work(ident))
-            if path.startswith('/api/catalog/work/'):return self.send_json(self.app.catalog.work(path[len('/api/catalog/work/'):]))
+            if path.startswith('/api/catalog/work/'):
+                ident=path[len('/api/catalog/work/'):]
+                if ident.endswith('/metadata'):
+                    self.session(admin=True)
+                    return self.send_json(self.app.catalog.metadata_mapping(ident.removesuffix('/metadata')))
+                if ident.endswith('/episodes'):
+                    ident=ident[:-len('/episodes')].rstrip('/')
+                    return self.send_json(self.app.catalog.work_episodes(ident,page=q.get('page','1'),
+                        page_size=q.get('page_size','24'),season=q.get('season')))
+                work=self.app.catalog.work(ident,include_episodes=q.get('episodes')!='0')
+                return self.send_json({**work,'external_links':self.work_links(work)})
+            if path=='/api/artwork/review-candidates':
+                self.session(admin=True)
+                return self.send_json({'candidates':self.app.catalog.artwork_review_candidates(scope=q.get('scope'),kind=q.get('kind'))})
+            if path=='/api/artwork/cache':
+                self.session(admin=True)
+                return self.send_json({'stats':self.app.catalog.artwork_cache_stats(),'ocr':self.app.catalog.artwork_ocr_capability()})
+            if path.startswith('/api/artwork/'):
+                cache_key=path.removeprefix('/api/artwork/')
+                if ArtworkCache.valid_key(cache_key):return self.send_artwork(cache_key)
+            if path=='/api/catalog/cards':return self.send_json(self.app.catalog.browse_cards(q.get('ids','').split(',')))
+            if path=='/api/calendar/month':
+                session=self.app.auth.session(self.session_token())
+                return self.send_json(self.app.release_calendar.list(q.get('month',''),q.get('view','collection' if session else 'all'),session['user'] if session else None))
+            if path=='/api/bangumi-account':return self.send_json(self.app.collections.status(self.session()['id']))
+            if path=='/api/collections':
+                uid=self.session()['id']
+                if 'work_id' in q:return self.send_json(self.app.collections.entry(uid,q['work_id']))
+                if 'page' in q:return self.send_json(self.app.collections.browse(uid,term=q.get('q',''),
+                    state=q.get('state','all'),order=q.get('order','recent'),page=q['page']))
+                return self.send_json({'items':self.app.collections.list(uid)})
+            if path=='/api/catalog/inventory':
+                user=self.session()
+                if 'ids' in q:return self.send_json(self.app.inventory.presentations(user,q['ids'].split(',')))
+                ident=str(q.get('work_id') or '').strip()
+                if not ident:raise AppError('WORK_REQUIRED','缺少作品编号',400)
+                return self.send_json(self.app.inventory.presentation(user,ident))
             if path.startswith('/api/catalog/series/'):return self.send_json(self.app.catalog.work('series:'+path.rsplit('/',1)[1]))
             if path=='/api/resources':
                 self.session();return self.send_json(self.app.catalog.resources(q.get('work_id',''),q.get('bangumi_id'),q.get('subgroup_id')))
+            if path=='/api/resource-previews':
+                self.session(admin=True)
+                return self.send_json(self.app.batch.resource_finder.preview_cache.status())
+            if path=='/api/resource-search':
+                self.session()
+                return self.send_json(self.app.batch.resource_finder.search(q.get('work_id',''),None,q.get('source','all'),q.get('page','1'),q.get('q',''),
+                    group=q.get('group',''),refresh=q.get('refresh')=='1',
+                    episode=q.get('episode'),season=q.get('season'),episode_id=q.get('episode_id')))
+            if path=='/api/resource-inventory':
+                return self.send_json(self.app.batch.resource_inventory(self.session(),q.get('work_id'),
+                    episode=q.get('episode'),season=q.get('season'),episode_id=q.get('episode_id')))
             if path=='/api/favorite':
                 user=self.session();wid=q.get('canonicalId','');found=self.app.store.one('SELECT 1 AS yes FROM favorites WHERE user_id=? AND work_id=?',(user['id'],wid))
                 return self.send_json({'favorite':bool(found),'canonicalId':wid})
@@ -361,10 +546,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 ids=q['mikan_ids'].split(',')
                 if len(ids)>500:raise AppError('INVALID_LIBRARY_IDS','一次最多查询 500 部作品')
                 return self.send_json(self.app.library.summary(user,list(dict.fromkeys(Batch.source_id(i) for i in ids))))
+            if path=='/api/library/registered':
+                user=self.session(admin=True)
+                return self.send_json(self.app.reconciler.confirmed_work_ids(user,q.get('page','1')))
             if path in ('/api/transfers','/api/my-requests','/api/library'):
                 user=self.session()
                 if path=='/api/transfers' and 'page' in q:
-                    return self.send_json(self.app.workflow.page(user,q['page'],ready=q.get('ready')=='1'))
+                    return self.send_json(self.app.workflow.page(user,q['page'],ready=q.get('ready')=='1',
+                        mine=q.get('scope')=='mine',published=q.get('published')=='1',work_id=q.get('work_id')))
                 tasks=self.app.workflow.list(user)
                 if path=='/api/library':return self.send_json({'items':tasks,'series':[],'count':len(tasks),'source':'115'})
                 return self.send_json({'tasks':tasks,'requests':tasks,'count':len(tasks)})
@@ -378,9 +567,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if m:
                 user=self.session();self.app.library._authorize(user,self.app.library._task_row(m[1]))
                 return self.send_json({**self.app.media_probe.results(m[1]),'ffprobe':self.probe_status()})
+            if path=='/api/auto-downloader':
+                user=self.session()
+                return self.send_json(self.app.rss.automation.state(user))
             if path=='/api/subscriptions':return self.send_json({'subscriptions':self.app.rss.list(self.session(),q.get('scope')=='all'),'settings':self.app.rss.settings()})
             if path=='/api/subscriptions/calendar':
-                return self.send_json(self.app.calendar.list(self.session(),q.get('page','1')))
+                return self.send_json(self.app.calendar.list(self.session(),q.get('page','1'),home=q.get('view')=='home'))
             if path=='/api/subscriptions/aggregate':
                 return self.send_json({'feeds':self.app.rss.aggregate_list(self.session())})
             m=re.fullmatch(r'/api/subscriptions/aggregate/([a-f0-9]{32})/candidates',path)
@@ -398,12 +590,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if m:return self.send_json(self.app.rss.history(self.session(),m[1]))
             if path=='/api/settings/sonarr':
                 self.session(admin=True);return self.send_json(self.app.sonarr.status(check=True))
-            if path=='/api/settings/alist':
-                self.session(admin=True);return self.send_json(self.app.alist.status(check=True))
+            if path=='/api/settings/storage-backend':
+                self.session(admin=True);return self.send_json(self.app.storage_backend_status())
+            if path in ('/api/settings/alist','/api/settings/openlist'):
+                self.session(admin=True);return self.send_json(self.app.storage_service_settings(path.rsplit('/',1)[1]))
             if path=='/api/settings/connection':
                 self.session(admin=True);return self.send_json(self.app.workflow.connection_status())
+            if path=='/api/settings/connection/directories':
+                self.session(admin=True);return self.send_json(self.app.workflow.browse_directories(q.get('parent_id','0')))
+            if path=='/api/settings/library/directories':
+                self.session(admin=True);return self.send_json(browse_directories(self.app.library,q.get('parent_id','')))
+            if path=='/api/settings/connection/default-directory':
+                self.session(admin=True)
+                return self.send_json(self.app.workflow.get_default_directory())
+            if path=='/api/settings/library/directory':
+                self.session(admin=True)
+                return self.send_json({'selected':self.app.library.get_default_root()})
             if path=='/api/settings/metadata':
                 self.session(admin=True);return self.send_json(self.app.metadata.status())
+            if path=='/api/settings/metadata/refresh':
+                self.session(admin=True)
+                from .catalog_background import catalog_refresh_intervals
+                return self.send_json(catalog_refresh_intervals(self.app.store))
+            if path=='/api/settings/metadata/refresh/daily':
+                self.session(admin=True)
+                from .catalog_background import catalog_daily_schedule
+                return self.send_json(catalog_daily_schedule(self.app.store))
             if path=='/api/settings/updates':
                 self.session(admin=True);return self.send_json(self.app.updates.status())
             if path=='/api/settings/naming':
@@ -439,9 +651,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.session(admin=True);return self.send_json({'libraries':self.app.media.libraries(m[1])})
             m=re.fullmatch(r'/api/strm/([^/]+)',path)
             if m:return self.send_strm(m[1])
-            if path=='/api/admin/users':
-                self.session(admin=True);rows=self.app.store.all('SELECT * FROM users ORDER BY id')
-                return self.send_json({'users':[public_user(x) for x in rows]})
+            if path=='/api/transfers/pending':
+                return self.send_json(self.app.magnet_import.pending.list(self.session()))
             m=re.fullmatch(r'/api/tmdb/title/(tv|movie)/(\d+)',path)
             if m:
                 season=q.get('season')
@@ -492,6 +703,56 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path.startswith('/api/auth/') and path not in ('/api/auth/logout','/api/auth/password/change'):
                 raise AppError('ROUTE_REMOVED','请使用本地账号登录',410)
             user=self.session(csrf=True)
+            m=re.fullmatch(r'/api/transfers/pending/([a-f0-9]{32})/(candidates|confirm|plan|submit)',path)
+            if m:
+                return self.send_json(self.app.magnet_import.pending_action(user,m[1],m[2],data),202 if m[2]=='submit' else 200)
+            if path=='/api/auto-downloader':
+                return self.send_json(self.app.rss.automation.command(user,data))
+            m=re.fullmatch(r'/api/catalog/work/([\w:~.-]{1,100})/(metadata|episodes/refresh)',path)
+            if m:
+                self.session(admin=True)
+                if m[2]=='metadata':return self.send_json(self.app.catalog.update_metadata_mapping(m[1],data))
+                return self.send_json(self.app.catalog.refresh_work_episode_images(m[1],season=data.get('season')))
+            if path=='/api/resource-previews':
+                self.session(admin=True)
+                if set(data)!={'paused'} or type(data['paused']) is not bool:
+                    raise AppError('INVALID_PREVIEW_CONTROL','暂停参数无效')
+                cache=self.app.batch.resource_finder.preview_cache
+                cache.set_paused(data['paused'])
+                self.app.preview_wake.set()
+                return self.send_json(cache.status())
+            if path=='/api/artwork/cache/budget':
+                self.session(admin=True)
+                if set(data)!={'kind','mib'} or type(data['mib']) is not int or not 1<=data['mib']<=32768:
+                    raise AppError('INVALID_ARTWORK','图片容量参数无效')
+                return self.send_json(self.app.catalog.configure_artwork_cache_budget(data['kind'],data['mib']*1048576))
+            if path=='/api/artwork/cache/clear':
+                self.session(admin=True)
+                if set(data)-{'kind'}:raise AppError('INVALID_ARTWORK','图片参数无效')
+                return self.send_json(self.app.catalog.clear_artwork_cache(data.get('kind')))
+            if path=='/api/artwork/candidates/discover':
+                self.session(admin=True)
+                if set(data)!={'work_id','kind'} or not isinstance(data['work_id'],str) or not re.fullmatch(r'[\w:~.-]{1,100}',data['work_id']):
+                    raise AppError('INVALID_ARTWORK','图片参数无效')
+                return self.send_json({'items':self.app.catalog.discover_artwork_candidates(data['work_id'],data['kind'])})
+            if path=='/api/artwork/candidates/approve':
+                self.session(admin=True)
+                if set(data)!={'candidate_id'}:raise AppError('INVALID_ARTWORK','图片候选无效')
+                return self.send_json(self.app.catalog.approve_artwork_candidate_id(data['candidate_id']))
+            if path=='/api/bangumi-account':
+                if set(data)=={'token'}:return self.send_json(self.app.collections.bind(user['id'],data['token']))
+                if data=={'unlink':True}:return self.send_json(self.app.collections.unbind(user['id']))
+                raise AppError('INVALID_BANGUMI_ACCOUNT','Bangumi 设置无效')
+            if path=='/api/collections/pull':
+                return self.send_json(self.app.collections.pull(user['id'],data.get('offset',0)))
+            if path=='/api/collections':
+                ident=data.get('work_id')
+                action=data.get('action','save')
+                if action=='remove':return self.send_json(self.app.collections.remove(user['id'],ident))
+                if action in ('push','use_bangumi'):
+                    return self.send_json(self.app.collections.synchronize(user['id'],ident,use_bangumi=action=='use_bangumi'))
+                if action=='save':return self.send_json(self.app.collections.save(user['id'],ident,data))
+                raise AppError('INVALID_COLLECTION','收藏操作无效')
             if path=='/api/subscriptions/calendar':
                 return self.send_json(self.app.calendar.set_timezone(user,data.get('timezone')))
             if path=='/api/auth/logout':
@@ -510,12 +771,41 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send_json(self.app.workflow.verify_cookie(data.get('cookie',''),cookie_source=data.get('cookie_source','third_party')))
             if path=='/api/settings/connection/directory':
                 self.session(admin=True)
-                if set(data)!={'name'}:raise AppError('INVALID_CONNECTION_FIELDS','目录设置无效')
                 with self.app.workflow.connection_lock:
-                    self.app.library.validate_root(data['name'])
-                    result=self.app.workflow.configure_directory(data['name'])
-                    self.app.library.migrate_root()
+                    if set(data)=={'name'}:
+                        self.app.library.validate_root(data['name'])
+                        result=self.app.workflow.configure_directory(data['name'])
+                        self.app.library.migrate_root()
+                    elif set(data)=={'directory_id'} or (set(data)=={'name','create'} and data['create'] is True):
+                        legacy_default=None
+                        if not self.app.store.setting('library_selected_root'):
+                            self.app.library.migrate_root()
+                            legacy_default=self.app.store.setting('library_root_name','anime')
+                        result=self.app.workflow.configure_directory(**data)
+                        if legacy_default is not None:register_root(self.app.library,legacy_default)
+                    else:raise AppError('INVALID_CONNECTION_FIELDS','目录设置无效')
                 return self.send_json(result)
+            if path=='/api/settings/connection/default-directory':
+                self.session(admin=True)
+                cid=data.get('directory_id')
+                if set(data)!={'directory_id'} or not isinstance(cid,str) or not re.fullmatch(r'[1-9][0-9]{0,19}',cid):
+                    raise AppError('INVALID_CONNECTION_FIELDS','请选择 115 目标目录')
+                with self.app.workflow.connection_lock:
+                    if self.app.store.setting('update_maintenance')=='1':raise AppError('UPDATE_IN_PROGRESS','更新中，请稍后再试',503)
+                    if cid==str(self.app.store.binding()['root_cid']):self.app.workflow.scope()
+                    else:self.app.layout.approve_directory(cid)
+                    return self.send_json(self.app.workflow.set_default_directory(cid))
+            if path=='/api/settings/connection/approve-directory':
+                self.session(admin=True)
+                if set(data)!={'directory_id'}:raise AppError('INVALID_CONNECTION_FIELDS','目录设置无效')
+                return self.send_json(self.app.layout.approve_directory(data['directory_id']))
+            if path=='/api/settings/library/directory':
+                self.session(admin=True)
+                if set(data)!={'path','create','default'} or type(data['create']) is not bool or type(data['default']) is not bool:
+                    raise AppError('INVALID_CONNECTION_FIELDS','目录设置无效')
+                with self.app.workflow.connection_lock:
+                    if self.app.store.setting('update_maintenance')=='1':raise AppError('UPDATE_IN_PROGRESS','更新中，请稍后再试',503)
+                    return self.send_json(register_root(self.app.library,data['path'],create=data['create'],default=data['default']))
             if path=='/api/settings/feedback':
                 self.session(admin=True);return self.send_json(self.app.diagnostics.feedback(data))
             if path=='/api/settings/notifications':
@@ -582,10 +872,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.session(admin=True)
                 if set(data)-{'tmdb_credential','clear_tmdb'}:raise AppError('INVALID_METADATA_FIELDS','设置无效')
                 return self.send_json(self.app.metadata.configure(data.get('tmdb_credential',''),clear=data.get('clear_tmdb') is True))
+            if path=='/api/settings/metadata/refresh':
+                self.session(admin=True)
+                from .catalog_background import catalog_refresh_intervals
+                return self.send_json(catalog_refresh_intervals(self.app.store,data))
+            if path=='/api/settings/metadata/refresh/daily':
+                self.session(admin=True)
+                from .catalog_background import catalog_daily_schedule
+                return self.send_json(catalog_daily_schedule(self.app.store,data))
             if path=='/api/settings/sonarr':
                 self.session(admin=True);return self.send_json(self.app.sonarr.configure(data))
-            if path=='/api/settings/alist':
-                self.session(admin=True);return self.send_json(self.app.workflow.configure_alist(data))
+            if path=='/api/settings/storage-backend':
+                self.session(admin=True);return self.send_json(self.app.switch_storage_backend(data))
+            if path in ('/api/settings/alist','/api/settings/openlist'):
+                self.session(admin=True);return self.send_json(self.app.storage_service_settings(path.rsplit('/',1)[1],data))
             if path=='/api/settings/following':
                 self.session(admin=True);return self.send_json(self.app.rss.configure(data))
             if path=='/api/settings/following/apply':
@@ -608,6 +908,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send_json(naming_templates.preview(config))
             if path=='/api/library/actions':
                 return self.send_json(self.app.batch.action(user,data),202 if 'digest' in data else 200)
+            if path=='/api/resource-inventory':
+                if 'work_id' not in data or set(data)-{'work_id','episode','season','episode_id'}:
+                    raise AppError('INVALID_RELEASES','库存参数无效')
+                return self.send_json(self.app.batch.resource_inventory(user,refresh=True,**data))
+            if path=='/api/resource-acquisitions':
+                return self.send_json(self.app.batch.acquire_resources(user,data),202)
             if path=='/api/transfers/import':
                 return self.send_json(self.app.magnet_import.plan(user,data),202 if 'digest' in data else 200)
             if path=='/api/library/downloads':
@@ -617,7 +923,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     raise AppError('INVALID_LIBRARY_TASKS','请选择要下载的转存任务')
                 tasks=[];failed=[]
                 for tid in dict.fromkeys(ids):
-                    try:tasks.append(self.app.library.enqueue(user,tid,{}))
+                    try:tasks.append(self.app.library.request(user,tid,{}))
                     except AppError as error:failed.append({'transfer_id':tid,'code':error.code,'message':error.message})
                 return self.send_json({'tasks':tasks,'failed':failed},202)
             m=re.fullmatch(r'/api/transfers/([a-f0-9]{32})/strm',path)
@@ -650,7 +956,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self.send_json(self.app.batch.selected(user,data.get('mikan_id'),data['release_ids'],data.get('rules')),202)
                 naming=None
                 if data.get('magnet'):
-                    magnet,title,work_id=data['magnet'],data.get('title',''),data.get('work_id','')
+                    from .magnet_import import describe, normalize_magnet
+                    ident,magnet=normalize_magnet(data['magnet'])
+                    title=data.get('title') or urllib.parse.parse_qs(urllib.parse.urlsplit(magnet).query).get('dn',[''])[0]
+                    if not isinstance(title,str) or len(title)>1000:
+                        raise AppError('INVALID_MAGNETS','资源标题无效')
+                    pending=self.app.magnet_import.pending.save(user,describe(ident,magnet,title),'cloud',
+                        '请确认作品及季集',source_reference={'work_id':data.get('work_id')})
+                    return self.send_json({'success':True,'approval_required':True,'pending':[pending]},202)
                 else:
                     magnet,title,work_id=self.app.catalog.resolve_resource(data)
                     bid=str(data.get('bangumi_id') or (work_id if str(work_id).isdigit() else ''))
@@ -691,9 +1004,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if m:
                 if data.get('preview') is True:return self.send_json(self.app.organizer.public(self.app.organizer.preview(user,m[1],data.get('rename_rules'))))
                 return self.send_json(self.app.organizer.apply(user,m[1],str(data.get('digest') or ''),data.get('rename_rules')))
-            if path=='/api/admin/users':
-                self.session(admin=True);created=self.app.auth.create_user(data.get('username'),data.get('password'),admin=False)
-                return self.send_json({'user':created},201)
             if path=='/api/favorite':
                 wid=str(data.get('canonicalId') or '');self.app.catalog.work(wid)
                 with self.app.store.transaction() as c:
@@ -715,13 +1025,60 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not user:raise AppError('STRM_NOT_FOUND','STRM 文件不可用',404)
         self.send_download(user,record['transfer_id'],record['file_id'],inline=True,expected_size=record['size'])
 
+    def work_links(self,work):
+        ids=work.get('provider_ids') or {}
+        links={}
+        if (work.get('tmdb_mapping') or {}).get('status')!='multiple_works':
+            for source,pattern in {'bangumi':'https://bgm.tv/subject/{}','mal':'https://myanimelist.net/anime/{}',
+                    'anilist':'https://anilist.co/anime/{}','anidb':'https://anidb.net/anime/{}'}.items():
+                ident=str(ids.get(source) or '')
+                if re.fullmatch(r'[1-9]\d{0,11}',ident):links[source]=pattern.format(ident)
+        scope=self.app.catalog.tmdb_scope(work)
+        if scope:
+            kind,ident,season,episode=scope
+            url=f'https://www.themoviedb.org/{kind}/{ident}'
+            if kind=='tv' and season is not None:url+=f'/season/{season}'
+            if episode is not None:url+=f'/episode/{episode}'
+            links['tmdb']=url
+        return links
+
+    def search_japanese_ranking(self,query):
+        limit,offset=(query.get(key,default) for key,default in (('limit','25'),('offset','0')))
+        if not re.fullmatch(r'[1-9][0-9]{0,2}',limit) or not re.fullmatch(r'[0-9]{1,3}',offset):
+            raise AppError('INVALID_PAGE','榜单页码无效')
+        ranking=self.app.bangumi_ranking
+        catalogue=self.app.catalog
+        limit,offset=min(int(limit),ranking.default_limit),int(offset)
+        def local_snapshot(refreshing):
+            return {'source':'catalog','results':[],'refreshing':refreshing}
+        snapshot=ranking.snapshot(background=catalogue.pending_refresh,cold_fallback=local_snapshot)
+        if snapshot['source']=='catalog':
+            result=catalogue.search('',limit=limit,offset=offset,sort='rating',min_score='0.1')
+            return {**result,'mode':'bangumi-japanese','ranking_scope':'local-bangumi-score',
+                    'source':'catalog','complete':False,'refreshing':snapshot['refreshing']}
+        ids=[row['bangumiId'] for row in snapshot['results']]
+        candidates=catalogue.seed_rows("WHERE CAST(json_extract(payload,'$.provider_ids.bangumi') AS TEXT) IN ("
+            +','.join('?' for _ in ids)+')',ids,700)
+        result=ranking.entries(catalogue.browse_unique(row for row in candidates if catalogue.browse_subject(row)),
+            limit=limit,offset=offset,snapshot=snapshot)
+        public=[row for row in result['results'] if str(row['id']).startswith('public:bangumi:')]
+        if public:
+            missing=catalogue.seed_rows('WHERE id IN ('+','.join('?' for _ in public)+')',[r['id'] for r in public],len(public))
+            existing={row['id'] for row in missing}
+            catalogue.save_works([row for row in public if row['id'] not in existing])
+        projected=catalogue.browse_presentations(result['results'])
+        result['results']=[{**row,'source_position':source['source_position'],'bangumi_rank':source['bangumi_rank']}
+                           for row,source in zip(projected,result['results'])]
+        return result
+
     def send_static(self,path):
         if '..' in path.split('/') or '\\' in path or '\0' in path:raise AppError('NOT_FOUND','页面不存在',404)
         root=self.app.config.root
-        is_asset=path.startswith(('/assets/','/static/','/provider-logos/'))
+        is_asset=path.startswith(('/assets/','/static/','/provider-logos/')) or path=='/artwork-placeholder.svg'
         if path.startswith('/assets/'):target=root/'static'/path.lstrip('/')
         elif path.startswith('/static/'):target=root/path.lstrip('/')
         elif path.startswith('/provider-logos/'):target=root/'static'/path.lstrip('/')
+        elif path=='/artwork-placeholder.svg':target=root/'static/artwork-placeholder.svg'
         else:target=root/'templates/index.html'
         target=target.resolve()
         allowed_root=(root/'static').resolve() if is_asset else (root/'templates').resolve()
@@ -741,6 +1098,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Type',mime+('; charset=utf-8' if mime.startswith('text/') else ''))
         self.send_header('Content-Length',str(len(raw)));self.end_headers()
         if self.command!='HEAD':self.wfile.write(raw)
+
+    def send_artwork(self,key):
+        entry=self.app.catalog.artwork_cache_file(key)
+        if not entry:raise AppError('ARTWORK_NOT_FOUND','图片暂不可用',404)
+        try:image=entry['path'].open('rb')
+        except FileNotFoundError:raise AppError('ARTWORK_NOT_FOUND','图片暂不可用',404) from None
+        with image:
+            etag='"'+entry['sha256']+'"'
+            cache='public, max-age=900, must-revalidate'
+            if self.headers.get('If-None-Match')==etag:
+                self.send_response(304);self.headers_common(cache);self.send_header('ETag',etag);self.end_headers();return
+            self.send_response(200);self.headers_common(cache);self.send_header('ETag',etag)
+            self.send_header('Content-Type',entry['mime_type']);self.send_header('Content-Length',str(entry['size']))
+            self.end_headers()
+            if self.command!='HEAD':shutil.copyfileobj(image,self.wfile,65536)
 
     def send_download(self,user,tid,fid,inline=False,expected_size=None):
         range_header=self.headers.get('Range')

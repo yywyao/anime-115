@@ -7,29 +7,74 @@ from . import episode_alignment
 from . import subtitles
 
 MEDIA={'.mkv','.mp4','.avi','.m4v','.ts','.webm','.mov'}
-def clean(text,limit=100):
-    text=unicodedata.normalize('NFKC',str(text));text=re.sub(r'[<>:"/\\|?*\x00-\x1f]','_',text).strip(' .')
-    return text[:limit].strip(' .') or '未命名'
+def clean(text,limit=100,byte_limit=220):
+    text=unicodedata.normalize('NFKC',str(text));text=re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]','_',text).strip(' .')
+    text=text[:limit].encode('utf-8')[:byte_limit].decode('utf-8','ignore').strip(' .') or '未命名'
+    if re.fullmatch(r'(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\..*)?',text,re.I):text='_'+text
+    return text
 
-def series_title(catalog,work):
-    """Only a Chinese TMDB parent title can become a generated file name."""
+
+def save_episode_identifiers(db,file_id,record):
+    db.execute('''INSERT INTO transfer_episode_numbers(file_id,season,episodes) VALUES(?,?,?)
+        ON CONFLICT(file_id) DO UPDATE SET season=excluded.season,episodes=excluded.episodes''',
+        (file_id,record['season'],json.dumps(record['episodes'])))
+    if record['source_episodes']:
+        db.execute('INSERT OR IGNORE INTO transfer_source_episode_numbers VALUES(?,?,?)',
+                   (file_id,record['source_season'],json.dumps(record['source_episodes'])))
+
+def series_name_details(catalog,work):
+    """Return an identity-confirmed series name and its provenance."""
     from .presentation import chinese
     scope=catalog.tmdb_scope(work)
-    if not scope:raise AppError('TMDB_CHINESE_TITLE_REQUIRED','请先确认 TMDB 作品和中文系列名',409)
+    if not scope:raise AppError('TMDB_CHINESE_TITLE_REQUIRED','请先核对 TMDB 作品、类型及适用季集，再预览改名',409)
     kind,ident=scope[:2];key=f'tmdb:naming-title:v1:{kind}:{ident}'
+    if catalog.store.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloud_series'"):
+        binding=catalog.store.one('SELECT canonical_name,name_source FROM cloud_series WHERE series_key=?',(f'tmdb:{kind}:{ident}',))
+        if binding and binding['canonical_name'] and binding['name_source'] in {'tmdb','bangumi'}:
+            return {'name':binding['canonical_name'],'source':binding['name_source'],'tmdb_id':str(ident),'type':kind}
     public=catalog.public_tmdb_data(kind,ident) if hasattr(catalog,'public_tmdb_data') else {}
     cached=catalog.store.cache_get(key,stale=True) or {}
-    if str(cached.get('id'))!=str(ident) or cached.get('type')!=kind:cached={}
-    name=next((name for value in (public.get('name'),public.get('title'),public.get('series_title'),
-                                  cached.get('title'),work.get('series_title')) if (name:=chinese(value))),None)
+    if (str(cached.get('id'))!=str(ident) or cached.get('type')!=kind
+            or cached.get('source') not in (None,'tmdb')):cached={}
+    def official(record):
+        for field in ('id','tmdb_id'):
+            if record.get(field) is not None and str(record[field])!=str(ident):
+                raise AppError('TMDB_SCOPE_CHANGED','TMDB 作品编号不一致',409)
+        media=record.get('media_type') or record.get('type')
+        if media and ('tv' if media=='series' else media)!=kind:
+            raise AppError('TMDB_SCOPE_CHANGED','TMDB 作品类型不一致',409)
+        values=[record.get(k) for k in ('series_title','name','title','original_name','original_title','title_original')]
+        names=[v.strip() for v in values if isinstance(v,str) and any(c.isalnum() for c in v)
+               and v.strip().casefold() not in {'unknown','untitled','n/a','未命名','未知'}]
+        return next((chinese(v) for v in names if chinese(v)),None) or next(iter(names),None)
+
+    name=official(public) or official(cached) or official({'series_title':work.get('series_title')})
+    if not name and kind=='movie' and hasattr(catalog,'tmdb_display'):
+        name=official({'title':catalog.tmdb_display(work)})
     metadata=getattr(catalog,'metadata',None)
     if not name and metadata and metadata.status()['tmdb_configured']:
         parent=metadata.title(kind,ident)
         if str(parent.get('tmdb_id'))!=str(ident):raise AppError('TMDB_SCOPE_CHANGED','TMDB 作品未通过核对',409)
-        name=chinese(parent.get('series_title') or parent.get('title'))
-    if not name:raise AppError('TMDB_CHINESE_TITLE_REQUIRED','缺少 TMDB 中文系列名，请补全作品资料',409)
-    catalog.store.cache_set(key,{'type':kind,'id':str(ident),'title':name},30*86400)
-    return name
+        name=official(parent)
+    source='tmdb' if name else ''
+    if not name:
+        mapping=work.get('tmdb_mapping') or {};ids=work.get('provider_ids') or {}
+        bgm_id=str(ids.get('bangumi') or '')
+        linked=(mapping.get('status') in {'linked','episode_scope'} and mapping.get('type')==kind
+                and str(mapping.get('id'))==str(ident) and bgm_id.isdigit())
+        if linked and hasattr(catalog,'public_bangumi_data'):
+            bgm=catalog.public_bangumi_data(bgm_id)
+            name=chinese(bgm.get('name_cn') or bgm.get('title_zh') or bgm.get('title') or bgm.get('name'))
+            if name:source='bangumi'
+    if not name:raise AppError('TMDB_CHINESE_TITLE_REQUIRED','缺少可靠的 TMDB 正式片名，请更新作品资料后重新预览改名',409)
+    identity={'type':kind,'id':str(ident),'title':name,'source':source}
+    catalog.store.cache_set(key,identity,30*86400)
+    return {'name':name,'source':source,'tmdb_id':str(ident),'type':kind}
+
+
+def series_title(catalog,work):
+    """Compatibility wrapper returning the confirmed canonical name."""
+    return series_name_details(catalog,work)['name']
 
 class Organizer:
     def __init__(self,store,workflow,catalog,sonarr):self.store=store;self.workflow=workflow;self.catalog=catalog;self.sonarr=sonarr
@@ -92,7 +137,8 @@ class Organizer:
                     self.store.cache_set(key,season_data,21600)
                 work={**work,'tmdb_season':scope[2],'episodes':season_data.get('episodes') or [],
                       'series_title':season_data.get('title') or work.get('series_title') or work['title']}
-        canonical_title=series_title(self.catalog,work)
+        identity=series_name_details(self.catalog,work)
+        canonical_title=identity['name']
         scope=self.catalog.tmdb_scope(work)
         movie=bool(scope and scope[0]=='movie')
         if not getattr(self.catalog,'metadata',None) or not self.catalog.metadata.status()['tmdb_configured']:
@@ -102,9 +148,11 @@ class Organizer:
         originals={row['file_id']:row for row in self.store.all("SELECT file_id,old_path,new_path FROM rename_operations WHERE transfer_id=? AND status='DONE'",(tid,))}
         for f in media:
             name=posixpath.basename(f['name']);parsed=releases.parse(name)
+            source=parsed.copy()
             candidates=[f['path']];old=originals.get(f['id'])
             if old and name==posixpath.basename(old['new_path']):
                 candidates.append(posixpath.join(posixpath.dirname(f['path']),posixpath.basename(old['old_path'])))
+                source=releases.parse(posixpath.basename(old['old_path']))
             videos[f['id']]=(candidates,None)
             prior=self.store.one('SELECT season,episodes FROM transfer_episode_numbers WHERE file_id=?',(f['id'],))
             if prior and not parsed['episodes']:
@@ -129,19 +177,26 @@ class Organizer:
             season=rule['season'] if rule['season'] is not None else work.get('tmdb_season') if (work.get('tmdb_mapping') or {}).get('status') in {'linked','episode_scope'} else parsed_season
             if movie:season=None
             if not movie and season is None:skipped.append({'name':f['name'],'reason':'请在追新规则中指定季号'});continue
+            if not movie and season==0 and not (scope and scope[2]==0 and mapping.get('status') in {'linked','episode_scope'} and (
+                    parsed.get('season')==0 or release.get('season')==0 or
+                    (alignment.get('state')=='confirmed' and alignment.get('evidence') in {'special_catalog','manual'}))):
+                skipped.append({'name':f['name'],'reason':'特别篇季度映射未确认'});continue
             if not movie and parsed_season is not None and parsed_season!=season:skipped.append({'name':f['name'],'reason':'季号不一致'});continue
             ep=episodes[0] if episodes else None
-            if any(not 0<=number<=9999 for number in episodes):skipped.append({'name':f['name'],'reason':'集号偏移无效'});continue
+            if any(not 1<=number<=9999 for number in episodes):skipped.append({'name':f['name'],'reason':'集号偏移无效'});continue
             for number in episodes:
                 try:self.sonarr.verify(f'{work.get("title_original") or work["title"]} S{season:02d}E{number:02d}',work,season,number)
                 except AppError as error:
                     if error.code in {'SONARR_WORK_MISMATCH','SONARR_EPISODE_MISMATCH'}:raise
                     self.store.log('warning','naming','SONARR_CHECK_UNAVAILABLE',tid,code=error.code)
             observed.update(episodes)
-            if not movie:episode_records[f['id']]={'season':season,'episodes':episodes}
+            if not movie:
+                origin=source if source.get('episodes') else release if len(media)==1 and not release.get('batch') else {}
+                episode_records[f['id']]={'season':season,'episodes':episodes,'source_season':origin.get('season'),
+                                          'source_episodes':origin.get('episodes') or []}
             version=next((r.get('version') for r in (parsed,release) if r.get('version') not in (None,'unknown')),'unknown')
             resolution=next((r.get('resolution') for r in (parsed,release) if r.get('resolution') not in (None,'unknown')),'')
-            tokens=[release.get('group') or parsed.get('group'),releases.VERSIONS.get(version) if version!='unknown' else '',resolution]
+            tokens=[release.get('group') or parsed.get('group'),naming_templates.subtitle_code(version),resolution]
             if meta.get('action')=='upgrade':tokens.append('版本 '+task['infohash'][:8])
             titles=[e.get('title') for e in work.get('episodes',[]) if e.get('season_number')==season and e.get('episode_number')==ep and e.get('title')]
             episode_title=titles[0] if len(titles)==1 else ''
@@ -150,15 +205,15 @@ class Organizer:
                 episode_title=episode_title if len(episodes)==1 else '',
                 parsed=parsed,release=release,extension=posixpath.splitext(name)[1],source=meta.get('provider') or 'Mikan')
             base=naming_templates.render(template_config,original_name=name,values_map=values)
-            # Keep legacy output byte-for-byte compatible for the default mode.
+            extension=posixpath.splitext(name)[1]
             if template_config['mode']=='default':
-                base=clean(canonical_title) if movie else clean(canonical_title)+f' - S{season:02d}E{ep:02d}'
-                if len(episodes)>1:base+=f'-E{episodes[-1]:02d}'
-                if rule['episode_title'] and len(episodes)==1 and episode_title:base+=' - '+clean(episode_title,60)
-                base+=''.join(' ['+clean(v,40)+']' for v in tokens if v)
+                suffix='' if movie else f' - S{season:02d}E{ep:02d}'
+                if len(episodes)>1:suffix+=f'-E{episodes[-1]:02d}'
+                if rule['episode_title'] and len(episodes)==1 and episode_title:suffix+=' - '+clean(episode_title,40,54)
+                suffix+=''.join(' ['+clean(v,40,60)+']' for v in tokens if v)
+                base=clean(canonical_title,byte_limit=245-len((suffix+extension).encode('utf-8')))+suffix
             elif template_config['mode']!='original':
                 base=clean(base,180)
-            extension=posixpath.splitext(name)[1] if template_config['mode']=='original' else posixpath.splitext(name)[1].lower()
             new=posixpath.join(posixpath.dirname(f['path']),base+extension)
             videos[f['id']]=(candidates,new)
             if new!=f['path']:plans.append({'file_id':f['id'],'old_path':f['path'],'new_path':new,'old_name':f['name'],'new_name':new[len(task['task_path'])+1:],'size':f['size']})
@@ -176,17 +231,24 @@ class Organizer:
         expected=set(releases.normalized_episodes(release,rule)) if release.get('batch') and not movie else set()
         coverage={'expected':sorted(expected),'recognized':sorted(observed),'missing':sorted(expected-observed),
                   'complete':not bool(expected-observed) if expected else None}
-        digest=hashlib.sha256(json.dumps({'files':plans,'coverage':coverage,'episode_records':episode_records},sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+        digest=hashlib.sha256(json.dumps({'files':plans,'coverage':coverage,'episode_records':episode_records,
+            'series_identity':identity},sort_keys=True,ensure_ascii=False).encode()).hexdigest()
         self.store.log('info','naming','NAMING_READY',tid,files=len(plans),skipped=len(skipped),episodes=len(observed))
-        return {'files':[{k:v for k,v in p.items() if k not in {'old_path','new_path'}} for p in plans],'skipped':skipped,'coverage':coverage,'digest':digest,'_plans':plans,'_episode_records':episode_records}
+        return {'files':[{k:v for k,v in p.items() if k not in {'old_path','new_path'}} for p in plans],
+                'series_identity':identity,'skipped':skipped,'coverage':coverage,'digest':digest,
+                '_plans':plans,'_episode_records':episode_records,'_naming_identity':identity}
     @staticmethod
     def public(plan):return {k:v for k,v in plan.items() if not k.startswith('_')}
+    def reconcile(self,task):
+        pending=self.store.all("SELECT * FROM rename_operations WHERE transfer_id=? AND status!='DONE'",(task['id'],))
+        for op in pending:self.execute(task,op)
+        return pending
+
     def apply(self,user,tid,digest,override=None):
         with self.workflow.connection_lock:
             task=self.authorize(user,tid)
             # Reconcile interrupted operations before making a fresh preview.
-            pending=self.store.all("SELECT * FROM rename_operations WHERE transfer_id=? AND status!='DONE'",(tid,))
-            for op in pending:self.execute(task,op)
+            pending=self.reconcile(task)
             plan=self.preview(user,tid,override)
             if plan['coverage']['missing']:raise AppError('BATCH_EPISODES_MISSING','合集缺少已标注的集数，请核对文件清单',409)
             if digest!=plan['digest'] and not (pending and not plan['files']):raise AppError('RENAME_PLAN_CHANGED','文件或规则已变化，请重新预览',409)
@@ -201,13 +263,18 @@ class Organizer:
                 with self.store.transaction() as db:
                     db.execute('INSERT OR REPLACE INTO rename_operations VALUES(?,?,?,?,?,?,?,?,?)',(tid,p['file_id'],p['old_path'],p['new_path'],p['size'],'PREPARED',time.time(),remote_id,parent))
                     record=plan['_episode_records'].get(p['file_id'])
-                    if record:db.execute('INSERT OR REPLACE INTO transfer_episode_numbers VALUES(?,?,?)',(p['file_id'],record['season'],json.dumps(record['episodes'])))
+                    if record:save_episode_identifiers(db,p['file_id'],record)
                 self.execute(task,{**p,'remote_id':remote_id,'parent_cid':parent,'transfer_id':tid})
             with self.store.transaction() as db:
-                db.executemany("""INSERT INTO transfer_episode_numbers VALUES(?,?,?)
-                    ON CONFLICT(file_id) DO UPDATE SET season=excluded.season,episodes=excluded.episodes""",
-                    [(fid,record['season'],json.dumps(record['episodes'])) for fid,record in plan['_episode_records'].items()])
+                for fid,record in plan['_episode_records'].items():save_episode_identifiers(db,fid,record)
                 db.execute("UPDATE transfer_naming SET status='DONE',error=NULL,updated_at=? WHERE transfer_id=?",(time.time(),tid))
+                db.execute("UPDATE transfers SET error_code=NULL,error_message=NULL WHERE id=? AND error_code IN ('TMDB_CHINESE_TITLE_REQUIRED','TMDB_SCOPE_CHANGED')",(tid,))
+                row=db.execute('SELECT metadata FROM transfer_naming WHERE transfer_id=?',(tid,)).fetchone()
+                if row:
+                    metadata=json.loads(row['metadata'] or '{}')
+                    metadata['naming_identity']=plan['_naming_identity']
+                    db.execute('UPDATE transfer_naming SET metadata=? WHERE transfer_id=?',
+                               (json.dumps(metadata,ensure_ascii=False,separators=(',',':')),tid))
             self.store.log('info','naming','NAMING_DONE',tid,files=len(plan['_plans'])+len(pending))
             return {'renamed':len(plan['_plans'])+len(pending),'task':self.workflow.get(user,tid)}
     def execute(self,task,op):
@@ -245,21 +312,32 @@ class Organizer:
                     AND transfer_id NOT IN (SELECT transfer_id FROM cloud_layouts WHERE status='PUBLISHED')""")
                 db.execute("INSERT INTO settings VALUES('naming_rules_version','3') ON CONFLICT(key) DO UPDATE SET value=excluded.value")
         rows=self.store.all("""SELECT n.* FROM transfer_naming n JOIN transfers t ON t.id=n.transfer_id WHERE n.auto_rename=1
-            AND (n.status='PENDING' OR (n.status='REVIEW' AND n.error=? AND n.updated_at<?)) AND t.state='FILES_READY'
-            ORDER BY CASE n.status WHEN 'PENDING' THEN 0 ELSE 1 END,n.updated_at LIMIT 5""",('合集缺少已标注的集数，请核对文件清单',time.time()-60))
+            AND ((n.status='PENDING' AND (n.error IS NULL OR t.next_poll_at<=?))
+                OR (n.status='REVIEW' AND n.error=? AND n.updated_at<?)) AND t.state='FILES_READY'
+            ORDER BY CASE n.status WHEN 'PENDING' THEN 0 ELSE 1 END,n.updated_at LIMIT 5""",(time.time(),'合集缺少已标注的集数，请核对文件清单',time.time()-60))
         for row in rows:
             owner=self.store.one('SELECT u.* FROM users u JOIN transfer_owners o ON o.user_id=u.id WHERE o.transfer_id=? AND u.disabled=0 ORDER BY u.id LIMIT 1',(row['transfer_id'],))
             if not owner:continue
             try:
                 if self.store.one('SELECT count(*) n FROM transfer_owners WHERE transfer_id=?',(row['transfer_id'],))['n']>1:raise AppError('SHARED_TASK','共享任务需管理员手动改名',409)
-                plan=self.preview(owner,row['transfer_id'])
-                if plan['coverage']['missing']:raise AppError('BATCH_EPISODES_MISSING','合集缺少已标注的集数，请核对文件清单',409)
-                if any(p['reason'] not in {'附加内容','字幕未匹配视频'} for p in plan['skipped']):raise AppError('NAME_UNCONFIRMED','部分文件集号未确认，请预览改名后核对',409)
-                if not plan['files']:
-                    media=self.store.all('SELECT name FROM transfer_files WHERE transfer_id=?',(row['transfer_id'],))
-                    if not any(posixpath.splitext(f['name'])[1].casefold() in MEDIA for f in media):raise AppError('NAME_UNCONFIRMED','未找到可改名的视频文件',409)
-                self.apply(owner,row['transfer_id'],plan['digest'])
+                with self.workflow.connection_lock:
+                    self.reconcile(self.authorize(owner,row['transfer_id']))
+                    plan=self.preview(owner,row['transfer_id'])
+                    if plan['coverage']['missing']:raise AppError('BATCH_EPISODES_MISSING','合集缺少已标注的集数，请核对文件清单',409)
+                    if any(p['reason'] not in {'附加内容','字幕未匹配视频'} for p in plan['skipped']):raise AppError('NAME_UNCONFIRMED','部分文件集号未确认，请预览改名后核对',409)
+                    if not plan['files']:
+                        media=self.store.all('SELECT name FROM transfer_files WHERE transfer_id=?',(row['transfer_id'],))
+                        if not any(posixpath.splitext(f['name'])[1].casefold() in MEDIA for f in media):raise AppError('NAME_UNCONFIRMED','未找到可改名的视频文件',409)
+                    self.apply(owner,row['transfer_id'],plan['digest'])
+                    with self.store.transaction() as db:
+                        db.execute("UPDATE transfers SET error_code=NULL,error_message=NULL WHERE id=? AND error_code IN ('PAN115_RATE_LIMITED','UPSTREAM_UNAVAILABLE','RENAME_PENDING')",(row['transfer_id'],))
             except AppError as e:
-                self.store.log('warning','naming','NAMING_REVIEW',row['transfer_id'],code=e.code)
-                self.workflow.update(row['transfer_id'],error_code=e.code,error_message=e.message)
-                with self.store.transaction() as db:db.execute("UPDATE transfer_naming SET status='REVIEW',error=?,updated_at=? WHERE transfer_id=?",(e.message,time.time(),row['transfer_id']))
+                journaled=e.code in {'UPSTREAM_UNAVAILABLE','RENAME_PENDING'} and self.store.one(
+                    "SELECT 1 AS pending FROM rename_operations WHERE transfer_id=? AND status!='DONE' LIMIT 1",(row['transfer_id'],))
+                deferred=e.code=='PAN115_RATE_LIMITED' or bool(journaled)
+                self.store.log('warning','naming','NAMING_DEFERRED' if deferred else 'NAMING_REVIEW',row['transfer_id'],code=e.code)
+                self.workflow.update(row['transfer_id'],error_code=e.code,error_message=e.message,
+                    **({'next_poll_at':time.time()+max(60,getattr(e,'retry_after',0))} if deferred else {}))
+                with self.store.transaction() as db:
+                    db.execute('UPDATE transfer_naming SET status=?,error=?,updated_at=? WHERE transfer_id=?',
+                               ('PENDING' if deferred else 'REVIEW',e.message,time.time(),row['transfer_id']))

@@ -196,12 +196,16 @@ class Following(Harness):
         self.app.rss.create(self.user,{'rss_url':self.mock.base+'/RSS/MyBangumi?token='+token})
         self.assertNotIn(token,self.store.path.read_bytes().decode('latin1'));self.assertNotIn(token,json.dumps(self.app.rss.list(self.user)))
     def test_http_ownership_admin_scope_and_csrf(self):
-        sub=self.sub();self.request('POST','/api/admin/users',{'username':'ordinary','password':'ordinary-password-123'})
-        self.request('POST','/api/auth/login',{'username':'ordinary','password':'ordinary-password-123'})
-        status,data,_=self.request('GET','/api/subscriptions?scope=all');self.assertEqual(data['subscriptions'],[])
+        sub=self.sub();other=self.legacy_user('ordinary','ordinary-password-123')
+        self.assertEqual(self.app.rss.list(other),[])
+        with self.assertRaises(AppError) as error:self.app.rss.authorize(other,sub['id'])
+        self.assertEqual(error.exception.status,404)
+        client=self.legacy_client('ordinary','ordinary-password-123')
+        status,data,_=self.request('GET','/api/subscriptions?scope=all',client=client);self.assertEqual(status,401)
+        self.assertNotIn('subscriptions',data)
         for suffix in ['', '/preview','/check']:
-            status,_,_=self.request('POST','/api/subscriptions/'+sub['id']+suffix,{});self.assertEqual(status,404)
-        status,_,_=self.request('POST','/api/settings/following',{'paused':True});self.assertEqual(status,403)
+            status,_,_=self.request('POST','/api/subscriptions/'+sub['id']+suffix,{},client=client);self.assertEqual(status,401)
+        status,_,_=self.request('POST','/api/settings/following',{'paused':True},client=client);self.assertEqual(status,401)
         status,_,_=self.request('POST','/api/subscriptions',{'bangumi_id':'236'},csrf=False);self.assertEqual(status,403)
 
 class Naming(Harness):
@@ -222,7 +226,7 @@ class Naming(Harness):
         self.state.files[task['task_cid']].append({'name':'episode-01.chs.ass','size':12,'fid':'90001'})
         with self.store.transaction() as db:db.execute('INSERT INTO transfer_files(id,transfer_id,path,name,size) VALUES(?,?,?,?,?)',('s'*32,job['id'],task['task_path']+'/episode-01.chs.ass','episode-01.chs.ass',12))
         plan=self.app.organizer.preview(self.user,job['id']);self.assertEqual(len(plan['files']),2);self.assertEqual(self.state.rename_count,0)
-        self.assertIn('S02E01',plan['files'][0]['new_name']);self.assertIn('简日',plan['files'][0]['new_name'])
+        self.assertIn('S02E01',plan['files'][0]['new_name']);self.assertIn('CHS-JP',plan['files'][0]['new_name'])
         result=self.app.organizer.apply(self.user,job['id'],plan['digest']);self.assertEqual(result['renamed'],2)
         file=next(f for f in result['task']['files'] if f['name'].endswith('.mp4'))
         status,raw,_=self.request('GET',file['download_url'],binary=True);self.assertEqual(status,200);self.assertEqual(hashlib.sha256(raw).digest(),hashlib.sha256(PAYLOAD).digest())

@@ -57,14 +57,14 @@ class ServiceConnections(unittest.TestCase):
         self.assertNotIn('artificial-session-token',self.store.path.read_bytes().decode('latin1'))
 
     def test_custom_alist_is_encrypted_and_blank_password_is_retained_only_for_same_server(self):
-        result=self.alist.configure({'url':'http://custom:5244','username':'owner','password':'custom-admin-password-123'})
+        result=self.alist.configure({'url':'https://custom:5244','username':'owner','password':'custom-admin-password-123'})
         self.assertTrue(result['ready'])
         self.assertEqual(result['mode'],'custom')
         self.assertNotIn('custom-admin-password-123',json.dumps(result))
         self.assertNotIn('custom-admin-password-123',self.store.path.read_bytes().decode('latin1'))
-        self.alist.configure({'url':'http://custom:5244','username':'owner'})
+        self.alist.configure({'url':'https://custom:5244','username':'owner'})
         prior_calls=len(self.http.calls)
-        with self.assertRaises(AppError):self.alist.configure({'url':'http://other:5244','username':'owner'})
+        with self.assertRaises(AppError):self.alist.configure({'url':'https://other:5244','username':'owner'})
         self.assertEqual(len(self.http.calls),prior_calls)
         restored=self.alist.configure({'mode':'automatic'})
         self.assertEqual(restored['url'],'http://alist:5244')
@@ -74,7 +74,7 @@ class ServiceConnections(unittest.TestCase):
     def test_failed_custom_auth_preserves_existing_connection(self):
         self.alist.preflight()
         self.http.reject=True
-        with self.assertRaises(AppError):self.alist.configure({'url':'http://custom:5244','password':'wrong-password'})
+        with self.assertRaises(AppError):self.alist.configure({'url':'https://custom:5244','password':'wrong-password'})
         self.assertEqual(self.alist.base_url,self.config.alist_url)
         self.assertIsNone(self.store.setting('alist_connection'))
         self.assertEqual(self.alist.credentials(),('',self.config.alist_password))
@@ -84,6 +84,12 @@ class ServiceConnections(unittest.TestCase):
         self.assertEqual(self.alist.credentials()[0],'obsolete-custom-token')
         self.alist.configure({'mode':'automatic'})
         self.assertEqual(self.alist.credentials(),('',self.config.alist_password))
+
+    def test_remote_plaintext_storage_configuration_is_rejected_before_auth(self):
+        with self.assertRaises(AppError) as error:
+            self.alist.configure({'url':'http://outside.example','password':'isolated-fixture-secret'})
+        self.assertEqual(error.exception.code,'STORAGE_TLS_REQUIRED')
+        self.assertEqual(self.http.calls,[])
 
     def test_sonarr_custom_detects_version_and_can_restore_generated_credentials(self):
         class HTTP:
@@ -125,10 +131,11 @@ class ServiceConnections(unittest.TestCase):
             initial=(dest/'.env').read_bytes()
             configure(dest)
         self.assertEqual((dest/'.env').read_bytes(),initial)
-        text=initial.decode()
-        self.assertIn('ALIST_PASSWORD=',text)
-        self.assertNotIn('SONARR_API_KEY=',text)
-        self.assertNotIn('SONARR_MANAGED=0',text)
+        values=dict(line.split('=',1) for line in initial.decode().splitlines() if line and not line.startswith('#'))
+        self.assertIn('ALIST_PASSWORD',values)
+        self.assertRegex(values['SONARR_API_KEY'],r'^[0-9a-f]{64}$')
+        self.assertNotEqual(values['SONARR_API_KEY'],Config.managed_sonarr_key(values['ALIST_PASSWORD']))
+        self.assertNotEqual(values.get('SONARR_MANAGED'),'0')
 
     def test_first_start_never_prints_the_private_setup_token(self):
         from mikan115.server import main
@@ -148,13 +155,14 @@ class ServiceHTTPAuthorization(Harness):
     def test_custom_settings_require_admin_and_csrf(self):
         status,_,_=self.request('POST','/api/settings/alist',{'mode':'automatic'},csrf=False)
         self.assertEqual(status,403)
-        self.request('POST','/api/admin/users',{'username':'ordinary','password':'ordinary-password-123'})
-        self.request('POST','/api/auth/login',{'username':'ordinary','password':'ordinary-password-123'})
+        self.legacy_user('ordinary','ordinary-password-123')
+        client=self.legacy_client('ordinary','ordinary-password-123')
         for path in ('/api/settings/alist','/api/settings/sonarr'):
-            status,_,_=self.request('GET',path)
-            self.assertEqual(status,403)
-            status,_,_=self.request('POST',path,{'mode':'automatic'})
-            self.assertEqual(status,403)
+            status,body,_=self.request('GET',path,client=client)
+            self.assertEqual(status,401)
+            self.assertNotIn('configured',body)
+            status,_,_=self.request('POST',path,{'mode':'automatic'},client=client)
+            self.assertEqual(status,401)
 
     def test_active_cloud_transfer_blocks_alist_switch_but_allows_health_check(self):
         self.bind();self.create()

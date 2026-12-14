@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 from mikan115.http_client import HTTP
 
 HASH='a'*40
-COOKIE='UID=501_A9_THIRD_PARTY; CID=third-party-cid; SEID=fictional-session; KID=fictional-kid'
+COOKIE='UID=501_A9_THIRD_PARTY; CID=synthetic-fixture-cid; SEID=synthetic-fixture-seid; KID=synthetic-fixture-kid'
 PAYLOAD=b'This is an artificial cloud download fixture.\n'+bytes(range(256))*32
 
 
@@ -27,7 +27,7 @@ class State:
         self.files={};self.storages={};self.metas={};self.tasks={};self.cloud={};self.next_cid=100;self.next_storage=1
         self.submit_count=0;self.calls=[];self.cookies=[];self.expired=False;self.malformed_submit=False
         self.fail_submit=False;self.bad_file_name=False;self.feed_hashes=[HASH];self.rss_items=None;self.rename_count=0;self.following_demo=False
-        self.resource_demo=False
+        self.resource_demo=False;self.bangumi_pages={}
         self.cache_paths=False;self.folder_views={}
 
     def mkdir(self,parent,name):
@@ -143,7 +143,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path=='/115-user/':return self.result({'state':True,'data':{'user_id':501,'user_name':'Artificial third-party session'}})
             if path=='/115-web/files':
                 cid=q['cid'][0];items=[{'cid':k,'n':v['name'],'pid':cid} for k,v in self.state.folders.items() if v['parent']==cid]
-                items += [{'fid':v.get('fid',cid+str(i+1).zfill(3)),'cid':cid,'n':v['name'],'s':v['size']} for i,v in enumerate(self.state.files.get(cid,[])) if not v.get('is_dir')]
+                items += [{'fid':v.get('fid',cid+str(i+1).zfill(3)),'cid':cid,'n':v['name'],'s':v['size'],**({'sha':v['sha']} if 'sha' in v else {})} for i,v in enumerate(self.state.files.get(cid,[])) if not v.get('is_dir')]
                 return self.result({'state':True,'cid':cid,'count':len(items),'offset':0,'data':items,'path':[{'cid':cid}]})
             if path=='/115-web/files/batch_rename':
                 if body.get('fid') in self.state.folders:
@@ -172,6 +172,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path=='/':
                 day=(datetime.datetime.now(ZoneInfo('Asia/Tokyo')).weekday()+1)%7
                 return self.html(f'<div class="sk-bangumi" data-dayofweek="{day}"><li data-bangumiid="236"><a class="an-text" title="测试动漫" href="/Home/Bangumi/236">测试动漫</a><img data-src="/test-poster.jpg"></li></div>')
+            if path in self.state.bangumi_pages:return self.html(self.state.bangumi_pages[path])
             if path=='/Home/Bangumi/236':
                 if self.state.resource_demo:
                     rows=[

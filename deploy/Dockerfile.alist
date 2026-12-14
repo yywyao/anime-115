@@ -1,0 +1,9 @@
+FROM xhofe/alist:v3.66.0-ffmpeg@sha256:a83c1d090b01df0c8acd83e0f2a45b657b8b65d31bbfecae3b81808004c7db8b AS vendor
+
+FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+WORKDIR /opt/alist
+RUN apk upgrade --no-cache && apk add --no-cache ca-certificates ffmpeg tzdata
+COPY --from=vendor --chmod=755 /opt/alist/alist ./alist
+EXPOSE 5244
+ENTRYPOINT ["/opt/alist/alist"]
+CMD ["server", "--no-prefix"]

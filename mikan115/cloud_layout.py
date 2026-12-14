@@ -5,19 +5,23 @@ Every move is journaled by 115 file ID so a timed-out response can be reconciled
 """
 import json
 import posixpath
+import re
 import secrets
 import time
 import unicodedata
 
 from .errors import AppError
-from .organizer import clean,series_title
+from .organizer import clean,series_name_details
 from . import naming_templates
+from .notifications import enqueue
 from . import releases
 
 
 SCHEMA='''
 CREATE TABLE IF NOT EXISTS cloud_series (
  series_key TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, cid TEXT, pending_name TEXT, create_started INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS cloud_media_roots (
+ id TEXT PRIMARY KEY, root_cid TEXT NOT NULL, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS cloud_layouts (
  transfer_id TEXT PRIMARY KEY REFERENCES transfers(id), series_key TEXT NOT NULL REFERENCES cloud_series(series_key),
  stage_cid TEXT NOT NULL, stage_path TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'WAITING',
@@ -33,6 +37,11 @@ CREATE TABLE IF NOT EXISTS cloud_outputs (
 
 
 def normalized(name):return unicodedata.normalize('NFKC',name).casefold()
+
+
+def content_digest(remote):
+    digest=str(remote.get('sha') or remote.get('sha1') or '').lower()
+    return digest if re.fullmatch(r'[a-f0-9]{40}',digest) and digest!='0'*40 else ''
 
 
 def root_name(value):
@@ -51,9 +60,16 @@ class CloudLayout:
             columns={r['name'] for r in db.execute('PRAGMA table_info(cloud_series)')}
             if 'pending_name' not in columns:db.execute('ALTER TABLE cloud_series ADD COLUMN pending_name TEXT')
             if 'create_started' not in columns:db.execute('ALTER TABLE cloud_series ADD COLUMN create_started INTEGER NOT NULL DEFAULT 0')
+            if 'parent_cid' not in columns:db.execute('ALTER TABLE cloud_series ADD COLUMN parent_cid TEXT')
+            if 'parent_path' not in columns:db.execute('ALTER TABLE cloud_series ADD COLUMN parent_path TEXT')
+            if 'canonical_name' not in columns:db.execute('ALTER TABLE cloud_series ADD COLUMN canonical_name TEXT')
+            if 'name_source' not in columns:db.execute('ALTER TABLE cloud_series ADD COLUMN name_source TEXT')
             columns={r['name'] for r in db.execute('PRAGMA table_info(cloud_layouts)')}
             for name,definition in [('directory_mode',"TEXT NOT NULL DEFAULT 'series'"),('target_name',"TEXT NOT NULL DEFAULT ''"),('target_cid','TEXT'),('target_path','TEXT'),('target_pending_name','TEXT'),('target_create_started','INTEGER NOT NULL DEFAULT 0')]:
                 if name not in columns:db.execute('ALTER TABLE cloud_layouts ADD COLUMN '+name+' '+definition)
+            columns={r['name'] for r in db.execute('PRAGMA table_info(cloud_outputs)')}
+            if 'digest' not in columns:db.execute("ALTER TABLE cloud_outputs ADD COLUMN digest TEXT NOT NULL DEFAULT ''")
+            if 'reused' not in columns:db.execute('ALTER TABLE cloud_outputs ADD COLUMN reused INTEGER NOT NULL DEFAULT 0')
 
     def root(self,pan,binding,*,target=None,allow_current=False):
         """Rename only the bound directory ID; explicit edits may confirm its current name."""
@@ -91,20 +107,36 @@ class CloudLayout:
         if not ident:return None
         work=self.catalog.work(ident)
         scope=self.catalog.tmdb_scope(work)
-        if scope and (work.get('tmdb_mapping') or {}).get('status') in {'linked','episode_scope'}:
-            key='tmdb:'+scope[0]+':'+str(scope[1])
-            # TMDB's parent title is distinct from a season/episode display title.
-            title=series_title(self.catalog,work) or work.get('title_original')
-        else:
-            bid=str(meta.get('bangumi_id') or work.get('mikan_id') or '')
-            key='mikan:'+bid if bid.isdigit() else 'work:'+str(ident)
-            title=work.get('title') or work.get('cleanTitle')
-        if not title:return None
-        return key,clean(title,100)
+        if not scope:
+            raise AppError('TMDB_CHINESE_TITLE_REQUIRED','请确认作品的 TMDB 系列身份后再整理',409)
+        details=series_name_details(self.catalog,work)
+        return 'tmdb:'+scope[0]+':'+str(scope[1]),details
 
     def row(self,tid):
-        return self.store.one('''SELECT l.*,s.name AS series_name,s.cid AS series_cid FROM cloud_layouts l
+        return self.store.one('''SELECT l.*,s.name AS series_name,s.cid AS series_cid,s.parent_cid,s.parent_path FROM cloud_layouts l
             JOIN cloud_series s ON s.series_key=l.series_key WHERE l.transfer_id=?''',(tid,))
+
+    def approve_directory(self,directory_id):
+        with self.workflow.connection_lock:
+            initial=self.store.binding(False)
+            if not initial or not initial['ready']:
+                raise AppError('CONNECTION_REQUIRED','请先配置 115 根目录',409)
+            binding,pan=self.workflow.scope({'account_uid':initial['account_uid']})
+            directory=self.workflow.target_directory(pan,binding,directory_id)
+            path=directory['path']
+            if not path or any(part.startswith('.') or re.fullmatch(r'[a-fA-F0-9]{40}|[a-fA-F0-9]{64}',part) for part in path.split('/')):
+                raise AppError('UNSAFE_PATH','请选择媒体库子目录',409)
+            with self.store.transaction() as db:
+                db.execute('INSERT OR REPLACE INTO cloud_media_roots VALUES(?,?,?)',(directory['id'],binding['root_cid'],path))
+            return {'id':directory['id'],'name':path}
+
+    def _media_root(self,pan,binding,series):
+        cid=series.get('parent_cid')
+        if not cid:return binding
+        directory=self.workflow.target_directory(pan,binding,cid)
+        if directory['path']!=series['parent_path']:
+            raise AppError('DIRECTORY_SCOPE_CHANGED','115 媒体库目录已移动，请核对目录设置',409)
+        return {**binding,'root_cid':cid,'mount_path':self.workflow.alist.safe_path(binding['mount_path'],directory['path'])}
 
     def _directory_config(self,task):
         row=self.store.one('SELECT metadata FROM transfer_naming WHERE transfer_id=?',(task['id'],))
@@ -115,7 +147,11 @@ class CloudLayout:
         config=naming_templates.validate({**global_config,**(meta.get('naming_template') or {})})
         release=meta.get('release') or releases.parse(task.get('title',''))
         rules=meta.get('rules') or {}
-        season=rules.get('season')
+        numbers=self.store.all('''SELECT DISTINCT e.season FROM transfer_episode_numbers e
+            JOIN transfer_files f ON f.id=e.file_id WHERE f.transfer_id=?''',(task['id'],))
+        if len(numbers)>1:raise AppError('DIRECTORY_SEASON_REQUIRED','任务包含多个季度，需要分别整理',409)
+        confirmed=numbers[0]['season'] if numbers else None
+        season=confirmed if confirmed is not None else rules.get('season')
         if season is None:season=release.get('season')
         if season is None and task.get('work_id'):
             try:
@@ -127,6 +163,7 @@ class CloudLayout:
         if season is not None:
             try:season=int(season)
             except (TypeError,ValueError):season=None
+        if season==0 and confirmed!=0:season=None
         if config['directory_mode']=='season' and season is None:
             raise AppError('DIRECTORY_SEASON_REQUIRED','季目录需要已确认的季号',409)
         if config['directory_mode']=='custom' and season is None and any(token in config['directory_template'] for token in ('{season}','{season_number}')):
@@ -136,51 +173,87 @@ class CloudLayout:
     def ready(self,tid):
         row=self.row(tid)
         if row:return row['status']=='PUBLISHED'
-        task=self.store.one('SELECT work_id FROM transfers WHERE id=?',(tid,))
+        task=self.store.one('''SELECT t.work_id,n.status,n.auto_rename FROM transfers t
+            LEFT JOIN transfer_naming n ON n.transfer_id=t.id WHERE t.id=?''',(tid,))
         # Unassociated, manually entered magnets retain the legacy isolated layout.
-        return not task or not task['work_id']
+        return not task or not task['work_id'] or (task['auto_rename']==0 and task['status']=='SKIPPED_UNLINKED')
 
     def prepare(self,task,pan,binding):
         row=self.row(task['id'])
         if row:
-            if not row['target_path']:self.ensure_target(pan,binding,row)
+            if not row['target_path']:self.ensure_target(pan,self._media_root(pan,binding,row),row)
             return self.row(task['id'])
-        identity=self.identity(task)
+        try:identity=self.identity(task)
+        except AppError as error:
+            naming=self.store.one('SELECT auto_rename FROM transfer_naming WHERE transfer_id=?',(task['id'],))
+            if error.code!='TMDB_CHINESE_TITLE_REQUIRED' or not naming or naming['auto_rename']!=0:raise
+            with self.store.transaction() as db:
+                db.execute("UPDATE transfer_naming SET status='SKIPPED_UNLINKED',error=NULL,updated_at=? WHERE transfer_id=?",(time.time(),task['id']))
+            return None
         if not identity:return None
-        key,title=identity
+        key,details=identity
+        title=clean(details['name'],100)
         config,season=self._directory_config(task)
         directory_mode=config['directory_mode']
         target_name=''
+        meta_row=self.store.one('SELECT metadata FROM transfer_naming WHERE transfer_id=?',(task['id'],))
+        try:meta=json.loads(meta_row['metadata'] or '{}') if meta_row else {}
+        except (TypeError,ValueError):meta={}
+        selected=meta.get('cloud_directory_id')
+        destination_defaults=self.store.one('SELECT cloud_directory_id FROM transfer_destination_defaults WHERE transfer_id=?',(task['id'],))
+        if not selected and destination_defaults:selected=destination_defaults['cloud_directory_id']
+        legacy_root=self.store.setting('original_cloud_root')
+        scoped_key=key+('@cloud:'+str(selected) if selected else
+                        '@root:'+str(binding['root_cid']) if legacy_root and legacy_root!=str(binding['root_cid']) else '')
+        target_binding=binding
+        parent_path=None
+        if selected:
+            approved=self.store.one('SELECT * FROM cloud_media_roots WHERE id=? AND root_cid=?',(selected,binding['root_cid']))
+            if not approved:raise AppError('CLOUD_ROOT_NOT_REGISTERED','115 目录未获管理员批准',409)
+            parent_path=approved['name']
+            target_binding=self._media_root(pan,binding,{'parent_cid':selected,'parent_path':parent_path})
         if directory_mode!='series':
             work=self.catalog.work(task.get('work_id') or '') if task.get('work_id') else {}
-            meta_row=self.store.one('SELECT metadata FROM transfer_naming WHERE transfer_id=?',(task['id'],))
-            try:meta=json.loads(meta_row['metadata'] or '{}') if meta_row else {}
-            except (TypeError,ValueError):meta={}
             release=meta.get('release') or releases.parse(task.get('title',''))
             values=naming_templates.values(series_zh=title,work=work,season=season,episodes=release.get('episodes') or [],parsed=release,release=release,source='Mikan')
             target_name=naming_templates.render_directory(config,values_map=values)
         pending_name='' if directory_mode=='series' else '.season-'+secrets.token_hex(16)
         # Serialize folder reservations across worker processes, not only threads.
         with self.store.transaction() as db:
-            series=db.execute('SELECT * FROM cloud_series WHERE series_key=?',(key,)).fetchone()
+            series=db.execute('SELECT * FROM cloud_series WHERE series_key=?',(scoped_key,)).fetchone()
+            if series and not selected and series['parent_cid']:
+                # A legacy per-rule destination may occupy the bare series key.
+                # Keep that binding intact and reserve a distinct key for the mount root.
+                scoped_key=key+'@root:'+str(binding['root_cid'])
+                series=db.execute('SELECT * FROM cloud_series WHERE series_key=?',(scoped_key,)).fetchone()
+            if not series and selected:
+                legacy=db.execute('SELECT * FROM cloud_series WHERE series_key=?',(key,)).fetchone()
+                if legacy and legacy['parent_cid']==selected:
+                    series=legacy;scoped_key=key
             if not series:
-                rows=pan.list_files(binding['root_cid'])
+                rows=pan.list_files(target_binding['root_cid'])
                 occupied={normalized(str(r.get('n') or r.get('name') or '')) for r in rows}
                 occupied.update(normalized(r['name']) for r in db.execute('SELECT name FROM cloud_series'))
                 name=title
-                if normalized(name) in occupied:name=clean(title,75)+' ['+clean(key,35)+']'
+                if normalized(name) in occupied:
+                    suffix=clean(key,24)+(('-'+str(selected)[-8:]) if selected else '')
+                    name=clean(title,70)+' ['+suffix+']'
                 if normalized(name) in occupied:raise AppError('SERIES_FOLDER_CONFLICT','系列目录重名，请核对后重试',409)
                 pending='.anime-'+secrets.token_hex(16)
-                db.execute('INSERT INTO cloud_series(series_key,name,pending_name) VALUES(?,?,?)',(key,name,pending))
-        self.ensure_series(pan,binding,key)
+                db.execute('INSERT INTO cloud_series(series_key,name,pending_name,parent_cid,parent_path,canonical_name,name_source) VALUES(?,?,?,?,?,?,?)',
+                           (scoped_key,name,pending,selected,parent_path,details['name'],details['source']))
+            elif selected and selected!=series['parent_cid']:
+                raise AppError('SERIES_ROOT_CONFLICT','该系列已关联另一 115 媒体库根目录，请核对规则',409)
+        if series:target_binding=self._media_root(pan,binding,dict(series))
+        self.ensure_series(pan,target_binding,scoped_key)
         # AList resolves a new path through its cached parent listing. Refresh
         # that listing first after direct 115 directory creation/rename.
-        self.workflow.alist.list_files(binding['mount_path'])
+        self.workflow.alist.list_files(target_binding['mount_path'])
         with self.store.transaction() as db:
             db.execute('INSERT OR IGNORE INTO cloud_layouts(transfer_id,series_key,stage_cid,stage_path,updated_at,directory_mode,target_name,target_pending_name) VALUES(?,?,?,?,?,?,?,?)',
-                       (task['id'],key,task['task_cid'],task['task_path'],time.time(),directory_mode,target_name,pending_name))
+                       (task['id'],scoped_key,task['task_cid'],task['task_path'],time.time(),directory_mode,target_name,pending_name))
         row=self.row(task['id'])
-        self.ensure_target(pan,binding,row)
+        self.ensure_target(pan,target_binding,row)
         return self.row(task['id'])
 
     def ensure_target(self,pan,binding,row):
@@ -250,7 +323,7 @@ class CloudLayout:
         if start:
             try:cid=pan.create_folder(binding['root_cid'],series['pending_name'])
             except AppError as error:
-                if not error.uncertain and error.code in {'PAN115_REJECTED','COOKIE_EXPIRED','INVALID_FOLDER_NAME'}:
+                if not error.uncertain and error.code in {'PAN115_REJECTED','PAN115_RATE_LIMITED','COOKIE_EXPIRED','INVALID_FOLDER_NAME'}:
                     with self.store.transaction() as db:db.execute('UPDATE cloud_series SET create_started=0 WHERE series_key=? AND cid IS NULL',(key,))
                 raise
             with self.store.transaction() as db:db.execute('UPDATE cloud_series SET cid=? WHERE series_key=?',(cid,key))
@@ -269,6 +342,7 @@ class CloudLayout:
             db.execute('UPDATE cloud_series SET pending_name=NULL WHERE series_key=?',(key,))
 
     def scope(self,task,pan,binding,row):
+        binding=self._media_root(pan,binding,row)
         pan.verify_child(binding['root_cid'],row['series_cid'],row['series_name'])
         target_cid=str(row['target_cid'] or row['series_cid']);target_path=str(row['target_path'] or row['series_name'])
         if target_cid!=str(row['series_cid']):pan.verify_child(row['series_cid'],target_cid,row['target_name'])
@@ -282,6 +356,8 @@ class CloudLayout:
         matches=[r for r in pan.list_files(str(row['target_cid'] or row['series_cid'])) if str(r.get('fid'))==op['remote_id']]
         if len(matches)!=1 or str(matches[0].get('n') or matches[0].get('name'))!=op['name'] or int(matches[0].get('s',-1))!=op['size']:
             raise AppError('FILE_SCOPE_CHANGED','文件已变化，请刷新后重试',409)
+        if op['digest'] and content_digest(matches[0])!=op['digest']:
+            raise AppError('FILE_SCOPE_CHANGED','文件内容标识已变化，请刷新后重试',409)
 
     def publish(self,task):
         with self.workflow.connection_lock:
@@ -289,9 +365,11 @@ class CloudLayout:
             row=self.prepare(task,pan,binding)
             if not row:return
             if row['status']=='PUBLISHED':
-                self.cleanup(pan,binding,row)
+                self.finish_publish(binding,row)
                 self.workflow.update(task['id'],error_code=None,error_message=None)
                 return
+            staging_binding=binding
+            binding=self._media_root(pan,binding,row)
             pan.verify_child(binding['root_cid'],row['series_cid'],row['series_name'])
             target_cid=str(row['target_cid'] or row['series_cid'])
             if target_cid!=str(row['series_cid']):pan.verify_child(row['series_cid'],target_cid,row['target_name'])
@@ -299,17 +377,28 @@ class CloudLayout:
             files=self.store.all('SELECT * FROM transfer_files WHERE transfer_id=? ORDER BY path',(task['id'],))
             if not files:return
             if not self.store.one('SELECT 1 FROM cloud_outputs WHERE transfer_id=?',(task['id'],)):
-                plans=[];names=set();existing={normalized(str(r.get('n') or r.get('name') or '')) for r in pan.list_files(target_cid)}
+                plans=[];names=set();existing={}
+                for entry in pan.list_files(target_cid):
+                    existing.setdefault(normalized(str(entry.get('n') or entry.get('name') or '')),[]).append(entry)
                 for file in files:
                     if not file['path'].startswith(row['stage_path']+'/'):raise AppError('UNSAFE_PATH','文件超出任务目录',403)
                     name=posixpath.basename(file['path']);key=normalized(name)
-                    if key in names or key in existing:raise AppError('PUBLISH_COLLISION','系列中已有同名文件，未覆盖，请调整文件名后重试',409)
+                    if key in names:raise AppError('PUBLISH_COLLISION','按规则生成的文件名重复，未覆盖',409)
                     names.add(key)
                     parent,remote=pan.locate_file(row['stage_cid'],file['path'][len(row['stage_path'])+1:])
                     if int(remote.get('s',-1))!=file['size']:raise AppError('FILE_SCOPE_CHANGED','文件大小已变化',409)
-                    plans.append((task['id'],file['id'],str(remote['fid']),parent,file['path'],prefix+'/'+name,name,file['size']))
+                    digest=content_digest(remote)
+                    matches=existing.get(key,[])
+                    reused=bool(matches)
+                    if reused:
+                        match=matches[0]
+                        if (len(matches)!=1 or not match.get('fid') or not digest or content_digest(match)!=digest
+                            or int(match.get('s',-1))!=file['size'] or str(match.get('n') or match.get('name'))!=name):
+                            raise AppError('PUBLISH_COLLISION','系列中同名文件的内容未确认一致，已保留双方文件',409)
+                        remote=match
+                    plans.append((task['id'],file['id'],str(remote['fid']),parent,file['path'],prefix+'/'+name,name,file['size'],digest,int(reused)))
                 with self.store.transaction() as db:
-                    db.executemany('INSERT INTO cloud_outputs(transfer_id,file_id,remote_id,source_cid,old_path,new_path,name,size) VALUES(?,?,?,?,?,?,?,?)',plans)
+                    db.executemany('INSERT INTO cloud_outputs(transfer_id,file_id,remote_id,source_cid,old_path,new_path,name,size,digest,reused) VALUES(?,?,?,?,?,?,?,?,?,?)',plans)
             ops=self.store.all('SELECT * FROM cloud_outputs WHERE transfer_id=?',(task['id'],))
             if {p['file_id'] for p in ops}!={f['id'] for f in files}:raise AppError('PUBLISH_PLAN_CHANGED','文件清单已变化，请核对后重试',409)
             for op in ops:
@@ -320,11 +409,12 @@ class CloudLayout:
                 db.execute('UPDATE transfers SET task_cid=?,task_path=?,updated_at=? WHERE id=?',(target_cid,prefix,time.time(),task['id']))
                 db.execute("UPDATE cloud_layouts SET status='PUBLISHED',error=NULL,updated_at=? WHERE transfer_id=?",(time.time(),task['id']))
                 db.execute('UPDATE transfers SET error_code=NULL,error_message=NULL WHERE id=?',(task['id'],))
+                enqueue(self.store,db,'organize_done',task['id'])
             self.workflow.alist.list_files(binding['mount_path'])
             self.workflow.alist.list_files(prefix)
             self.store.event(task['id'],'FILES_ORGANIZED','已整理至系列目录')
             self.store.log('info','storage','FILES_PUBLISHED',task['id'],files=len(ops))
-            self.cleanup(pan,binding,self.row(task['id']))
+            self.finish_publish(staging_binding,self.row(task['id']))
 
     def move(self,pan,binding,row,op):
         pan.verify_child(binding['root_cid'],row['series_cid'],row['series_name'])
@@ -335,6 +425,7 @@ class CloudLayout:
         conflict=[r for r in targets if normalized(str(r.get('n') or r.get('name') or ''))==normalized(op['name']) and str(r.get('fid'))!=op['remote_id']]
         if conflict:raise AppError('PUBLISH_COLLISION','系列中已有同名文件，未覆盖',409)
         if not same:
+            if op['reused']:raise AppError('FILE_SCOPE_CHANGED','已复用的 115 文件已变化',409)
             parent,rows=pan.file_parent(row['stage_cid'],op['old_path'][len(row['stage_path'])+1:])
             if parent!=op['source_cid']:raise AppError('FILE_SCOPE_CHANGED','原目录已变化',409)
             same=[r for r in rows if str(r.get('fid'))==op['remote_id']]
@@ -344,35 +435,39 @@ class CloudLayout:
             same=[r for r in pan.list_files(target_cid) if str(r.get('fid'))==op['remote_id']]
         if len(same)!=1 or str(same[0].get('n') or same[0].get('name'))!=op['name'] or int(same[0].get('s',-1))!=op['size']:
             raise AppError('PUBLISH_PENDING','整理结果待确认，将自动核对',409)
+        if op['digest'] and content_digest(same[0])!=op['digest']:
+            raise AppError('FILE_SCOPE_CHANGED','整理后的 115 文件内容标识已变化',409)
         with self.store.transaction() as db:db.execute("UPDATE cloud_outputs SET status='DONE' WHERE transfer_id=? AND file_id=?",(op['transfer_id'],op['file_id']))
 
-    def cleanup(self,pan,binding,row):
+    def finish_publish(self,binding,row):
         if row['cleaned']:return
-        # Never remove a non-empty or externally changed folder.
-        def empty(parent,cid,name,depth=0):
-            if depth>8:raise AppError('DIRECTORY_TOO_DEEP','临时目录层级过深',409)
-            pan.verify_child(parent,cid,name)
-            rows=pan.list_files(cid)
-            if any(r.get('fid') for r in rows):raise AppError('FOLDER_NOT_EMPTY','临时目录有其他文件，已保留',409)
-            for child in rows:empty(cid,str(child['cid']),str(child.get('n') or child.get('name')),depth+1)
-            pan.remove_empty_folder(parent,cid,name)
-        children=pan.list_files(binding['root_cid'])
-        exists=[r for r in children if not r.get('fid') and str(r.get('cid'))==row['stage_cid']]
-        if exists:empty(binding['root_cid'],row['stage_cid'],row['stage_path'].rsplit('/',1)[-1])
-        with self.store.transaction() as db:db.execute('UPDATE cloud_layouts SET cleaned=1,error=NULL WHERE transfer_id=?',(row['transfer_id'],))
+        # The legacy flag tracks finalization only. Never remove staging
+        # directories, including empty ones, or request recycle-bin access.
         self.workflow.alist.list_files(binding['mount_path'])
+        with self.store.transaction() as db:
+            db.execute('UPDATE cloud_layouts SET cleaned=1,error=NULL WHERE transfer_id=?',(row['transfer_id'],))
+        if self.store.one('SELECT 1 FROM cloud_outputs WHERE transfer_id=? AND reused=1',(row['transfer_id'],)):
+            self.store.event(row['transfer_id'],'FILES_REUSED','已复用内容相同的 115 文件，重复来源保留在临时目录')
 
     def tick(self):
         # Naming review is resolved explicitly rather than inventing episode numbers.
         tasks=self.store.all('''SELECT t.* FROM transfers t LEFT JOIN transfer_naming n ON n.transfer_id=t.id
             LEFT JOIN cloud_layouts l ON l.transfer_id=t.id WHERE t.state='FILES_READY' AND t.work_id!=''
-            AND (n.auto_rename IS NOT 1 OR n.status='DONE') AND (l.transfer_id IS NULL OR l.status!='PUBLISHED' OR l.cleaned=0)
-            ORDER BY t.created_at LIMIT 5''')
+            AND (n.status IS NULL OR n.status!='SKIPPED_UNLINKED') AND (n.auto_rename IS NOT 1 OR n.status='DONE')
+             AND (l.transfer_id IS NULL OR l.status!='PUBLISHED' OR l.cleaned=0)
+             AND t.lease_until<=?
+             ORDER BY t.created_at LIMIT 5''',(time.time(),))
         for task in tasks:
             claimed=self.workflow.claim(task['id'],{'FILES_READY'})
             if not claimed:continue
+            retry_at = 0
             try:self.publish(claimed)
             except AppError as error:
-                with self.store.transaction() as db:db.execute("UPDATE cloud_layouts SET error=?,updated_at=? WHERE transfer_id=?",(error.message,time.time(),task['id']))
+                if error.code == 'PAN115_RATE_LIMITED':
+                    retry_at = time.time() + getattr(error, 'retry_after', 120)
+                with self.store.transaction() as db:
+                    db.execute("UPDATE cloud_layouts SET error=?,updated_at=? WHERE transfer_id=?",(error.message,time.time(),task['id']))
+                    if not retry_at and not db.execute("SELECT 1 FROM cloud_layouts WHERE transfer_id=? AND status='PUBLISHED'",(task['id'],)).fetchone():
+                        enqueue(self.store,db,'organize_failed',task['id'])
                 self.workflow.update(task['id'],error_code=error.code,error_message=error.message)
-            finally:self.workflow.update(task['id'],lease_until=0,lease_owner=None)
+            finally:self.workflow.update(task['id'],lease_until=retry_at,lease_owner=None)

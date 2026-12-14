@@ -8,6 +8,7 @@ import time
 import shutil
 import threading
 from .errors import AppError
+from . import releases
 
 VIDEO_EXTENSIONS={'.mkv','.mp4','.avi','.mov','.webm','.ts','.m2ts','.flv','.wmv'}
 MAX_OUTPUT=1024*1024
@@ -140,9 +141,19 @@ class MediaProbe:
             with self.store.transaction() as db: db.execute("INSERT INTO media_probe_results(file_id,library_task_id,path,status,payload,error,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(file_id) DO UPDATE SET library_task_id=excluded.library_task_id,path=excluded.path,status=excluded.status,payload=excluded.payload,error=excluded.error,updated_at=excluded.updated_at",(item['file_id'],task['id'],item['target_path'],status,json.dumps(payload,ensure_ascii=False,separators=(',',':')),message,time.time()))
         return {'task_id':str(task_id),'items':rows}
     def results(self,task_id):
-        rows=self.store.all('SELECT file_id,status,payload,error,updated_at FROM media_probe_results WHERE library_task_id=? ORDER BY file_id',(str(task_id),));result=[]
+        rows=self.store.all("""SELECT i.file_id,i.name,p.status,p.payload,p.error,p.updated_at
+            FROM library_items i LEFT JOIN media_probe_results p
+              ON p.library_task_id=i.library_task_id AND p.file_id=i.file_id AND p.path=i.target_path
+            WHERE i.library_task_id=? AND i.status='COMPLETE' ORDER BY i.file_id""",(str(task_id),))
+        result=[]
         for row in rows:
+            name=Path(row['name']).name
+            if Path(name).suffix.lower() not in VIDEO_EXTENSIONS:continue
+            declared=releases.parse(name)
             try: payload=json.loads(row['payload'] or '{}')
             except (TypeError,ValueError): payload={}
-            result.append({'file_id':row['file_id'],'status':row['status'],'payload':payload,'error':row['error'],'updated_at':row['updated_at']})
+            result.append({'file_id':row['file_id'],'name':name,'status':row['status'] or 'UNKNOWN',
+                           'declared':{k:declared[k] for k in ('resolution','version','subtitle_mode','codec')},
+                           'payload':payload if row['status']=='READY' else {},
+                           'error':row['error'] or '','updated_at':row['updated_at']})
         return {'task_id':str(task_id),'items':result}

@@ -65,7 +65,7 @@ class AListHTTP:
 
 
 def make_alist(http):
-    config=SimpleNamespace(alist_url='http://alist.test',alist_username='admin',
+    config=SimpleNamespace(alist_url='https://alist.test',alist_username='admin',
                            alist_password='admin-password',alist_token='')
     return Alist(config,Store(),http)
 
@@ -99,6 +99,15 @@ class AlistProvisionTests(unittest.TestCase):
         http.storages=[{'id':1,'mount_path':'/mikan115-demo','remark':'marker','driver':'115 Cloud'}]
         self.assertEqual(alist.inspect_reserved_mount('/mikan115-demo','marker')['state'],'managed')
         self.assertEqual(alist.inspect_reserved_mount('/mikan115-demo','other')['state'],'tampered')
+
+    def test_owned_marker_does_not_authorize_replacement_storage_id(self):
+        http=AListHTTP()
+        http.storages=[{'id':9,'mount_path':'/mikan115-demo','remark':'marker-501','driver':'115 Cloud'}]
+        alist=make_alist(http)
+        with self.assertRaises(ProviderError) as error:
+            alist.provision(COOKIE,'501','77','/mikan115-demo','marker-501',storage_id=8)
+        self.assertEqual(error.exception.code,'ALIST_STORAGE_CHANGED')
+        self.assertFalse(any(method=='POST' and '/api/admin/' in path for method,path,_ in http.calls))
 
     def test_optional_kid_added_by_alist_is_allowed_but_required_fields_must_match(self):
         http=AListHTTP();http.statuses=['work'];alist=make_alist(http)

@@ -40,6 +40,20 @@ class DiagnosticTests(Harness):
         self.assertLessEqual(len(result['issue_url']),7500);self.assertTrue(result['shortened'])
         self.assertIn(body['description'],result['body']);self.assertNotIn('logs',result['report'])
 
+    def test_feedback_redacts_bare_openlist_credentials(self):
+        secrets={'openlist_password':'isolated-openlist-config-secret','openlist_token':'isolated-openlist-config-token',
+                 'openlist_mount_password':'isolated-openlist-mount-secret','openlist_connection':'isolated-openlist-ui-secret',
+                 'openlist_credentials':'isolated-openlist-legacy-token'}
+        self.config.openlist_password=secrets['openlist_password']
+        self.config.openlist_token=secrets['openlist_token']
+        for key, value in secrets.items():
+            if key in {'openlist_password','openlist_token'}:continue
+            payload=value if key.endswith('mount_password') else json.dumps({'token':value})
+            self.store.set_setting(key,self.store.encrypt(payload))
+        result=self.app.diagnostics.feedback({'title':'OpenList 问题','description':'\n'.join(secrets.values()),'include_logs':False})
+        exported=result['body']+urllib.parse.unquote(result['issue_url'])
+        for value in secrets.values():self.assertNotIn(value,exported)
+
     def test_admin_authorization_csrf_and_invalid_filters(self):
         for path in ('/api/settings/logs','/api/settings/diagnostics'):
             status,_,_=self.request('GET',path);self.assertEqual(status,200)
@@ -47,8 +61,8 @@ class DiagnosticTests(Harness):
         status,_,_=self.request('POST','/api/settings/feedback',{'title':'问题','description':'详情'},csrf=False);self.assertEqual(status,403)
         with self.store.transaction() as db:db.execute('UPDATE users SET is_admin=0 WHERE id=?',(self.user['id'],))
         for path in ('/api/settings/logs','/api/settings/diagnostics'):
-            status,_,_=self.request('GET',path);self.assertEqual(status,403)
-        status,_,_=self.request('POST','/api/settings/feedback',{'title':'问题','description':'详情'});self.assertEqual(status,403)
+            status,_,_=self.request('GET',path);self.assertEqual(status,401)
+        status,_,_=self.request('POST','/api/settings/feedback',{'title':'问题','description':'详情'});self.assertEqual(status,401)
 
     def test_error_log_does_not_record_request_body_or_query(self):
         status,_,_=self.request('POST','/api/settings/connection/verify?token=private-query-secret',{'cookie':'secret-cookie-value'})

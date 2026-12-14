@@ -26,20 +26,19 @@ def _declared_offset(work,source,season):
     return None
 
 
-def _continuous_offset(catalog,ident,season,numbers,dated,published_at):
-    if season<2 or not dated or not published_at or not hasattr(catalog,'public_tmdb_data'):return None
-    seasons={row.get('season_number'):row.get('episode_count')
-             for row in catalog.public_tmdb_data('tv',ident).get('seasons',[])}
-    counts=[seasons.get(number) for number in range(1,season+1)]
-    if any(type(count) is not int or count<=0 for count in counts):return None
-    if any(number<=counts[-1] for number in numbers):return None
-    offset=-sum(counts[:-1]); mapped=[number+offset for number in numbers]
-    if any(not 1<=number<=counts[-1] or number not in dated for number in mapped):return None
-    try:
-        release_date=datetime.datetime.fromtimestamp(published_at,datetime.timezone.utc).date()
-        air_date=datetime.date.fromisoformat(dated[max(mapped)])
-    except (TypeError,ValueError,OverflowError,OSError):return None
-    return offset if 0<=(release_date-air_date).days<=2 else None
+def _confirmed_episode_window(catalog,work,season,numbers,dated):
+    """Translate an absolute source range only when it exactly covers a linked TMDB season."""
+    scope=catalog.tmdb_scope(work)
+    mapping=work.get('tmdb_mapping') or {}
+    if not scope or scope[:2]!=('tv',str(mapping.get('id') or '')) or scope[2]!=season:return None
+    if mapping.get('status') not in {'linked','episode_scope'} or mapping.get('type')!='tv':return None
+    start,end=mapping.get('episode_start'),mapping.get('episode_end')
+    if (type(start) is not int or type(end) is not int or start<1 or end<start
+            or end-start>9999 or any(not start<=number<=end for number in numbers)):
+        return None
+    local=sorted(number for number in dated if type(number) is int and number>0)
+    if not local or local!=list(range(1,len(local)+1)) or len(local)!=end-start+1:return None
+    return 1-start
 
 
 def history(store,scope_key,group_id,source_season,target_season):
@@ -110,14 +109,12 @@ def evaluate(store,catalog,work,item,rule):
                     'offset':declared_offset,'evidence':'catalog_offset'}
         return {'state':'review','reason':'目录偏移映射与集数不完整','season':season,
                 'offset':declared_offset}
+    window_offset=_confirmed_episode_window(catalog,work,season,numbers,dated)
+    if window_offset is not None:
+        return {'state':'confirmed','source_season':source,'season':season,
+                'offset':window_offset,'evidence':'confirmed_episode_window'}
     if source not in (None,season):
         return {'state':'review','reason':'资源季号与已关联的 TMDB 季号不一致','season':season}
-    if source is None and scope[3] is None:
-        continuous=_continuous_offset(catalog,scope[1],season,numbers,dated,item.get('published_at'))
-        if continuous is not None:
-            if offsets and offsets!={continuous}:
-                return {'state':'review','reason':'连续编号与该字幕组历史记录冲突'}
-            return {'state':'confirmed','source_season':source,'season':season,'offset':continuous,'evidence':'continuous_catalog'}
     anchor=scope[3]
     if source is None and anchor and anchor>1 and item.get('published_at') and dated:
         try:

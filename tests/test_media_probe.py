@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -32,6 +33,25 @@ class MediaProbeTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def test_filename_and_measured_streams_are_independent(self):
+        from mikan115.library import Library
+        Library(self.store,SimpleNamespace())
+        with self.store.transaction() as db:
+            db.execute("""INSERT INTO library_tasks
+                (id,transfer_id,owner_user_id,status,root_path,metadata,expected_episodes,episodes,missing_episodes,created_at,updated_at)
+                VALUES ('task','transfer',1,'COMPLETE','','{}','[]','[]','[]',0,0)""")
+            db.execute("INSERT INTO library_items VALUES ('item','task','file','Show [720p][CHS].mkv',5,?,'COMPLETE','')",(str(self.video),))
+        def read():return self.probe.results('task')['items'][0]
+        self.assertEqual((read()['status'],read()['payload']),('UNKNOWN',{}))
+        with patch('mikan115.media_probe._run_bounded',return_value=(0,_Result.stdout,_Result.stderr)):
+            self.probe.probe_task('task')
+        row=read()
+        self.assertEqual((row['declared']['resolution'],row['declared']['version']),('720p','chs'))
+        self.assertEqual((row['payload']['streams'][0]['height'],row['payload']['streams'][2]['language']),(1080,'jpn'))
+        with self.store.transaction() as db:
+            db.execute("UPDATE library_items SET target_path='different.mkv' WHERE id='item'")
+        self.assertEqual((read()['status'],read()['payload']),('UNKNOWN',{}))
 
     def test_probe_uses_fixed_local_arguments_and_normalizes_streams(self):
         with patch('mikan115.media_probe._run_bounded', return_value=(0, _Result.stdout, _Result.stderr)) as run:

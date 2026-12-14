@@ -1,12 +1,18 @@
 # Anime115
 
+[Local trial and maintenance](docs/public-jobs.md)
+
 **Self-hosted anime automation and media library management for 115 Cloud.**
 
-[![简体中文](https://img.shields.io/badge/Language-简体中文-2563eb?style=flat-square)](README.zh-CN.md) 
+[![简体中文](https://img.shields.io/badge/Language-简体中文-2563eb?style=flat-square)](README.zh-CN.md)
 
 Anime115 brings anime discovery, multi-source RSS subscriptions, cloud transfers, media organization, VPS downloads and STRM libraries into a single self-hosted workflow. It integrates with Emby, Jellyfin and Plex.
 
 [Quick Start](#quick-start) · [Roadmap](#project-goals-and-roadmap) · [User Guide](docs/usage.md) · [Automation Guide](docs/automation.md) · [Issues](https://github.com/yywyao/anime-115/issues)
+
+## Release status
+
+This branch is preparing the first public release. The release requires an end-to-end transfer to 115 and download from 115 to a VPS, managed storage acceptance, and a review of software and data distribution rights. See [CHANGELOG.md](CHANGELOG.md) and the [release licensing review](docs/release-licensing.md).
 
 ## Features
 
@@ -70,6 +76,8 @@ For public access, an HTTPS reverse proxy is recommended. See the [Caddy configu
 2. Verify your 115 cookie in Settings and save the cloud transfer directory.
 3. Configure TMDB API access, media servers and download limits as needed.
 
+The [deployment guide](docs/usage.md#受管文件服务) describes the OpenList profile and how to use one file service at a time. Administrators may enable the AniList ranking with `MIKAN_ANILIST_ENABLED=1` where their use is authorized under the [AniList API terms](https://docs.anilist.co/guide/terms-of-use).
+
 ## Workflow
 
 ```mermaid
@@ -98,13 +106,14 @@ Existing cloud files can be reused for VPS downloads or STRM ingestion without a
 Example of the default series directory:
 
 ```text
-anime/
+Media root/
 └── Series Name/
-    ├── Series Name - S01E01 [Group] [CHS-JP] [1080p].mkv
-    └── Series Name - S01E02-E03 [Group] [CHS-JP] [1080p].mkv
+    └── Season 01/
+        ├── Series Name - S01E01 [Group] [CHS-JP] [1080p].mkv
+        └── Series Name - S01E02-E03 [Group] [CHS-JP] [1080p].mkv
 ```
 
-Custom directories, file naming templates and registration of existing media are supported.
+Choose independent 115 and VPS roots in Settings. Rules can select administrator-approved locations. Anime115 uses the confirmed Chinese parent-series title and episode numbering for both storage targets. Missing subtitle or quality information is omitted from filenames. A Compose deployment can bind an existing host media directory through `MIKAN_LIBRARY_HOST_PATH`.
 
 STRM playback is proxied through the application and AList and still consumes server traffic. Playback links can be revoked and should be kept secure. Compatibility with actual players must be verified in the deployment environment.
 
@@ -114,6 +123,8 @@ Under **Settings → VPS Limits**, configure traffic quotas, reset times, time z
 
 VPS downloads and STRM proxy playback are metered separately. FFprobe can optionally be installed in the Docker image for media track inspection.
 
+New installations initialize the catalog from enabled providers. The packaged application excludes the historical offline snapshot. The administrator's diagnostics report includes mapping initialization status and the next retry time. Existing private installations can retain their local snapshots. Managed Sonarr scans already downloaded files in place.
+
 See the [Automation Guide](docs/automation.md) for detailed configuration.
 
 ## Updates and Maintenance
@@ -122,10 +133,13 @@ Check for and apply incremental updates under **Settings → System Updates**. A
 
 ```bash
 git pull --ff-only
+python tools/configure.py
 docker compose up -d --build
 ```
 
 Before updating, back up `runtime/app` and your private `.env`, including the database and its associated encryption keys. After directory migration, only versions compatible with the current storage layout can be restored.
+
+When upgrading from an older updater that required a bundled `seed/catalog.sqlite`, use the deployment update above. If the running version is an installed update snapshot, use `MIKAN_BOOT_BUNDLED=1 docker compose up -d --build` for the first deployment. The supervisor verifies the active snapshot, takes a database backup, and tests the bundled version before switching. After verification, rerun `docker compose up -d` to clear the migration setting. To retain a legally held offline snapshot across image changes, copy the local seed files to `runtime/app/private-catalog/` and grant read access to the application user before replacing the old image. OpenList administrators can set `OPENLIST_MOUNT_SUFFIX` before the first binding to customize this instance's reserved mount path. Existing bindings keep their paths.
 
 ## Documentation and Support
 
@@ -135,6 +149,7 @@ The detailed guides are currently available in Chinese.
 - [Subscriptions, media libraries and notifications](docs/automation.md)
 - [Environment variable configuration](.env.example)
 - [Catalog data sources and attribution](NOTICE-Catalog-Data.md)
+- [Seanime frontend source and licenses](seanime-web/NOTICE.md)
 - [GitHub Issues](https://github.com/yywyao/anime-115/issues)
 
 ## Acknowledgments
@@ -144,3 +159,7 @@ The detailed guides are currently available in Chinese.
 This project uses TMDB data but is not endorsed or certified by TMDB. See the [catalog data notice](NOTICE-Catalog-Data.md) and [React license notice](NOTICE-React-MIT.txt) for third-party licensing and attribution.
 
 Please follow applicable service terms and process only resources you are authorized to use. Cloud downloading depends on account permissions, quotas and third-party service availability.
+
+## License
+
+Anime115 project-authored source is licensed under [GPL-3.0-only](LICENSE). The Seanime-derived frontend retains its upstream copyright notices and license. Third-party data, artwork, fonts and separate service images retain their own terms. See the [frontend notice](seanime-web/NOTICE.md) and [release licensing review](docs/release-licensing.md).

@@ -40,11 +40,16 @@ class PublicOverviewTests(unittest.TestCase):
         self.assertEqual(client.refresh('624085'),'少女在未来城镇和朋友一起冒险。')
 
     def test_same_response_caches_exact_cover_without_duplicate_fetch(self):
-        http=FakeHTTP({'id':624085,'summary':'这是一个公开的中文简介。','images':{'large':'https://lain.bgm.tv/pic/cover/l/c6/8d/624085_5dXDL.jpg'}})
+        large='https://lain.bgm.tv/pic/cover/l/c6/8d/624085_5dXDL.jpg'
+        medium='https://lain.bgm.tv/pic/cover/m/c6/8d/624085_5dXDL.jpg'
+        http=FakeHTTP({'id':624085,'summary':'这是一个公开的中文简介。',
+                       'images':{'large':large,'medium':medium,'small':'https://invalid.example/pic/cover/foreign.jpg'}})
         client=PublicOverview(self.store,http,ttl=600)
         result=client.refresh('624085',need_poster=True)
-        self.assertEqual(result['poster_url'],'https://lain.bgm.tv/pic/cover/l/c6/8d/624085_5dXDL.jpg')
-        self.assertEqual(client.cached_poster('624085'),'https://lain.bgm.tv/pic/cover/l/c6/8d/624085_5dXDL.jpg')
+        self.assertEqual(result['poster_url'],large)
+        self.assertEqual(client.cached_poster('624085'),large)
+        self.assertEqual(client.cached_poster_urls('624085'),[large,medium])
+        self.assertEqual(client.cached_posters(['624085']),{'624085':large})
         self.assertFalse(client.should_refresh('624085',need_overview=True,need_poster=True))
         self.assertEqual(len(http.calls),1)
 
@@ -96,12 +101,67 @@ class PublicOverviewTests(unittest.TestCase):
         self.assertEqual(client.refresh('624085'),'')
         self.assertEqual(client.cached('624085',stale=True),'')
 
+    def test_detail_accepts_public_arrays_and_retries_partial_outages(self):
+        class DetailHTTP:
+            def __init__(self):self.episode_failure=False
+            def json(self,method,url,*,allow_list=False,**kwargs):
+                if url.endswith('/624085'):return {'id':624085,'type':2,'eps_count':1}
+                if url.endswith('/characters') and allow_list:return [{'id':10,'name':'角色'}]
+                if url.endswith('/subjects') and allow_list:return [{'id':20,'name':'前传'}]
+                if '/episodes?' in url and 'subject_id=624085' in url:
+                    if self.episode_failure:raise ProviderError()
+                    return {'data':[{'id':30,'sort':1,'name_cn':'第一集'},{'id':31,'sort':1.5}]}
+                raise ProviderError('UPSTREAM_INVALID_JSON')
+        http=DetailHTTP()
+        client=PublicOverview(self.store,http)
+        result=client.refresh_detail('624085',ttl=0)
+        self.assertTrue(result['complete'])
+        self.assertEqual(result['characters'][0]['id'],10)
+        self.assertEqual(result['relations'][0]['id'],20)
+        self.assertEqual([item['episode_number'] for item in result['episodes']],[1])
+        http.episode_failure=True
+        partial=client.refresh_detail('624085')
+        self.assertFalse(partial['complete'])
+        self.assertEqual(partial['episodes'],result['episodes'])
+        self.assertFalse(client.should_refresh_detail('624085'))
+
+    def test_large_subject_fallback_is_cached_once_and_paged(self):
+        class EpisodeHTTP:
+            def __init__(self):self.calls=[]
+            def json(self,method,url,**kwargs):
+                self.calls.append(url)
+                if '/v0/episodes' in url:raise ProviderError()
+                return {'id':975,'type':2,'eps':[{'id':episode,'sort':episode,'type':0,
+                    'name_cn':'正片','duration':'24m'} for episode in range(1,101)]
+                    + [{'sort':101,'type':1,'name_cn':'特别节目'}]}
+        http=EpisodeHTTP();client=PublicOverview(self.store,http)
+        first=client.fetch_episode_page('975',0,24)
+        second=client.fetch_episode_page('975',24,24)
+        self.assertEqual((len(first['episodes']),second['total']),(24,100))
+        self.assertEqual([row['episode_number'] for row in second['episodes']],list(range(25,49)))
+        self.assertEqual(second['episodes'][0]['duration'],24)
+        self.assertEqual(len(http.calls),2)
+
     def test_invalid_ids_never_call_public_source(self):
         http=FakeHTTP({'id':1,'summary':'不应请求'})
         client=PublicOverview(self.store,http)
         self.assertEqual(client.refresh('624085x'),'')
         self.assertEqual(client.cached('624085x'),'')
         self.assertEqual(http.calls,[])
+
+    def test_exact_subject_detail_is_cached_separately_for_relations(self):
+        response={'id':624085,'type':2,'eps_count':12,
+                  'relations':[{'id':624086,'relation':'续作','name_cn':'下一季'}],
+                  'characters':[{'id':1,'name':'角色'}]}
+        http=FakeHTTP(response)
+        client=PublicOverview(self.store,http)
+        result=client.refresh_detail('624085')
+        self.assertEqual(result['eps_count'],12)
+        self.assertEqual(client.cached_detail('624085')['relations'][0]['id'],624086)
+        calls_after=len(http.calls)
+        self.assertGreaterEqual(calls_after,2)
+        self.assertEqual(client.refresh_detail('624085')['id'],624085)
+        self.assertEqual(len(http.calls),calls_after)
 
 
 if __name__=='__main__':unittest.main()

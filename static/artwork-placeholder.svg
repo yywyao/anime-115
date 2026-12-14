@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 900" role="img" aria-labelledby="title">
+  <title>暂无封面</title>
+  <defs>
+    <linearGradient id="g" x1="0" x2="1" y1="0" y2="1">
+      <stop stop-color="#20232b"/>
+      <stop offset="1" stop-color="#3b4252"/>
+    </linearGradient>
+  </defs>
+  <rect width="600" height="900" fill="url(#g)"/>
+  <path d="M110 590h380M160 650h280M205 710h190" fill="none" stroke="#8d96a8" stroke-linecap="round" stroke-width="18" opacity=".7"/>
+  <circle cx="300" cy="360" r="86" fill="none" stroke="#8d96a8" stroke-width="18" opacity=".7"/>
+  <path d="m252 360 35 35 66-78" fill="none" stroke="#8d96a8" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" opacity=".7"/>
+</svg>

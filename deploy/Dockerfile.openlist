@@ -1,0 +1,4 @@
+FROM openlistteam/openlist:v4.2.10@sha256:a014c4d7c9ea4960a57eb22d0541c1753d141016846e8e0f67f3547d573d4547
+USER root
+RUN apk upgrade --no-cache
+USER 1001:1001

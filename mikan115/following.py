@@ -1,5 +1,5 @@
 """Shared, durable Mikan-page and RSS following pipeline."""
-import hashlib,html,json,re,secrets,threading,time,urllib.parse
+import datetime,hashlib,html,json,re,secrets,threading,time,urllib.parse
 import xml.etree.ElementTree as ET
 from .errors import AppError,ProviderError
 from .torrent import torrent_magnet
@@ -7,8 +7,10 @@ from .workflow import normalize_magnet
 from . import releases
 from .feed_sources import FeedSources
 from .feed_matching import bound_reason
+from .episode_alignment import evaluate as evaluate_numbering
 from .inventory import work_scope
-from .notifications import emit, report_health
+from .notifications import configuration as notification_configuration, emit, enqueue, observe_episodes, report_health
+from .autodownloader import AutomaticDownloader, candidate_priority, combined_score, extra_reason, observed_providers, release_wait
 
 class RSS:
     def __init__(self,store,config,catalog,workflow):
@@ -16,6 +18,8 @@ class RSS:
         self.lock=threading.RLock();self.stop_event=threading.Event();self.worker=None
         self.feeds=FeedSources(config,catalog);self.inventory=getattr(workflow,'inventory',None)
         self.episode_aligner=None
+        self.collections=None
+        self.automation=AutomaticDownloader(self)
 
     def align_item(self,item,sub,rule):
         aligner=self.episode_aligner
@@ -103,6 +107,7 @@ class RSS:
         return out
 
     def sources(self,sub):
+        if '_auto_sources' in sub:return sub['_auto_sources']
         values=[]
         if sub.get('source_encrypted'):values.append(self.store.decrypt(sub['source_encrypted']))
         if sub.get('id'):
@@ -115,17 +120,34 @@ class RSS:
 
     def read(self,sub):
         rule=releases.rules(json.loads(sub['rules_json']));grouped={};success=0;failure=None
-        for source in self.sources(sub):
-            try:items=self.feeds.entries(source);success+=1
-            except AppError as error:failure=error;continue
-            for item in items:grouped.setdefault(item['key'],[]).append(item)
+        options=sub.get('_auto_options');errors=[];seen_sources=[]
+        feeds=self.sources(sub);entries=[]
+        for source in feeds:
+            try:items=self.feeds.entries(source);success+=1;seen_sources.append(source.key)
+            except AppError as error:
+                failure=error;errors.append({'provider':source.provider,'message':error.message});continue
+            entries.extend(items)
         if failure and not success:raise failure
+        if options and {'garden','mikan'}<={source.provider for source in feeds}:
+            self.feeds.resolve_mikan_rows(entries)
+        for item in entries:grouped.setdefault(item['key'],[]).append(item)
+        if options is not None:sub.update(_source_errors=errors,_seen_sources=seen_sources)
         result=[]
         for sources in grouped.values():
-            admitted=[item for item in sources if not releases.admit(item,rule)]
-            primary=min(admitted or sources,key=lambda item:releases.priority(item,rule))
+            if options and len(sources)>1:
+                # Resolve provider-specific groups before choosing a matching source
+                # for an already verified shared BTIH.
+                sources=[self.identify_bound(item,sub) for item in sources]
+            admitted=[item for item in sources if not (item.get('binding_error') or releases.admit(item,rule) or extra_reason(item,rule,options))]
+            primary=min(admitted or sources,key=lambda item:candidate_priority(item,rule,options))
             result.append({**primary,'sources':sources})
         return result
+
+    @staticmethod
+    def save_aliases(db,sid,key,aliases):
+        if len(aliases)>1:
+            db.executemany('INSERT OR IGNORE INTO subscription_release_aliases VALUES(?,?,?)',
+                           ((sid,alias,key) for alias in aliases if alias!=key))
 
     def identify_bound(self,item,sub):
         item=self.identify(item) if item.get('provider','mikan')=='mikan' else {**item,'release':dict(item['release'])}
@@ -138,6 +160,9 @@ class RSS:
         if item.get('provider','mikan')=='mikan' and item.get('bangumi_id'):
             if context['mikan_id'] and str(item['bangumi_id'])!=context['mikan_id']:
                 item['binding_error']='作品不匹配';return item
+        elif item.get('provider')=='garden':
+            if not item.get('garden_subject_id') or item['garden_subject_id']!=self.catalog.browse_subject(context['work']):
+                item['binding_error']='Bangumi 作品不匹配';return item
         elif not actual:
             reason=bound_reason(item,context,self.catalog)
             if reason:item['binding_error']=reason;return item
@@ -263,14 +288,69 @@ class RSS:
                 (sid,user['id'],prepared['work_id'],prepared['bangumi_id'],prepared['subgroup_id'],prepared['title'],now,prepared['rules_json'],prepared['source_encrypted'],prepared['source_kind'],prepared['scope_key'],0 if body.get('include_existing') is True else now))
             if not old and not archived:c.execute('UPDATE subscriptions SET global_baseline=? WHERE id=?',(baseline,sid))
             c.execute('INSERT OR IGNORE INTO subscription_sources VALUES(?,?,?,?,?)',(sid,source.key,source.provider,prepared['source_encrypted'],now))
+            c.execute('INSERT OR IGNORE INTO notification_follow_starts VALUES(?,?)',(sid,now))
+            for entry in items:
+                self.episode_notice(c,{**prepared,'id':sid,'user_id':user['id']},entry,baseline=True)
             if body.get('include_existing') is not True:
                 for entry in items:
                     c.execute('INSERT OR IGNORE INTO subscription_items VALUES(?,?,?)',(sid,entry['key'],'IGNORED_BASELINE'))
                     c.execute('INSERT OR IGNORE INTO subscription_releases VALUES(?,?,?,?,?,?,?,?)',(sid,entry['key'],json.dumps(entry,ensure_ascii=False),'BASELINE','创建前资源',None,now,now))
         return {'id':sid,'existing':bool(old),'source_added':bool(old),'baseline_items':0 if body.get('include_existing') is True else len(items),'downloads_history':body.get('include_existing') is True}
 
+    def pending_candidate(self,user,item,reason,reference,*,destination='cloud'):
+        pending=getattr(self,'pending_imports',None)
+        if not pending:return
+        try:pending.ingest_rss(user,item,reason,destination=destination,source_reference=reference)
+        except AppError:
+            self.store.log('warning','rss','PENDING_IMPORT_FAILED')
+
+    def episode_notice(self,db,sub,item,*,baseline=False,config=None,started_at=None):
+        """Only exact source bindings can identify a new episode; never guess a season."""
+        rule=releases.rules(json.loads(sub['rules_json']))
+        release=item.get('release') or {}
+        if (item.get('binding_error') or item.get('episode_review_reason') or release.get('episode_review_reason')
+                or (release.get('alignment') or {}).get('state') not in (None,'confirmed')):return
+        scope=sub.get('scope_key') or ''
+        season=rule.get('season')
+        context=None
+        if sub.get('work_id') and self.inventory:
+            try:
+                context=sub.get('_notice_context')
+                if context is None:
+                    context=self.inventory.context(sub['work_id'],cached_only=True)
+                    sub['_notice_context']=context
+            except AppError:return
+            if item.get('scope_key') and item['scope_key']!=context['scope_key']:return
+            if item.get('provider','mikan')=='mikan':
+                if not context['mikan_id'] or str(item.get('bangumi_id') or '')!=context['mikan_id']:return
+            elif item.get('provider')=='garden':
+                if not item.get('garden_subject_id') or str(item['garden_subject_id'])!=str(self.catalog.browse_subject(context['work'])):return
+            else:return
+            scope=context['scope_key'];season=context['season'] if context['season'] is not None else season
+            alignment=evaluate_numbering(self.store,self.catalog,context['work'],item,rule)
+            if alignment.get('state')=='review':return
+            if alignment.get('state')=='confirmed':release={**release,'alignment':alignment}
+        elif item.get('provider','mikan')=='mikan' and str(item.get('bangumi_id') or '')==str(sub.get('bangumi_id')):
+            scope='mikan:'+str(sub['bangumi_id'])
+        else:return
+        declared=(release.get('alignment') or {}).get('season',release.get('season'))
+        if declared is not None and declared!=season:return
+        # A proposed offset must be confirmed by the existing alignment path.
+        if rule.get('episode_offset') and not (release.get('alignment') or {}).get('state')=='confirmed':return
+        episodes=releases.normalized_episodes(release,rule)
+        historical=set()
+        if context and started_at is not None:
+            day=datetime.datetime.fromtimestamp(started_at,datetime.timezone.utc).date().isoformat()
+            historical={row['episode_number'] for row in context['work'].get('episodes',[])
+                        if row.get('season_number')==season and type(row.get('episode_number')) is int
+                        and re.fullmatch(r'\d{4}-\d{2}-\d{2}',str(row.get('air_date') or ''))
+                        and row['air_date']<day}
+        for episode in episodes:
+            observe_episodes(self.store,db,'following_episode',sub['user_id'],scope,season,[episode],sub['title'],
+                             baseline=baseline or episode in historical,config=config)
+
     def authorize(self,user,sid):
-        row=self.store.one('SELECT * FROM subscriptions WHERE id=? AND removed=0',(sid,))
+        row=self.store.one("SELECT * FROM subscriptions WHERE id=? AND removed=0 AND source_kind!='automatic'",(sid,))
         if not row or (row['user_id']!=user['id'] and not user['is_admin']):raise AppError('SUBSCRIPTION_NOT_FOUND','追新不存在',404)
         return row
 
@@ -293,7 +373,7 @@ class RSS:
 
     def list(self,user,all_users=False):
         where='' if all_users and user['is_admin'] else ' AND s.user_id=?';args=() if not where else (user['id'],)
-        rows=self.store.all('SELECT s.*,u.username FROM subscriptions s JOIN users u ON u.id=s.user_id WHERE s.removed=0'+where+' ORDER BY s.rowid DESC',args)
+        rows=self.store.all("SELECT s.*,u.username FROM subscriptions s JOIN users u ON u.id=s.user_id WHERE s.removed=0 AND s.source_kind!='automatic'"+where+' ORDER BY s.rowid DESC',args)
         return [self.public(row) for row in rows]
 
     def settings(self):
@@ -329,7 +409,7 @@ class RSS:
     def global_preview(self,db,owner,ids):
         current=db.execute("SELECT value FROM settings WHERE key='rss_global_rules'").fetchone()
         defaults=releases.rules(json.loads(current['value']) if current else {})
-        rows=db.execute("SELECT * FROM subscriptions WHERE user_id=? AND removed=0 ORDER BY id LIMIT 500",(owner,)).fetchall()
+        rows=db.execute("SELECT * FROM subscriptions WHERE user_id=? AND removed=0 AND source_kind!='automatic' ORDER BY id LIMIT 500",(owner,)).fetchall()
         plans=[]
         for row in rows:
             if ids is not None and row['id'] not in ids:continue
@@ -454,6 +534,8 @@ class RSS:
                     try:work=self.catalog.work(bid) or {}
                     except AppError:pass
                 if not work:status='review';reason='作品未确认';skipped+=1
+                if status=='review':
+                    self.pending_candidate(user,item,reason,{'aggregate_id':aid,'item_key':item['key']})
                 scope=work_scope(self.catalog,work) if work else ('mikan:'+bid if bid.isdigit() else '')
                 key=(scope,group) if status=='pending' else ('review',identified['key'])
                 if key in seen:continue
@@ -559,21 +641,49 @@ class RSS:
         return rule
 
     def preview(self,user,body,sid=None):
-        sub=self.authorize(user,sid) if sid else self.prepare(body);rule=self.bound_rules(sub,body.get('rules',json.loads(sub['rules_json'])));rows=[];memo={}
+        sub=self.authorize(user,sid) if sid else self.prepare(body)
+        rule=self.bound_rules(sub,body.get('rules',json.loads(sub['rules_json'])))
+        return self.preview_rows(user,sub,rule,sid)
+
+    def check_candidate(self,item,sub,rule):
+        item=self.identify_bound(item,sub)
+        item,alignment_reason=self.align_item(item,sub,rule)
+        reason=item.get('binding_error') or alignment_reason or releases.admit(item,rule) or extra_reason(item,rule,sub.get('_auto_options'))
+        episodes=releases.normalized_episodes(item['release'],rule)
+        if any(not 0<=n<=9999 for n in episodes):reason='集号偏移无效'
+        progress=sub.get('_watched_episodes',0)
+        if not reason and progress and episodes and max(episodes)<=progress:reason='已看过的剧集'
+        return item,reason
+
+    def set_collection_progress(self,user,sub):
+        config=sub.get('_auto_options')
+        if not config or config['episode_mode']!='recent' or not self.collections:return
+        try:entry=self.collections.entry(user['id'],sub['work_id'])
+        except AppError:return
+        if entry['collected']:sub['_watched_episodes']=entry['progress']
+
+    def preview_rows(self,user,sub,rule,sid=None):
+        rows=[];memo={};options=sub.get('_auto_options')
+        self.set_collection_progress(user,sub)
         for item in self.read(sub)[:100]:
-            item=self.identify_bound(item,sub);item,alignment_reason=self.align_item(item,sub,rule);reason=item.get('binding_error') or alignment_reason or releases.admit(item,rule)
-            if any(not 0<=n<=9999 for n in releases.normalized_episodes(item['release'],rule)):reason='集号偏移无效'
+            item,reason=self.check_candidate(item,sub,rule)
             if sub['source_kind']=='personal' and not item.get('bangumi_id'):reason='作品未确认'
             prior=self.store.one('SELECT status FROM subscription_releases WHERE subscription_id=? AND item_key=?',(sid,item['key'])) if sid else None
             if not reason:reason,_,_=self.inventory_reason(user,item,sub,rule,memo)
-            rows.append({**item,'admitted':not reason,'reason':reason,'previous':prior['status'] if prior else ''})
-        rows.sort(key=lambda item:releases.priority(item,rule));seen=set()
+            row={**item,'admitted':not reason,'reason':reason,'previous':prior['status'] if prior else ''}
+            if options is not None:
+                row['score']=combined_score(item,rule,options)
+                row['baseline']=not options['include_existing'] and (not sid or row['previous']=='BASELINE')
+            rows.append(row)
+        rows.sort(key=lambda item:candidate_priority(item,rule,options));seen=set()
         for item in rows:
             keys=self.claim_keys(item,rule)
             duplicate=any(k in seen or self.store.one('SELECT 1 n FROM subscription_claims WHERE user_id=? AND episode_key=?',(sub.get('user_id',user['id']),k)) for k in keys)
             if item['admitted'] and duplicate:item.update(admitted=False,reason='重复剧集')
             if item['admitted']:seen.update(keys)
-        return {'items':[{k:v for k,v in i.items() if k in {'key','title','release','admitted','reason','previous','bangumi_id','provider_crosswalk'}} for i in rows],'dry_run':True}
+        fields={'key','title','release','admitted','reason','previous','bangumi_id','provider_crosswalk'}
+        if options is not None:fields.update({'score','size','seeders','provider','baseline'})
+        return {'items':[{k:v for k,v in i.items() if k in fields} for i in rows],'dry_run':True}
 
     @staticmethod
     def claim_keys(item,rule):
@@ -591,8 +701,12 @@ class RSS:
         rows=self.store.all('SELECT payload,status,reason,transfer_id,updated_at FROM subscription_releases WHERE subscription_id=? ORDER BY updated_at DESC LIMIT 100',(sid,))
         return {'items':[{'title':json.loads(r['payload'])['title'],'release':json.loads(r['payload'])['release'],**{k:r[k] for k in ['status','reason','transfer_id','updated_at']}} for r in rows]}
 
-    def decision(self,sid,key,status,reason='',transfer_id=None):
-        with self.store.transaction() as c:c.execute('UPDATE subscription_releases SET status=?,reason=?,transfer_id=?,updated_at=? WHERE subscription_id=? AND item_key=?',(status,reason,transfer_id,time.time(),sid,key))
+    def decision(self,sid,key,status,reason='',transfer_id=None,*,revision=None):
+        with self.store.transaction() as c:
+            return bool(c.execute('''UPDATE subscription_releases SET status=?,reason=?,transfer_id=?,updated_at=?
+                WHERE subscription_id=? AND item_key=? AND (? IS NULL OR EXISTS
+                (SELECT 1 FROM subscriptions WHERE id=? AND revision=? AND removed=0))''',
+                (status,reason,transfer_id,time.time(),sid,key,revision,sid,revision)).rowcount)
 
     def maintain_season(self,user,sub,rule,memo):
         if not self.inventory or not sub['work_id'] or not (rule['auto_fill'] or rule['auto_archive']):return False
@@ -626,7 +740,9 @@ class RSS:
         if (rule['auto_archive'] and status=='Ended' and type(scoped_count) is int and scoped_count>0
                 and expected==aired==set(range(1,scoped_count+1)) and expected<=owned and not pending
                 and not stock.get('pending_tasks')):
-            self.update(user,sub['id'],{'lifecycle':'archived'})
+            if sub.get('_auto_options'):
+                self.automation.toggle(user,sub['id'],False)
+            else:self.update(user,sub['id'],{'lifecycle':'archived'})
             return True
         return False
 
@@ -634,12 +750,73 @@ class RSS:
         with self.lock:
             sub=self.store.one('SELECT * FROM subscriptions WHERE id=?',(sub['id'],))
             if not sub or not sub['enabled'] or sub['removed'] or sub.get('lifecycle','following')!='following' or self.settings()['paused'] or self.store.setting('update_maintenance')=='1':return
+            if not self.automation.active(sub):return
+            options=self.automation.options_for(sub)
+            if sub['source_kind']=='automatic' and not options:return
+            sub['_auto_options']=options
+            revision=sub['revision'] if options else None
+            def decide(key,status,reason='',transfer_id=None):
+                return self.decision(sub['id'],key,status,reason,transfer_id,revision=revision)
             try:
-                items=self.read(sub);rule=releases.rules(json.loads(sub['rules_json']));now=time.time();new_items=[]
+                read_error=None
+                try:items=self.read(sub)
+                except AppError as error:
+                    if not options:raise
+                    # Previously reviewed or delayed candidates remain usable if
+                    # the feed is temporarily unavailable.
+                    read_error=error;items=[]
+                rule=releases.rules(json.loads(sub['rules_json']));now=time.time();new_items=[]
                 user=self.store.one('SELECT * FROM users WHERE id=? AND disabled=0',(sub['user_id'],))
                 if not user:return
+                self.set_collection_progress(user,sub)
                 with self.store.transaction() as c:
+                    if options:
+                        current=c.execute('SELECT revision FROM subscriptions WHERE id=?',(sub['id'],)).fetchone()
+                        if not current or current['revision']!=sub['revision']:return
+                    origins={row['source_key']:row['created_at'] for row in c.execute('SELECT source_key,created_at FROM subscription_sources WHERE subscription_id=?',(sub['id'],))} if options else {}
+                    seen_sources={row['source_key'] for row in c.execute('SELECT source_key FROM auto_downloader_seen_sources WHERE subscription_id=?',(sub['id'],))} if options else set()
+                    notices=notification_configuration(self.store,c) if items else {}
+                    started=c.execute('SELECT started_at FROM notification_follow_starts WHERE subscription_id=?',(sub['id'],)).fetchone()
+                    if not started:
+                        origin=c.execute('SELECT MIN(created_at) value FROM subscription_sources WHERE subscription_id=?',(sub['id'],)).fetchone()
+                        started_at=(origin['value'] if origin and origin['value'] is not None else sub.get('accept_after') or now)
+                        c.execute('INSERT INTO notification_follow_starts VALUES(?,?)',(sub['id'],started_at))
+                    else:started_at=started['started_at']
+                    # Seed every old episode first, regardless of upstream order.
+                    # A new group's variant may appear above its historical peer.
                     for item in items:
+                        published=item.get('published_at')
+                        if published is None or published<started_at or item.get('baseline'):
+                            self.episode_notice(c,sub,item,baseline=True,config=notices,started_at=started_at)
+                    for item in items:
+                        published=item.get('published_at')
+                        self.episode_notice(c,sub,item,baseline=published is None or published<started_at or bool(item.get('baseline')),config=notices,started_at=started_at)
+                        # Late duplicates add attribution only. Never replace the selected
+                        # magnet, title, rule decision or transfer with a later feed entry.
+                        aliases={entry['torrent_key'] for entry in item.get('sources',[]) if entry.get('torrent_key')}
+                        if options and (aliases or item.get('torrent') or item.get('infohash')):
+                            # Keep the first decision when the page gains or loses a magnet.
+                            keys=[item['key'],*sorted(aliases)]
+                            for key in keys:
+                                previous=c.execute('''SELECT item_key FROM subscription_releases WHERE subscription_id=? AND item_key=?
+                                    UNION ALL SELECT item_key FROM subscription_release_aliases WHERE subscription_id=? AND alias=? LIMIT 1''',
+                                    (sub['id'],key,sub['id'],key)).fetchone()
+                                if previous:
+                                    item['key']=previous['item_key']
+                                    self.save_aliases(c,sub['id'],item['key'],keys)
+                                    break
+                        if options and item.get('infohash'):
+                            previous=c.execute('SELECT payload FROM subscription_releases WHERE subscription_id=? AND item_key=?',
+                                               (sub['id'],item['key'])).fetchone()
+                            if previous:
+                                saved=json.loads(previous['payload'])
+                                known=observed_providers(saved)
+                                seen=observed_providers(item)
+                                if (not saved.get('infohash') or saved['infohash']==item['infohash']) and seen-known:
+                                    saved['observed_providers']=sorted(known|seen)
+                                    c.execute('UPDATE subscription_releases SET payload=? WHERE subscription_id=? AND item_key=?',
+                                              (json.dumps(saved,ensure_ascii=False),sub['id'],item['key']))
+                                continue
                         baseline=c.execute('SELECT transfer_id FROM subscription_items WHERE subscription_id=? AND item_key IN (?,?)',(sub['id'],item['key'],item['legacy_key'])).fetchone()
                         if baseline and baseline['transfer_id'] not in ('PENDING',None):continue
                         published=item.get('published_at')
@@ -647,41 +824,86 @@ class RSS:
                         # truthiness here promoted an old item with an epoch
                         # timestamp to a new download when a feed recovered.
                         before=published is not None and published<sub.get('accept_after',0)
+                        if options:
+                            origin=item.get('source_key')
+                            # Some providers omit a timezone. First observe a
+                            # baseline of their entries before admitting new keys.
+                            older=origin not in seen_sources if published is None else published<origins.get(origin,sub['accept_after'])
+                            before=not options['include_existing'] and older
                         inserted=c.execute('INSERT OR IGNORE INTO subscription_releases VALUES(?,?,?,?,?,?,?,?)',(sub['id'],item['key'],json.dumps(item,ensure_ascii=False),'BASELINE' if before else 'WAITING','创建前资源' if before else '',None,now,now))
-                        if inserted.rowcount and not before:new_items.append(item)
+                        if inserted.rowcount and aliases:self.save_aliases(c,sub['id'],item['key'],keys)
+                        if inserted.rowcount and not before:
+                            new_items.append(item)
+                            scope=sub.get('scope_key') or item.get('scope_key') or item.get('work_id') or item.get('bangumi_id') or sub['id']
+                            enqueue(self.store,c,'release_found',f"{scope}:{item['key']}",config=notices,
+                                    details={**(item.get('release') or {}),'title':sub['title']})
+                    if options:
+                        c.executemany('INSERT OR IGNORE INTO auto_downloader_seen_sources VALUES(?,?)',
+                                      ((sub['id'],source) for source in sub.get('_seen_sources',[])))
                 memo={}
                 if self.maintain_season(user,sub,rule,memo):return
-                pending=self.store.all("SELECT * FROM subscription_releases WHERE subscription_id=? AND status IN ('WAITING','ERROR','PENDING') ORDER BY first_seen LIMIT 500",(sub['id'],));candidates=[];first_seen={}
-                new_keys={item['key'] for item in new_items}
+                states="('WAITING','PENDING','APPROVED')" if options else "('WAITING','ERROR','PENDING')"
+                pending=self.store.all('SELECT * FROM subscription_releases WHERE subscription_id=? AND status IN '+states+' ORDER BY first_seen LIMIT 500',(sub['id'],));candidates=[];first_seen={};candidate_states={}
                 for row in pending:
-                    item=self.identify_bound(json.loads(row['payload']),sub);item,alignment_reason=self.align_item(item,sub,rule);reason=item.get('binding_error') or alignment_reason or releases.admit(item,rule)
+                    original=json.loads(row['payload'])
+                    item,reason=self.check_candidate(original,sub,rule)
+                    unidentified=not item.get('bangumi_id') and sub['source_kind']=='personal'
+                    alignment=(item.get('release') or {}).get('alignment') or {}
+                    uncertain=unidentified or item.get('binding_error') or item.get('episode_review_reason') or (item.get('release') or {}).get('episode_review_reason') or alignment.get('state')=='review'
+                    if uncertain or (reason and any(word in reason for word in ('作品未确认','季度','跨季','集号未确认','集号无法','集号偏移'))):
+                        self.pending_candidate(user,original,reason or str(uncertain),
+                                               {'subscription_id':sub['id'],'item_key':item['key']},
+                                               destination=releases.storage_target(rule))
                     if item.get('key'):
-                        with self.store.transaction() as c:c.execute('UPDATE subscription_releases SET payload=? WHERE subscription_id=? AND item_key=?',(json.dumps(item,ensure_ascii=False),sub['id'],item['key']))
-                    if any(not 0<=n<=9999 for n in releases.normalized_episodes(item['release'],rule)):reason='集号偏移无效'
-                    if reason:self.decision(sub['id'],item['key'],'FILTERED',reason);continue
-                    if not item.get('bangumi_id') and sub['source_kind']=='personal':self.decision(sub['id'],item['key'],'ERROR','作品未确认');continue
-                    if item['key'] in new_keys:
-                        emit(self.store,'release_found',f"{item.get('scope_key','')}:{item['key']}")
+                        with self.store.transaction() as c:
+                            c.execute('UPDATE subscription_releases SET payload=? WHERE subscription_id=? AND item_key=?',(json.dumps(item,ensure_ascii=False),sub['id'],item['key']))
+                            if not reason and not unidentified:
+                                enqueue(self.store,c,'rule_matched',f"{sub['id']}:{item['key']}",
+                                        details={**(item.get('release') or {}),'title':sub['title']})
+                    if reason:decide(item['key'],'FILTERED',reason);continue
+                    if unidentified:decide(item['key'],'ERROR','作品未确认');continue
                     candidates.append(item)
+                    candidate_states[item['key']]=row['status']
                     for key in self.claim_keys(item,rule):first_seen[key]=min(first_seen.get(key,now),row['first_seen'])
-                candidates=[item for item in candidates if all(now-first_seen[key]>=rule['wait_minutes']*60 for key in self.claim_keys(item,rule))]
-                candidates.sort(key=lambda item:releases.priority(item,rule))
+                candidates=[item for item in candidates if (options and candidate_states[item['key']] in {'APPROVED','PENDING'}) or
+                            all(now-first_seen[key]>=release_wait(item,rule,options) for key in self.claim_keys(item,rule))]
+                candidates.sort(key=lambda item:(bool(options) and candidate_states[item['key']] not in {'APPROVED','PENDING'},candidate_priority(item,rule,options)))
+                reviewing=bool(options and options['mode']=='review')
+                review_keys=set()
+                if reviewing:
+                    for row in self.store.all("SELECT payload FROM subscription_releases WHERE subscription_id=? AND status='REVIEW'",(sub['id'],)):
+                        review_keys.update(self.claim_keys(json.loads(row['payload']),rule))
                 for item in candidates:
-                    if self.stop_event.is_set() or self.settings()['paused']:return
+                    if self.stop_event.is_set() or self.settings()['paused'] or not self.automation.active(sub):return
+                    approved=candidate_states[item['key']] in {'APPROVED','PENDING'}
                     reason,context,snapshot=self.inventory_reason(user,item,sub,rule,memo)
                     keys=self.claim_keys(item,rule)
                     if reason:
-                        self.decision(sub['id'],item['key'],'DUPLICATE' if reason in {'已有剧集','正在处理'} else 'ERROR',reason);continue
+                        if reason=='集号未确认':
+                            self.pending_candidate(user,item,reason,{'subscription_id':sub['id'],'item_key':item['key']},
+                                                   destination=releases.storage_target(rule))
+                        decide(item['key'],'DUPLICATE' if reason in {'已有剧集','正在处理'} else 'ERROR',reason);continue
                     with self.store.transaction() as c:
                         current=c.execute('SELECT enabled,removed,revision FROM subscriptions WHERE id=?',(sub['id'],)).fetchone()
                         if not current or not current['enabled'] or current['removed'] or current['revision']!=sub['revision']:return
                         claims=[c.execute('SELECT * FROM subscription_claims WHERE user_id=? AND episode_key=?',(user['id'],key)).fetchone() for key in keys]
                         if any(r and (r['subscription_id']!=sub['id'] or r['item_key']!=item['key']) for r in claims):duplicate=True
+                        elif reviewing and not approved:
+                            if not review_keys.intersection(keys):
+                                c.execute("UPDATE subscription_releases SET status='REVIEW',reason='',updated_at=? WHERE subscription_id=? AND item_key=?",(now,sub['id'],item['key']))
+                                enqueue(self.store,c,'review_pending',f"{sub['id']}:{item['key']}",
+                                        details={**(item.get('release') or {}),'title':sub['title']})
+                                review_keys.update(keys)
+                            continue
                         else:
                             duplicate=False
                             for key in keys:c.execute('INSERT OR IGNORE INTO subscription_claims VALUES(?,?,?,?,NULL)',(user['id'],key,sub['id'],item['key']))
-                    if duplicate:self.decision(sub['id'],item['key'],'DUPLICATE','重复剧集');continue
-                    self.decision(sub['id'],item['key'],'PENDING')
+                    if duplicate:decide(item['key'],'DUPLICATE','重复剧集');continue
+                    if not decide(item['key'],'PENDING'):
+                        with self.store.transaction() as c:
+                            c.execute('DELETE FROM subscription_claims WHERE user_id=? AND subscription_id=? AND item_key=? AND transfer_id IS NULL',
+                                      (user['id'],sub['id'],item['key']))
+                        return
                     job=None
                     try:
                         episodes=releases.normalized_episodes(item['release'],rule)
@@ -697,23 +919,36 @@ class RSS:
                         work_id=item.get('work_id') or sub['work_id'] or item['bangumi_id']
                         metadata={'release':item['release'],'rules':rule,'work_id':work_id,'bangumi_id':item['bangumi_id'],'resource_hash':item.get('resource_hash',''),'provider':item.get('provider'),
                                   'action':'upgrade' if item.get('upgrade') else 'complete'}
+                        if options and options.get('naming_template'):metadata['naming_template']=options['naming_template']
+                        for key in ('vps_subdirectory','vps_root_id','cloud_directory_id'):
+                            if options and options.get(key):metadata[key]=options[key]
                         if context:
                             metadata['scope_key']=context['scope_key']
                             metadata['acquisition']={'scope_key':context['scope_key'],'episodes':episodes,'destination':destination,
                                 'dedupe':rule['dedupe'],'version':item['release']['version'],'upgrade':bool(item.get('upgrade')),'verified_tasks':list({f['transfer_id'] for f in snapshot['cloud']}|set(snapshot.get('pending_tasks',[])))}
                         job=self.workflow.create(user,magnet,item['title'],work_id,subscription_id=sub['id'],subscription_revision=sub['revision'],naming=metadata)
-                        if job is None:return
-                        with self.store.transaction() as c:
-                            c.execute('INSERT OR REPLACE INTO subscription_items VALUES(?,?,?)',(sub['id'],item['key'],job['id']))
-                            c.execute('UPDATE subscription_claims SET transfer_id=? WHERE user_id=? AND subscription_id=? AND item_key=?',(job['id'],user['id'],sub['id'],item['key']))
-                            if destination=='strm':
-                                strm.put(c,user,job['id'],episodes,following=(sub['id'],sub['revision']))
-                            if destination=='vps':
-                                old=c.execute('SELECT episodes_json FROM following_downloads WHERE subscription_id=? AND transfer_id=?',(sub['id'],job['id'])).fetchone()
-                                combined=sorted(set(episodes)|set(json.loads(old['episodes_json']) if old else []))
-                                c.execute('INSERT INTO following_downloads(subscription_id,transfer_id,revision,episodes_json) VALUES(?,?,?,?) ON CONFLICT(subscription_id,transfer_id) DO UPDATE SET episodes_json=excluded.episodes_json,submitted=0,revision=excluded.revision',
-                                          (sub['id'],job['id'],sub['revision'],json.dumps(combined)))
-                        self.decision(sub['id'],item['key'],'TRANSFERRED','已创建转存',job['id'])
+                        if job is None:
+                            if options:
+                                with self.store.transaction() as c:
+                                    c.execute('DELETE FROM subscription_claims WHERE user_id=? AND subscription_id=? AND item_key=? AND transfer_id IS NULL',
+                                              (user['id'],sub['id'],item['key']))
+                                    c.execute("UPDATE subscription_releases SET status='WAITING' WHERE subscription_id=? AND item_key=? AND status='PENDING'",
+                                              (sub['id'],item['key']))
+                            return
+                        with self.workflow.connection_lock,self.store.transaction() as c:
+                                delivery=c.execute('SELECT revision,removed,rules_json FROM subscriptions WHERE id=?',(sub['id'],)).fetchone()
+                                destination_current=delivery and not delivery['removed'] and releases.storage_target(json.loads(delivery['rules_json']))==destination
+                                c.execute('INSERT OR REPLACE INTO subscription_items VALUES(?,?,?)',(sub['id'],item['key'],job['id']))
+                                c.execute('UPDATE subscription_claims SET transfer_id=? WHERE user_id=? AND subscription_id=? AND item_key=?',(job['id'],user['id'],sub['id'],item['key']))
+                                if destination_current and destination=='strm':
+                                    strm.put(c,user,job['id'],episodes,following=(sub['id'],delivery['revision']))
+                                if destination_current and destination=='vps':
+                                    old=c.execute('SELECT episodes_json FROM following_downloads WHERE subscription_id=? AND transfer_id=?',(sub['id'],job['id'])).fetchone()
+                                    combined=sorted(set(episodes)|set(json.loads(old['episodes_json']) if old else []))
+                                    c.execute('INSERT INTO following_downloads(subscription_id,transfer_id,revision,episodes_json) VALUES(?,?,?,?) ON CONFLICT(subscription_id,transfer_id) DO UPDATE SET episodes_json=excluded.episodes_json,submitted=0,revision=excluded.revision',
+                                              (sub['id'],job['id'],delivery['revision'],json.dumps(combined)))
+                                c.execute("UPDATE subscription_releases SET status='TRANSFERRED',reason='已创建转存',transfer_id=?,updated_at=? WHERE subscription_id=? AND item_key=?",
+                                          (job['id'],time.time(),sub['id'],item['key']))
                     except AppError as e:
                         # Claims are the cross-subscription dedupe lock.  Do
                         # not leave an unsubmitted claim behind when a local
@@ -728,13 +963,23 @@ class RSS:
                             with self.store.transaction() as c:
                                 c.execute('DELETE FROM subscription_claims WHERE user_id=? AND subscription_id=? AND item_key=? AND transfer_id IS NULL',
                                           (user['id'],sub['id'],item['key']))
-                        self.decision(sub['id'],item['key'],'ERROR',e.message)
-                with self.store.transaction() as c:c.execute('UPDATE subscriptions SET last_polled=?,last_error=NULL WHERE id=?',(time.time(),sub['id']))
-                try:report_health(self.store,'rss_failed',sub['id'],True)
+                        status='APPROVED_ERROR' if reviewing and approved else 'ERROR'
+                        if decide(item['key'],status,e.message):
+                            emit(self.store,'automation_failed',f"{sub['id']}:{item['key']}")
+                partial=sub.get('_source_errors') or []
+                trouble=read_error.message if read_error else '；'.join(f"{self.feeds.names[row['provider']]}：{row['message']}" for row in partial) or None
+                with self.store.transaction() as c:
+                    checked=time.time()
+                    updated=c.execute('UPDATE subscriptions SET last_polled=?,last_error=? WHERE id=? AND revision=?',(checked,trouble,sub['id'],sub['revision']))
+                    if options and updated.rowcount:self.automation.record_check(c,sub,checked,len(new_items),trouble)
+                try:report_health(self.store,'rss_failed',sub['id'],not trouble)
                 except Exception:pass
             except AppError as e:
                 self.store.log('warning','rss','WORKER_FAILED',code=e.code)
-                with self.store.transaction() as c:c.execute('UPDATE subscriptions SET last_polled=?,last_error=? WHERE id=?',(time.time(),e.message,sub['id']))
+                with self.store.transaction() as c:
+                    checked=time.time()
+                    updated=c.execute('UPDATE subscriptions SET last_polled=?,last_error=? WHERE id=? AND revision=?',(checked,e.message,sub['id'],sub['revision']))
+                    if options and updated.rowcount:self.automation.record_check(c,sub,checked,0,e.message)
                 try:report_health(self.store,'rss_failed',sub['id'],False)
                 except Exception:pass
 
@@ -742,30 +987,38 @@ class RSS:
         if self.settings()['paused'] or self.store.setting('update_maintenance')=='1':return
         with self.lock:
             pending=self.store.all("""SELECT d.subscription_id,d.transfer_id,d.revision,d.episodes_json,u.id,u.is_admin,s.work_id
-                FROM following_downloads d JOIN subscriptions s ON s.id=d.subscription_id
+                ,s.source_kind FROM following_downloads d JOIN subscriptions s ON s.id=d.subscription_id
                 JOIN transfers t ON t.id=d.transfer_id JOIN users u ON u.id=s.user_id
                 LEFT JOIN transfer_naming n ON n.transfer_id=t.id
                 WHERE d.submitted=0 AND d.next_retry<=? AND s.enabled=1 AND s.removed=0 AND s.revision=d.revision
-                AND t.state='FILES_READY' AND u.disabled=0 AND (n.auto_rename IS NOT 1 OR n.status!='PENDING')
+                AND t.state='FILES_READY' AND u.disabled=0 AND (n.auto_rename IS NOT 1 OR n.status='DONE')
+                AND (s.source_kind!='automatic' OR EXISTS (SELECT 1 FROM settings g
+                     WHERE g.key='auto_downloader:'||s.user_id AND json_extract(g.value,'$.enabled')=1))
                 ORDER BY d.rowid LIMIT 10""",(time.time(),))
             for row in pending:
                 if self.settings()['paused']:return
                 layout=getattr(self.workflow,'layout',None)
                 if layout and not layout.ready(row['transfer_id']):continue
-                sub=self.store.one('SELECT enabled,removed,revision FROM subscriptions WHERE id=?',(row['subscription_id'],))
-                if not sub or not sub['enabled'] or sub['removed'] or sub['revision']!=row['revision']:continue
+                sub=self.store.one('SELECT enabled,removed,revision,user_id,source_kind FROM subscriptions WHERE id=?',(row['subscription_id'],))
+                if not sub or not sub['enabled'] or sub['removed'] or sub['revision']!=row['revision'] or not self.automation.active(sub):continue
                 try:
                     selection={};episodes=set(json.loads(row['episodes_json']))
                     if episodes and self.inventory:
                         ident=row['work_id'] or self.workflow.authorize({'id':row['id'],'is_admin':row['is_admin']},row['transfer_id'])['work_id']
                         _,snapshot=self.inventory.snapshot({'id':row['id'],'is_admin':row['is_admin']},ident)
-                        selection={'file_ids':[file['file_id'] for file in snapshot['cloud'] if file['transfer_id']==row['transfer_id'] and episodes.intersection(file['episodes'])]}
-                        if not selection['file_ids']:raise AppError('FILES_NOT_READY','等待文件核对',409)
+                        matches=[file for file in snapshot['cloud'] if file['transfer_id']==row['transfer_id'] and episodes.intersection(file['episodes'])]
+                        if not matches or (row['source_kind']=='automatic' and (not snapshot['cloud_verified'] or not episodes<={e for file in matches for e in file['episodes']})):
+                            raise AppError('FILES_NOT_READY','等待全部剧集通过 115 整理和文件核对',409)
+                        selection={'file_ids':[file['file_id'] for file in matches]}
                     queued=library.enqueue({'id':row['id'],'is_admin':row['is_admin']},row['transfer_id'],selection,
                                            following=(row['subscription_id'],row['revision']))
-                except AppError:
-                    with self.store.transaction() as c:c.execute('UPDATE following_downloads SET next_retry=? WHERE subscription_id=? AND transfer_id=?',
-                              (time.time()+60,row['subscription_id'],row['transfer_id']))
+                except AppError as error:
+                    with self.store.transaction() as c:
+                        c.execute('UPDATE following_downloads SET next_retry=? WHERE subscription_id=? AND transfer_id=?',
+                                  (time.time()+60,row['subscription_id'],row['transfer_id']))
+                        if row['source_kind']=='automatic':
+                            c.execute('UPDATE subscription_releases SET reason=? WHERE subscription_id=? AND transfer_id=?',
+                                      (error.message,row['subscription_id'],row['transfer_id']))
                 else:
                     if queued is None:continue
                     with self.store.transaction() as c:c.execute('UPDATE following_downloads SET submitted=1 WHERE subscription_id=? AND transfer_id=?',
@@ -775,7 +1028,8 @@ class RSS:
         settings=self.settings()
         if settings['paused'] or self.store.setting('update_maintenance')=='1':return
         if settings['connection_ready']:
-            for sub in self.store.all("SELECT * FROM subscriptions WHERE enabled=1 AND removed=0 AND lifecycle='following' AND last_polled<? ORDER BY last_polled LIMIT 5",(time.time()-settings['interval_seconds'],)):self.poll(sub)
+            for sub in self.store.all("SELECT * FROM subscriptions WHERE enabled=1 AND removed=0 AND lifecycle='following' AND source_kind!='automatic' AND last_polled<? ORDER BY last_polled LIMIT 5",(time.time()-settings['interval_seconds'],)):self.poll(sub)
+        for sub in self.automation.due(time.time()):self.poll(sub)
         for aggregate in self.store.all('SELECT * FROM aggregate_feeds WHERE enabled=1 AND last_polled<? ORDER BY last_polled LIMIT 2',(time.time()-settings['interval_seconds'],)):
             owner=self.store.one('SELECT * FROM users WHERE id=? AND disabled=0',(aggregate['user_id'],))
             if owner:

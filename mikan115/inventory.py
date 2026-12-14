@@ -2,6 +2,7 @@
 import hashlib
 import json
 import posixpath
+import re
 import time
 import datetime
 from pathlib import Path
@@ -17,8 +18,10 @@ def work_scope(catalog,work):
         kind,ident,season,_=scope
         if kind=='movie':return 'tmdb:movie:'+str(ident)
         return f'tmdb:tv:{ident}:s{season}'
-    bid=str(work.get('mikan_id') or work.get('bangumiId') or '')
-    return 'mikan:'+bid if bid.isdigit() else ''
+    bid=str(work.get('mikan_id') or work.get('mikanBangumiId') or '')
+    if bid.isdigit():return 'mikan:'+bid
+    subject=catalog.browse_subject(work)
+    return 'bangumi:'+subject if subject else ''
 
 
 class Inventory:
@@ -40,9 +43,9 @@ class Inventory:
             return {}
         return value if isinstance(value,dict) else {}
 
-    def context(self,ident,*,cached_only=False):
+    def context(self,ident,*,cached_only=False,work=None):
         getter=getattr(self.catalog,'local_work',self.catalog.work) if cached_only else self.catalog.work
-        work=getter(str(ident))
+        work=work or getter(str(ident))
         if not work:raise AppError('WORK_NOT_FOUND','作品不在当前目录中',404)
         scope=self.catalog.tmdb_scope(work)
         if scope and scope[0]=='tv' and hasattr(self.catalog,'public_tmdb_data'):
@@ -50,19 +53,34 @@ class Inventory:
             seasons=[entry for entry in parent.get('seasons',[]) if entry.get('season_number')==scope[2]]
             if len(seasons)==1 and type(seasons[0].get('episode_count')) is int:
                 work={**work,'season_episode_count':seasons[0]['episode_count'],'series_status':parent.get('status')}
-        bid=str(work.get('mikan_id') or work.get('bangumiId') or (str(ident) if str(ident).isdigit() else ''))
+        bid=str(work.get('mikan_id') or work.get('mikanBangumiId') or (str(ident) if str(ident).isdigit() else ''))
         key=work_scope(self.catalog,work)
         if not key:raise AppError('WORK_REQUIRED','请先选择作品',409)
         return {'work':work,'scope_key':key,'season':scope[2] if scope and scope[0]=='tv' else None,
                 'work_id':str(work.get('canonical_id') or work.get('id') or ident),'mikan_id':bid,
                 'title':work.get('series_title') or work.get('homeTitle') or work.get('title') or ''}
 
+    def season_context(self,context,season):
+        """Project an independently verified episode's season for inventory."""
+        if season is None or season==context['season']:
+            return context
+        original=context['work']
+        scope=self.catalog.tmdb_scope(original)
+        if not scope or scope[0]!='tv':
+            raise AppError('INVALID_RESOURCE_EPISODE','剧集季度尚未确认',409)
+        work={**original,'tmdb_season':season,
+              'tmdb_mapping':{'id':scope[1],'type':'tv','status':'linked','season':season},
+              'episodes':[row for row in original.get('episodes') or [] if row.get('season_number')==season]}
+        return {**context,'work':work,'season':season,'scope_key':work_scope(self.catalog,work),
+                'source_scope_key':context['scope_key']}
+
     def _tasks(self,user,context,*,cached_only=False):
         rows=self.store.all('''SELECT t.*,n.metadata,n.auto_rename,n.status naming_status FROM transfers t
             LEFT JOIN transfer_naming n ON n.transfer_id=t.id WHERE '''+
             ('1=1' if user.get('is_admin') else 'EXISTS(SELECT 1 FROM transfer_owners o WHERE o.transfer_id=t.id AND o.user_id=?)'),
             () if user.get('is_admin') else (user['id'],))
-        result=[];scopes={context['work_id']:context['scope_key'],context['mikan_id']:context['scope_key']}
+        original_scope=context.get('source_scope_key',context['scope_key'])
+        result=[];scopes={context['work_id']:original_scope,context['mikan_id']:original_scope}
         for row in rows:
             meta=self._metadata(row);ident=str(meta.get('work_id') or row.get('work_id') or '')
             if not ident:continue
@@ -85,9 +103,10 @@ class Inventory:
         parsed['revision']=max(parsed['revision'],original.get('revision',1))
         return parsed
 
-    def snapshot(self,user,ident,*,refresh=False,cached_only=False):
+    def snapshot(self,user,ident,*,refresh=False,cached_only=False,context=None):
         if not cached_only:self.library.migrate_root()
-        context=self.context(ident,cached_only=cached_only);tasks=self._tasks(user,context,cached_only=cached_only);binding=self.store.binding(False)
+        context=context or self.context(ident,cached_only=cached_only)
+        tasks=self._tasks(user,context,cached_only=cached_only);binding=self.store.binding(False)
         account=str(binding['account_uid']) if binding else 'unbound'
         cache_key=f'inventory:v1:{user["id"]}:{account}:{context["scope_key"]}'
         signature=hashlib.sha256(json.dumps([(t['id'],t['state'],t['updated_at']) for t,_ in tasks],sort_keys=True).encode()).hexdigest()
@@ -128,18 +147,22 @@ class Inventory:
         else:
             cloud=cached.get('files',[])
         local=[];pending_cloud=set();pending_vps=set();pending_tasks=[];task_map={t['id']:(t,m) for t,m in tasks}
-        task_episodes={}
+        task_episodes={};pending_hashes={target:set() for target in releases.STORAGE_TARGETS}
         for task,meta in tasks:
+            hashes={value for value in (task['infohash'],meta.get('resource_hash')) if value}
             rule=releases.rules(meta.get('rules') or {})
             release=meta.get('release') or releases.parse(task['title'])
             eps={e for e in releases.normalized_episodes(release,rule) if 0<e<=9999}
             if task['state'] not in {'FAILED','CANCELED'}:task_episodes[task['id']]=eps
-            if task['state'] not in {'FILES_READY','FAILED','CANCELED'}:pending_cloud.update(eps)
+            if task['state'] not in {'FILES_READY','FAILED','CANCELED'}:
+                pending_cloud.update(eps);pending_hashes['cloud'].update(hashes)
             elif task['state']=='FILES_READY' and not any(f['transfer_id']==task['id'] for f in cloud):
                 layout=self.workflow.layout.row(task['id']) if self.workflow.layout else None
-                if not layout or layout['status']!='PUBLISHED':pending_cloud.update(eps);pending_tasks.append(task['id'])
+                if not layout or layout['status']!='PUBLISHED':
+                    pending_cloud.update(eps);pending_tasks.append(task['id']);pending_hashes['cloud'].update(hashes)
             requests=self.store.one("SELECT 1 FROM library_requests WHERE transfer_id=? AND user_id=? AND status='WAITING'",(task['id'],user['id']))
-            if requests:pending_vps.update(eps)
+            if requests and task['state'] not in {'FAILED','CANCELED'}:
+                pending_vps.update(eps);pending_hashes['vps'].update(hashes)
         for row in self.store.all('SELECT * FROM library_tasks'):
             pair=task_map.get(row['transfer_id'])
             if not pair or (not user.get('is_admin') and row['owner_user_id']!=user['id']):continue
@@ -153,8 +176,10 @@ class Inventory:
                     except OSError:exists=False
                     if exists and eps:local.append({'transfer_id':task['id'],'file_id':file['file_id'],'infohash':task['infohash'],
                                                    'resource_hash':meta.get('resource_hash',''),'episodes':eps,'release':self._release(file,meta),'title':task['title']})
-                elif row['status'] in {'QUEUED','DOWNLOADING'}:pending_vps.update(eps)
-        _,expected,aired=self.library._catalog_episodes(context['mikan_id']) if not cached_only and context['mikan_id'].isdigit() else (None,[],[])
+                elif row['status'] in {'QUEUED','DOWNLOADING'}:
+                    pending_vps.update(eps)
+                    pending_hashes['vps'].update(value for value in (task['infohash'],meta.get('resource_hash')) if value)
+        _,expected,aired=self.library._catalog_episodes(context['mikan_id']) if not cached_only and 'source_scope_key' not in context and context['mikan_id'].isdigit() else (None,[],[])
         if not expected:
             selected=context['season']
             episodes=context['work'].get('episodes') or []
@@ -167,6 +192,12 @@ class Inventory:
         strm=getattr(self,'strm',None)
         data['strm']=strm.inventory(user,cloud) if strm else []
         data['pending']['strm']=strm.pending(user,task_episodes) if strm else []
+        if strm:
+            for row in self.store.all("SELECT * FROM strm_queue WHERE user_id=? AND state='WAITING'",(user['id'],)):
+                if row['transfer_id'] not in task_episodes or not strm.current(row):continue
+                task,meta=task_map[row['transfer_id']]
+                pending_hashes['strm'].update(value for value in (task['infohash'],meta.get('resource_hash')) if value)
+        data['pending_hashes']={target:sorted(values) for target,values in pending_hashes.items()}
         imported=self.reconcile.confirmed(user,context) if self.reconcile and hasattr(self.reconcile,'confirmed') else []
         data['imported']=imported
         if cached_only:data['cloud_last_verified']=cached.get('verified_at')
@@ -182,6 +213,23 @@ class Inventory:
             if file.get('scope')==destination:
                 owned.update(ep[1] if isinstance(ep,list) and len(ep)==2 else ep for ep in file.get('episodes',[]))
         return owned
+
+    def presentation(self,user,ident):
+        _,snapshot=self.snapshot(user,ident,cached_only=True)
+        return {'work_id':ident,'verified':bool(snapshot['cloud_verified']),
+                'expected_episodes':snapshot['expected_episodes'],'aired_episodes':snapshot['aired_episodes'],
+                'owned':{target:sorted(self.owned(snapshot,target)) for target in ('cloud','vps','strm')},
+                'pending':snapshot['pending']}
+
+    def presentations(self,user,ids):
+        if not ids or len(ids)>50 or any(not re.fullmatch(r'[\w:~.-]{1,100}',ident) for ident in ids):
+            raise AppError('INVALID_CATALOG_IDS','作品编号无效，一次最多查询 50 部')
+        result=[]
+        for ident in dict.fromkeys(ids):
+            try:result.append(self.presentation(user,ident))
+            except AppError as error:
+                if error.code not in {'WORK_NOT_FOUND','WORK_REQUIRED'}:raise
+        return {'items':result}
 
     @staticmethod
     def reusable(snapshot,episodes,rule):

@@ -11,14 +11,16 @@ import threading
 import time
 
 from .errors import AppError,ProviderError
+from .distribution_policy import LOCAL_SEED_FILES
 from .http_client import HTTP
+from .notifications import emit
 
 REPOSITORY='yywyao/anime-115'
 BRANCH='main'
 API='https://api.github.com/repos/'+REPOSITORY
 RAW='https://raw.githubusercontent.com/'+REPOSITORY
-REQUIRED={'run.py','requirements.txt','mikan115/server.py','mikan115/supervisor.py','static/mikan115-ui.js','static/assets/mikan115-app.js','templates/index.html','seed/catalog.sqlite'}
-AUTOMATION_STORAGE_VERSION=3
+REQUIRED={'run.py','requirements.txt','mikan115/server.py','mikan115/supervisor.py','static/mikan115-ui.js','static/assets/mikan115-app.js','templates/index.html'}
+AUTOMATION_STORAGE_VERSION=6
 
 
 def atomic_json(path,value):
@@ -51,11 +53,13 @@ def managed_path(name):
     if path.is_absolute() or path.as_posix()!=name or any(p in {'','.','..'} or p.startswith('.') for p in path.parts):return False
     if any(p.casefold() in {'data','runtime','cache','logs','node_modules','__pycache__','source-reference'} for p in path.parts):return False
     if any(p.split('.')[0].upper() in {'CON','PRN','AUX','NUL',*[f'COM{i}' for i in range(1,10)],*[f'LPT{i}' for i in range(1,10)]} or p.endswith((' ','.')) for p in path.parts):return False
-    if name=='seed/update-manifest.json':return False
-    if name in {'run.py','requirements.txt'}:return True
+    if name in {'seed/update-manifest.json','static/provider-logos/mal-official.svg'}:return False
+    if name in {'run.py','requirements.txt','tools/public_mapping.py','tools/public_jobs.py','tools/fill_posters.py','tools/import_bangumi_calendar.py'}:return True
     if path.parts[0]=='mikan115':return name.endswith('.py')
     if path.parts[0] in {'static','templates'}:return path.suffix.lower() in {'.html','.js','.css','.svg','.png','.jpg','.jpeg','.webp','.woff','.woff2','.ico'}
-    if path.parts[0]=='seed':return name=='seed/catalog.sqlite' or path.suffix.lower()=='.json'
+    # Catalog and provider metadata seeds have unresolved redistribution terms.
+    # Existing installations may carry their local copy forward during staging.
+    if path.parts[0]=='seed':return False
     return False
 
 
@@ -131,6 +135,34 @@ class Updates:
     def workflow_storage_version(self):
         from .resource_limits import DEFAULTS
         tables={row['name'] for row in self.store.all("SELECT name FROM sqlite_master WHERE type='table'")}
+        if any(row['name']=='source_episodes' for row in self.store.all('PRAGMA table_info(transfer_episode_numbers)')):return 6
+        if any(self.store.setting(key) for key in ('cloud_root_selection','library_selected_root')):return 6
+        for table in ('cloud_media_roots','library_roots','sonarr_library_series'):
+            if table in tables and self.store.one(f'SELECT 1 FROM {table} LIMIT 1'):return 6
+        legacy_notices={'release_found','cloud_ready','vps_ready','strm_ready','episodes_missing','naming_failed','cookie_expired',
+                        'rss_failed','alist_failed','sonarr_failed','media_refresh_failed','update_applied','update_failed',
+                        'update_rolled_back','service_recovered','test'}
+        if 'notification_events' in tables and any(row['event'] not in legacy_notices for row in self.store.all('SELECT DISTINCT event FROM notification_events')):
+            return 6
+        if 'transfer_naming' in tables and self.store.one("SELECT 1 FROM transfer_naming WHERE status='SKIPPED_UNLINKED' LIMIT 1"):
+            return 6
+        if 'sonarr_library_jobs' in tables and self.store.one('SELECT 1 FROM sonarr_library_jobs LIMIT 1'):
+            return 5
+        if 'library_partial' in tables and self.store.one('SELECT 1 FROM library_partial LIMIT 1'):
+            return 5
+        binding=self.store.binding(False)
+        if binding and binding['mount_path']!='/mikan115-'+self.store.instance_id[:8]:return 5
+        for table,column in (('auto_downloader_rules','input'),('transfer_naming','metadata')):
+            if table in tables and self.store.one(f"SELECT 1 FROM {table} WHERE CASE WHEN json_valid({column}) THEN json_extract({column},'$.vps_subdirectory') END<>'' LIMIT 1"):
+                return 5
+        if (self.store.setting('storage_backend')=='openlist'
+                or any(self.store.setting(key) for key in ('openlist_connection','openlist_credentials'))
+                or self.store.one("SELECT 1 FROM settings WHERE key GLOB 'auto_downloader:*' LIMIT 1")):
+            return 4
+        if 'subscriptions' in tables and self.store.one("SELECT 1 FROM subscriptions WHERE source_kind='automatic' LIMIT 1"):
+            return 4
+        if 'auto_downloader_profiles' in tables and self.store.one('SELECT 1 FROM auto_downloader_profiles LIMIT 1'):
+            return 4
         if 'library_publish' in tables and self.store.one('SELECT 1 FROM library_publish LIMIT 1'):return 3
         configured=self.store.setting('resource_limits')
         if configured:
@@ -201,9 +233,12 @@ class Updates:
                     for file in (self.config.root/name).rglob('*') if file.is_file() and managed_path(str(file.relative_to(self.config.root)).replace('\\','/'))}
             changed+=len(set(installed)-set(manifest['files']))
             atomic_json(self.home/'latest.json',manifest)
-            staged=self.state().get('staged')
-            return self.write(phase='available' if changed else 'current',available=bool(changed),latest=manifest['version'],checked_at=time.time(),changed_files=changed,error=None,
+            prior=self.state();staged=prior.get('staged')
+            state=self.write(phase='available' if changed else 'current',available=bool(changed),latest=manifest['version'],checked_at=time.time(),changed_files=changed,error=None,
                 staged=staged if staged==manifest['version'] else None)
+            if changed and (not prior.get('available') or prior.get('latest')!=manifest['version']):
+                emit(self.store,'update_available',manifest['version'])
+            return state
 
     def stage(self):
         with self.lock:
@@ -226,6 +261,7 @@ class Updates:
                     destination.write_bytes(raw)
                     if name.endswith('.py'):compile(raw,name,'exec')
                     self.write(downloaded_files=downloaded,reused_files=reused)
+                self.copy_local_seed(self.config.root/'seed',temporary/'seed')
                 requirements=pinned_requirements((temporary/'requirements.txt').read_bytes())
                 if (temporary/'requirements.txt').read_bytes().replace(b'\r\n',b'\n')!=(self.config.root/'requirements.txt').read_bytes().replace(b'\r\n',b'\n'):
                     self.install_dependencies(temporary,requirements)
@@ -247,11 +283,30 @@ class Updates:
         if result.returncode:raise AppError('UPDATE_DEPENDENCIES','更新依赖安装失败，原版本已保留',502)
 
     @staticmethod
+    def copy_local_seed(source,destination):
+        """Keep local offline metadata available without downloading it in an update."""
+        source=Path(source)
+        if source.is_symlink() or not source.is_dir():return
+        selected=[]
+        for name in LOCAL_SEED_FILES:
+            item=source/name
+            try:
+                if item.is_symlink() or not item.is_file() or item.stat().st_size>128*1024*1024:continue
+            except OSError:continue
+            selected.append((item,name))
+        if not selected:return
+        destination.mkdir(parents=True,exist_ok=True)
+        for item,name in selected:shutil.copyfile(item,destination/name)
+
+    @staticmethod
     def verify(root,manifest=None):
-        root=Path(root);manifest=manifest or read_json(root/'snapshot.json')
+        root=Path(root);legacy_local=manifest is None;manifest=manifest or read_json(root/'snapshot.json')
         if not re.fullmatch('[a-f0-9]{40}',str(manifest.get('version') or '')) or not REQUIRED<=set(manifest.get('files') or {}):raise AppError('UPDATE_MANIFEST','更新目录无效',409)
         for name,row in manifest['files'].items():
-            if not managed_path(name) or not (root/name).resolve().is_relative_to(root.resolve()) or matched_bytes(root/name,row['sha']) is None:raise AppError('UPDATE_HASH_MISMATCH','更新目录校验失败',409)
+            local_legacy=legacy_local and name in {'static/provider-logos/mal-official.svg',*('seed/'+entry for entry in LOCAL_SEED_FILES)}
+            if ((not managed_path(name) and not local_legacy) or not (root/name).resolve().is_relative_to(root.resolve())
+                or matched_bytes(root/name,row['sha']) is None):
+                raise AppError('UPDATE_HASH_MISMATCH','更新目录校验失败',409)
         return manifest
 
     def request(self,rollback=False):
@@ -264,12 +319,12 @@ class Updates:
                 version=(current.get('previous') or {}).get('version')
                 if not version:raise AppError('UPDATE_NO_ROLLBACK','没有可恢复的版本',409)
                 root=self.previous_root(version)
-                if not self.layout_compatible(root):raise AppError('UPDATE_LAYOUT_INCOMPATIBLE','旧版本不支持 anime 目录，请使用兼容版本',409)
+                if not self.layout_compatible(root):raise AppError('UPDATE_LAYOUT_INCOMPATIBLE','旧版本与现有存储或自动化记录不兼容',409)
             else:
                 version=self.state().get('staged')
                 if not version:raise AppError('UPDATE_NOT_STAGED','请先下载更新',409)
                 self.verify(self.home/'versions'/version)
-                if not self.layout_compatible(self.home/'versions'/version):raise AppError('UPDATE_LAYOUT_INCOMPATIBLE','此版本不支持 anime 目录，请使用兼容版本',409)
+                if not self.layout_compatible(self.home/'versions'/version):raise AppError('UPDATE_LAYOUT_INCOMPATIBLE','此版本与现有存储或自动化记录不兼容',409)
             self.store.set_setting('update_maintenance','1')
             atomic_json(self.home/'request.json',{'kind':'rollback' if rollback else 'apply','version':version,'created_at':time.time()})
             self.write(phase='waiting',error=None)

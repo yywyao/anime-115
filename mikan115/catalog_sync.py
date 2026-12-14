@@ -1,17 +1,22 @@
 """Public-source cross references. Matching titles never establishes identity."""
-import contextlib
 import datetime
 import hashlib
+import http.client
 import json
 from pathlib import Path
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
+
+from .catalog_background import catalog_refresh_intervals,next_configured_due
 
 BANGUMI_DATA='https://raw.githubusercontent.com/bangumi-data/bangumi-data/master/dist/data.json'
 FRIBB='https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-mini.json'
 MANIFEST='https://github.com/open-ani/bangumi-tmdb/releases/latest/download/manifest.json'
+EXTLINKS='https://raw.githubusercontent.com/Rhilip/BangumiExtLinker/main/data/anime_map.json'
 
 class PublicRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,req,fp,code,msg,headers,url):
@@ -21,28 +26,284 @@ class PublicRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req,fp,code,msg,headers,url)
 
 class PublicFeeds:
-    def __init__(self,folder):self.folder=Path(folder);self.folder.mkdir(parents=True,exist_ok=True)
-    def get(self,name,url,expected=None):
+    max_bytes=70*1024*1024
+
+    def __init__(self,folder):
+        self.folder=Path(folder);self.folder.mkdir(parents=True,exist_ok=True)
+        self._local={}
+
+    def cached(self,name,expected=None,validate=None):
         path=self.folder/name
-        # A pinned, checksum-verified release does not need downloading again.
-        if expected and path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest()==expected:return json.loads(path.read_bytes())
+        try:stamp=path.stat()
+        except OSError:return None
+        fingerprint=(stamp.st_mtime_ns,stamp.st_size)
+        cached=self._local.get(name)
+        if cached and fingerprint==cached[0]:digest,value=cached[1:]
+        else:
+            if stamp.st_size>self.max_bytes:return None
+            try:
+                raw=path.read_bytes();digest=hashlib.sha256(raw).hexdigest();value=json.loads(raw)
+            except (OSError,ValueError):return None
+            self._local[name]=fingerprint,digest,value
+        if expected and digest!=expected:return None
+        if validate:
+            try:validate(value)
+            except ValueError:return None
+        return digest,value
+
+    def get(self,name,url,expected=None,*,validate=None):
+        path=self.folder/name
+        cached=self.cached(name,expected,validate)
+        if expected and cached:return cached[1]
+        validators=path.with_suffix('.http.json')
+        try:previous=json.loads(validators.read_bytes())
+        except (OSError,ValueError):previous={}
+        headers={'User-Agent':'Anime115/1.0 (public catalog sync)','Accept-Encoding':'gzip'}
+        if cached and isinstance(previous,dict) and previous.get('url')==url and previous.get('sha256')==cached[0]:
+            for key in ('ETag','Last-Modified'):
+                value=previous.get(key)
+                if isinstance(value,str) and len(value)<=512 and '\r' not in value and '\n' not in value:
+                    headers['If-None-Match' if key=='ETag' else 'If-Modified-Since']=value
         opener=urllib.request.build_opener(PublicRedirect())
-        request=urllib.request.Request(url,headers={'User-Agent':'Mikan115/1.0 (public catalog sync)'})
-        with opener.open(request,timeout=35) as response:raw=response.read(70*1024*1024+1)
-        if len(raw)>70*1024*1024:raise ValueError('Public feed too large')
-        if expected and hashlib.sha256(raw).hexdigest()!=expected:raise ValueError('Public feed checksum mismatch')
-        value=json.loads(raw);temp=path.with_suffix('.tmp');temp.write_bytes(raw);temp.replace(path)
+        request=urllib.request.Request(url,headers=headers)
+        try:
+            with opener.open(request,timeout=35) as response:
+                raw=response.read(self.max_bytes+1)
+                length=response.headers.get('Content-Length')
+                encoding=response.headers.get('Content-Encoding','identity').strip().lower()
+                metadata={key:response.headers.get(key) for key in ('ETag','Last-Modified')}
+        except http.client.IncompleteRead as error:
+            raise ValueError('Incomplete public feed') from error
+        except urllib.error.HTTPError as error:
+            error.close()
+            if error.code==304 and cached and any(key in headers for key in ('If-None-Match','If-Modified-Since')):return cached[1]
+            raise
+        if len(raw)>self.max_bytes:raise ValueError('Public feed too large')
+        if length is not None:
+            try:expected_length=int(length)
+            except (TypeError,ValueError):raise ValueError('Invalid public feed length')
+            if expected_length<0 or len(raw)!=expected_length:raise ValueError('Incomplete public feed')
+        if encoding=='gzip':
+            try:
+                decoder=zlib.decompressobj(16+zlib.MAX_WBITS)
+                raw=decoder.decompress(raw,self.max_bytes+1)
+                if len(raw)>self.max_bytes or decoder.unconsumed_tail:raise ValueError('Public feed too large')
+                if not decoder.eof or decoder.unused_data:raise ValueError('Incomplete public feed gzip')
+            except zlib.error as error:raise ValueError('Invalid public feed gzip') from error
+        elif encoding not in ('','identity'):raise ValueError('Unsupported public feed encoding')
+        digest=hashlib.sha256(raw).hexdigest()
+        if expected and digest!=expected:raise ValueError('Public feed checksum mismatch')
+        value=cached[1] if cached and cached[0]==digest else json.loads(raw)
+        if validate and (not cached or cached[0]!=digest):validate(value)
+        if not cached or cached[0]!=digest:
+            temp=path.with_suffix('.tmp');temp.write_bytes(raw);temp.replace(path)
+            stamp=path.stat();self._local[name]=((stamp.st_mtime_ns,stamp.st_size),digest,value)
+        if not expected:
+            metadata={key:value for key,value in metadata.items() if isinstance(value,str)}
+            temp=validators.with_suffix('.tmp')
+            temp.write_text(json.dumps({'url':url,'sha256':digest,**metadata}),encoding='utf-8');temp.replace(validators)
         return value
+
+    @staticmethod
+    def validate_manifest(value):
+        from .public_episode_index import release_metadata
+        files=value.get('files') if isinstance(value,dict) else None
+        if (not isinstance(files,dict) or any(not isinstance(files.get(name),dict) for name in ('subjects.json','episodes.json'))
+                or not isinstance(value.get('counts'),dict)):
+            raise ValueError('Invalid public release manifest')
+        release_metadata(value)
+        sha=files['subjects.json'].get('sha256')
+        if not isinstance(sha,str) or not re.fullmatch('[a-f0-9]{64}',sha):raise ValueError('Invalid public mapping checksum')
+
+    @staticmethod
+    def validate_subjects(value):
+        if not isinstance(value,dict) or value.get('schemaVersion')!=1:
+            raise ValueError('Invalid public mapping schema')
+        PublicFeeds.validate_rows(value.get('subjects'))
+
+    @staticmethod
+    def validate_bangumi_data(value):
+        PublicFeeds.validate_rows(value.get('items') if isinstance(value,dict) else None)
+
+    @staticmethod
+    def validate_rows(value):
+        if not isinstance(value,list) or not value or any(not isinstance(row,dict) for row in value):
+            raise ValueError('Invalid public index schema')
+
     def load(self):
-        manifest=self.get('mapping-manifest.json',MANIFEST)
-        commit=manifest.get('sourceCommit','')
-        if not re.fullmatch('[a-f0-9]{40}',commit):raise ValueError('Invalid public release version')
-        expected=manifest['files']['subjects.json']['sha256']
-        subjects=self.get('mapping-subjects.json','https://github.com/open-ani/bangumi-tmdb/releases/download/data-'+commit+'/subjects.json',expected)
-        if subjects.get('schemaVersion')!=1 or not isinstance(subjects.get('subjects'),list):raise ValueError('Invalid public mapping schema')
-        bg=self.get('bgdata.json',BANGUMI_DATA);fribb=self.get('fribb.json',FRIBB)
-        if not isinstance(bg.get('items'),list) or not isinstance(fribb,list):raise ValueError('Invalid public index schema')
+        manifest=self.get('mapping-manifest.json',MANIFEST,validate=self.validate_manifest)
+        subjects=self.load_subjects(manifest)
+        bg=self.get('bgdata.json',BANGUMI_DATA,validate=self.validate_bangumi_data)
+        fribb=self.get('fribb.json',FRIBB,validate=self.validate_rows)
         return bg,fribb,subjects,manifest
+
+    def load_subjects(self,manifest):
+        expected=manifest['files']['subjects.json']['sha256']
+        return self.get('mapping-subjects.json','https://github.com/open-ani/bangumi-tmdb/releases/download/data-'
+                        +manifest['sourceCommit']+'/subjects.json',expected,validate=self.validate_subjects)
+
+    def load_episodes(self,manifest):
+        from .public_episode_index import release_metadata
+        metadata=release_metadata(manifest)
+        return self.get('mapping-episodes.json','https://github.com/open-ani/bangumi-tmdb/releases/download/data-'
+                        +metadata['source_commit']+'/episodes.json',metadata['episodes_sha256'])
+
+    def load_extlinks(self):
+        return self.get('bangumi-extlinks.json',EXTLINKS,validate=self.validate_rows)
+
+    def preserve_subject_revision(self,release):
+        commit=release['sourceCommit']
+        manifest_name=f'mapping-manifest-{commit}.json'
+        subjects_name=f'mapping-subjects-{commit}.json'
+        expected=release['files']['subjects.json']['sha256']
+        saved=self.cached(manifest_name,validate=self.validate_manifest)
+        if saved and saved[1]['files']['subjects.json']['sha256']!=expected:
+            raise ValueError('Public subject release identity changed')
+        if not self.cached(subjects_name,expected,self.validate_subjects):
+            source=self.folder/'mapping-subjects.json'
+            if source.stat().st_size>self.max_bytes:
+                raise ValueError('Public subject feed too large')
+            raw=source.read_bytes()
+            if len(raw)>self.max_bytes or hashlib.sha256(raw).hexdigest()!=expected:
+                raise ValueError('Public subject checksum mismatch')
+            self.validate_subjects(json.loads(raw))
+            temp=self.folder/(subjects_name+'.tmp');temp.write_bytes(raw);temp.replace(self.folder/subjects_name)
+        if not saved or saved[1]!=release:
+            temp=self.folder/(manifest_name+'.tmp')
+            temp.write_text(json.dumps(release),encoding='utf-8');temp.replace(self.folder/manifest_name)
+
+    def active_subject_revision(self,active):
+        if not active:return {},None
+        commit=active['source_commit']
+        saved=self.cached(f'mapping-manifest-{commit}.json',validate=self.validate_manifest)
+        if not saved or not matches_episode_release(saved[1],active):return {},None
+        release=saved[1]
+        expected=release['files']['subjects.json']['sha256']
+        return release,self.cached(f'mapping-subjects-{commit}.json',expected,self.validate_subjects)
+
+    def prune_subject_revisions(self,active):
+        if not active:return
+        keep={active['source_commit'],active['previous_commit']}
+        for path in self.folder.glob('mapping-*.json'):
+            match=re.fullmatch(r'mapping-(?:manifest|subjects)-([a-f0-9]{40})\.json',path.name)
+            if match and match[1] not in keep:
+                path.unlink(missing_ok=True)
+                self._local.pop(path.name,None)
+
+    def refresh(self,catalog):
+        """Revalidate sources independently; apply only changed catalogue rows."""
+        sources={
+            'bangumi-data':('bgdata.json',BANGUMI_DATA,self.validate_bangumi_data,{'items':[]}),
+            'fribb':('fribb.json',FRIBB,self.validate_rows,[]),
+            'extlinker':('bangumi-extlinks.json',EXTLINKS,self.validate_rows,[]),
+        }
+        store=catalog.store
+        now=catalog.clock()
+        ttl=catalog_refresh_intervals(store)['reference_hours']*3600
+        self.complete_catalogue(catalog,ttl)
+        status={row['key']:row for row in store.all("SELECT * FROM catalog_sync WHERE key LIKE 'feed:%' OR key='references'")}
+        due=lambda key:next_configured_due(status.get(key),ttl)<=now
+        source_keys=['feed:'+name for name in (*sources,'open-ani')]
+        if catalog._references is not None and not any(due(key) for key in ['references',*source_keys]):return
+        latest={};versions={};failed=False
+        for name,(filename,url,validate,empty) in sources.items():
+            if catalog._update_stop.is_set():return
+            key='feed:'+name
+            if due(key):
+                try:self.get(filename,url,validate=validate)
+                except (OSError,ValueError):catalog.sync_result(key,{'status':'retry'},3600,True,backoff=True)
+                else:catalog.sync_result(key,{'status':'ready'},ttl)
+            cache=self.cached(filename,validate=validate)
+            if not cache:
+                latest[name]=empty;failed=True
+            else:
+                versions[name],latest[name]=cache
+
+        # Catalogue browsing must not wait for unrelated cross-reference feeds.
+        # Reuse the same validated cache and normal update interval, no request.
+        self.complete_catalogue(catalog,ttl)
+
+        key='feed:open-ani'
+        active=active_episode_release(store)
+        selected,subjects=self.active_subject_revision(active)
+        migration_failed=False
+        if active and not subjects:
+            # Preserve installations that predate per-revision subject files.
+            legacy=self.cached('mapping-manifest.json',validate=self.validate_manifest)
+            if legacy and matches_episode_release(legacy[1],active):
+                expected=legacy[1]['files']['subjects.json']['sha256']
+                subjects=self.cached('mapping-subjects.json',expected,self.validate_subjects)
+                if subjects:
+                    selected=legacy[1]
+                    try:self.preserve_subject_revision(selected)
+                    except (OSError,ValueError):migration_failed=True
+        episode_stats={}
+        if due(key) and not catalog._update_stop.is_set():
+            try:
+                if migration_failed:raise OSError('Could not retain the active public subjects')
+                release=self.get('mapping-manifest.json',MANIFEST,validate=self.validate_manifest)
+                from .public_episode_index import install_episode_index,release_metadata
+                metadata=release_metadata(release)
+                self.load_subjects(release)
+                if not active or active['source_commit']!=metadata['source_commit']:
+                    episodes=self.load_episodes(release)
+                elif not matches_episode_release(release,active):
+                    raise ValueError('Public release identity changed')
+                else:episodes=None
+                # The episode transaction activates a revision only after its
+                # checksum-verified subject data can be reopened by commit.
+                self.preserve_subject_revision(release)
+                episode_stats=(install_episode_index(store,episodes,release) if episodes is not None
+                               else {**metadata,'changed':False})
+            except (OSError,ValueError):catalog.sync_result(key,{'status':'retry'},3600,True,backoff=True)
+            else:
+                catalog.sync_result(key,{'status':'ready','source_commit':release['sourceCommit']},ttl)
+                active=active_episode_release(store)
+                selected,subjects=self.active_subject_revision(active)
+            try:self.prune_subject_revisions(active)
+            except OSError:pass
+        if subjects:versions['open-ani']=subjects[0]
+        else:failed=True
+        if catalog._update_stop.is_set():return
+        previous=json.loads(status.get('references',{}).get('details','{}'))
+        previous_versions=previous.get('source_versions',{})
+        if not versions or any(name not in versions for name in previous_versions):
+            if due('references'):catalog.sync_result('references',previous,3600,True,backoff=True)
+            return
+        changed=versions!=previous_versions or selected.get('sourceCommit')!=previous.get('source_commit')
+        if catalog._references is None or changed:
+            index=CrossReferences(latest['bangumi-data'],latest['fribb'],subjects[1] if subjects else {},latest['extlinker'])
+            if changed or not previous_versions:
+                previous=_apply_references(catalog,index,selected,episode_stats,len(latest['extlinker']))
+            catalog._references=index
+        current=store.all("SELECT failures FROM catalog_sync WHERE key LIKE 'feed:%'")
+        failed=failed or any(row['failures'] for row in current)
+        catalog.sync_result('references',{**previous,'source_versions':versions,'status':'retry' if failed else 'ready'},
+                            3600 if failed else ttl,failed,backoff=True)
+
+    def complete_catalogue(self,catalog,ttl=86400):
+        from .public_catalogue import JOB,apply_public_catalogue
+        cached=self.cached('bgdata.json',validate=self.validate_bangumi_data)
+        if not cached:return
+        version,feed=cached
+        previous=catalog.store.one('SELECT details FROM catalog_sync WHERE key=?',(JOB,))
+        try:details=json.loads(previous['details']) if previous else {}
+        except (TypeError,ValueError):details={}
+        if details.get('source_version')==version:return
+        stats=apply_public_catalogue(catalog,feed,source_version=version)
+        catalog.sync_result(JOB,{**stats,'status':'ready'},ttl)
+        return stats
+
+def active_episode_release(store):
+    if not store.one("SELECT name FROM sqlite_master WHERE name='public_episode_index_state'"):return None
+    return store.one('''SELECT r.*,s.previous_commit FROM public_episode_index_state s JOIN public_episode_releases r
+                        ON r.source_commit=s.active_commit WHERE s.singleton=1''')
+
+def matches_episode_release(release,active):
+    from .public_episode_index import release_metadata
+    metadata=release_metadata(release)
+    return (metadata['source_commit']==active['source_commit'] and metadata['episodes_sha256']==active['episodes_sha256']
+            and metadata['online_verified']==bool(active['online_verified']) and metadata['count']==active['episode_count'])
 
 def identifier(value):
     return str(value) if str(value or '').isdigit() and int(value)>0 else ''
@@ -73,7 +334,7 @@ def unique_targets(values):
     return list({(v['type'],v['id'],v['season'],v.get('episode')):v for v in values if v}.values())
 
 class CrossReferences:
-    def __init__(self,bg,fribb,subjects):
+    def __init__(self,bg,fribb,subjects,extlinks=()):
         self.links={};self.details={};self.conflicts=[];self.bg_records=[]
         def register(provider,ident,record):
             if identifier(ident):self.links.setdefault((provider,str(ident)),[]).append(record)
@@ -110,17 +371,36 @@ class CrossReferences:
             record['tvdb_season']=tvdb_season
             for p,ident in ids.items():register(p,ident,record)
         for row in subjects.get('subjects',[]):
-            bid=identifier(row.get('bangumiId'));values=[];episode_only=[]
+            bid=identifier(row.get('bangumiId'));values=[];episode_only=[];ranged=[]
             for t in row.get('targets',[]):
                 # Episode-only specials cannot replace a subject's main season.
                 if t.get('episode') is None:
                     value=target(t.get('type'),t.get('id'),t.get('season'))
                     if value:values.append(value)
                 else:
-                    value=target(t.get('type'),t.get('id'),t.get('season'),t.get('episode'))
-                    if value:episode_only.append(value)
-            record={'ids':{'bangumi':bid},'aliases':[],'targets':unique_targets(values or episode_only),'episode_scope':not values and bool(episode_only),'source':'open-ani/bangumi-tmdb'}
+                    end=t.get('episodeEnd')
+                    if isinstance(end,int) and end>int(t.get('episode') or 0):
+                        value=target(t.get('type'),t.get('id'),t.get('season'))
+                        if value:ranged.append({**value,'episode_start':int(t['episode']),'episode_end':end})
+                    else:
+                        value=target(t.get('type'),t.get('id'),t.get('season'),t.get('episode'))
+                        if value:episode_only.append(value)
+            chosen=values or ranged or episode_only
+            record={'ids':{'bangumi':bid},'aliases':[],'targets':unique_targets(chosen),
+                    'episode_scope':not values and not ranged and bool(episode_only),
+                    'episode_ranges':ranged,'source':'open-ani/bangumi-tmdb'}
             if bid:register('bangumi',bid,record)
+        for row in extlinks:
+            if not isinstance(row,dict):continue
+            ids={provider:identifier(row.get(key)) for provider,key in (
+                ('bangumi','bgm_id'),('anilist','anilist_id'),('mal','mal_id'),('tvdb','tvdb_id'))}
+            ids={provider:value for provider,value in ids.items() if value}
+            if 'bangumi' not in ids:continue
+            match=re.fullmatch(r'(tv|movie)/(\d+)(?:/season/(\d+)(?:/episode/(\d+))?)?',str(row.get('tmdb_id') or ''))
+            candidate=target(*match.groups()) if match else None
+            record={'ids':ids,'aliases':[],'targets':[candidate] if candidate else [],
+                    'source':'Rhilip/BangumiExtLinker'}
+            for provider,value in ids.items():register(provider,value,record)
     def enrich(self,work):
         out=dict(work);ids={str(k).lower():str(v) for k,v in (work.get('provider_ids') or {}).items() if v}
         rows=[];visited=set()
@@ -180,12 +460,20 @@ class CrossReferences:
             if existing and prior_kind and prior_kind!=kind:
                 out['tmdb_link_conflict']=True;out.pop('tmdb_season',None);return out
             seasons={c['season'] for c in candidates if c['season'] is not None}
+            ranges=[r for row in rows for r in (row.get('episode_ranges') or [])
+                    if r.get('type')==kind and str(r.get('id'))==str(ident)]
+            if len(seasons)>1 and len({r.get('season') for r in ranges if r.get('season') is not None})==1:
+                seasons={ranges[0]['season']}
+            season_level=any(c.get('episode') is None for c in candidates)
             episode_values={(c['type'],c['id'],c.get('season'),c.get('episode')) for c in candidates if c.get('episode') is not None}
             out.pop('tmdb_link_conflict',None)
             out['tmdb_id']=ident;out['provider_ids']={**ids,'tmdb':str(ident)}
             out['media_type']='movie' if kind=='movie' else 'series'
             out['tmdb_mapping']={'type':kind,'id':ident,'season':next(iter(seasons)) if len(seasons)==1 else None,'sources':sorted({c['source'] for c in candidates}),'status':'season_ambiguous' if len(seasons)>1 else 'work_only' if not seasons and kind=='tv' else 'linked'}
-            if episode_values:
+            if len(ranges)==1 and len(seasons)==1:
+                out['tmdb_mapping']['episode_start']=ranges[0]['episode_start']
+                out['tmdb_mapping']['episode_end']=ranges[0]['episode_end']
+            if episode_values and not season_level:
                 out['tmdb_mapping']['status']='episode_scope'
                 if kind=='tv' and len(seasons)==1 and len(episode_values)==1:
                     episode_kind,episode_id,episode_season,episode=next(iter(episode_values))
@@ -224,9 +512,30 @@ class CrossReferences:
         return result
 
 def update_cross_references(catalog,feeds):
-    bg,fribb,subjects,manifest=feeds.load();index=CrossReferences(bg,fribb,subjects)
-    works=catalog.all_works();updated=[index.enrich(w) for w in works];updated+=index.missing_works(updated)
-    catalog.save_works(updated);catalog._references=index
-    stats={'works':len(updated),'tmdb_before':sum(bool(w.get('tmdb_id')) for w in works),'tmdb_after':sum(bool(w.get('tmdb_id')) for w in updated),'conflicts':sum(bool(w.get('tmdb_link_conflict')) for w in updated),'source_commit':manifest['sourceCommit'],'updated_at':time.time()}
+    if isinstance(feeds,PublicFeeds):return feeds.refresh(catalog)
+    bg,fribb,subjects,manifest=feeds.load()
+    try:extlinks=feeds.load_extlinks() if hasattr(feeds,'load_extlinks') else []
+    except (OSError,ValueError):extlinks=[]
+    if not isinstance(extlinks,list):extlinks=[]
+    index=CrossReferences(bg,fribb,subjects,extlinks)
+    from .public_episode_index import install_episode_index
+    episodes=feeds.load_episodes(manifest)
+    episode_stats=install_episode_index(catalog.store,episodes,manifest)
+    stats=_apply_references(catalog,index,manifest,episode_stats,len(extlinks))
+    catalog._references=index
     catalog.sync_result('references',stats,86400)
+    return stats
+
+
+def _apply_references(catalog,index,manifest,episode_stats,extlink_count):
+    works=catalog.all_works()
+    updated=[index.enrich(work) for work in works]
+    new=index.missing_works(updated)
+    changed=[after for before,after in zip(works,updated) if before!=after]
+    if changed or new:catalog.save_works(changed+new)
+    updated.extend(new)
+    stats={'works':len(updated),'changed_works':len(changed)+len(new),'tmdb_before':sum(bool(w.get('tmdb_id')) for w in works),
+           'tmdb_after':sum(bool(w.get('tmdb_id')) for w in updated),'conflicts':sum(bool(w.get('tmdb_link_conflict')) for w in updated),
+           'source_commit':manifest.get('sourceCommit'),'updated_at':time.time(),'extlink_rows':extlink_count}
+    if episode_stats:stats['episode_index']={key:episode_stats[key] for key in ('source_commit','count','online_verified','changed')}
     return stats

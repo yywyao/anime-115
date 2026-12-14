@@ -34,7 +34,9 @@ class TMDBHTTP:
             return {'id':202,'season_number':2,'episode_number':2,'name':'番外：回家'}
         if '/season/' in u.path:
             number=int(u.path.rsplit('/',1)[1]);return {'name':f'第 {number} 季','air_date':f'202{number}-10-01',
-                'poster_path':f'/season-{number}.jpg','overview':f'第{number}季简介',
+                'poster_path':f'/unverified-{number}.jpg','overview':f'第{number}季简介',
+                'season_number':number,'images':{'posters':[{'file_path':f'/season-{number}.jpg',
+                    'width':500,'height':750,'iso_639_1':None}]},
                 'episodes':[{'id':number*100,'season_number':number,'episode_number':1,'name':'首集','air_date':f'202{number}-10-01'}]}
         return {'id':77,'name':'测试剧集','poster_path':'/season-1.jpg','backdrop_path':'/backdrop.jpg',
                 'first_air_date':'2021-10-01','overview':'第一季简介','vote_average':8.6,'vote_count':100,
@@ -235,10 +237,11 @@ class MetadataHTTPRoutes(Harness):
         self.assertEqual(status,200);self.assertTrue(result['tmdb_configured'])
         status,result,_=self.request('GET','/api/settings/metadata');self.assertNotIn(KEY,json.dumps(result))
         status,_,_=self.request('POST','/api/settings/metadata',{'tmdb_credential':KEY},csrf=False);self.assertEqual(status,403)
-        self.request('POST','/api/admin/users',{'username':'ordinary','password':'ordinary-password-123'})
-        self.request('POST','/api/auth/login',{'username':'ordinary','password':'ordinary-password-123'})
-        status,_,_=self.request('GET','/api/settings/metadata');self.assertEqual(status,403)
-        status,_,_=self.request('POST','/api/settings/metadata',{'tmdb_credential':KEY});self.assertEqual(status,403)
+        self.legacy_user('ordinary','ordinary-password-123')
+        client=self.legacy_client('ordinary','ordinary-password-123')
+        status,body,_=self.request('GET','/api/settings/metadata',client=client);self.assertEqual(status,401)
+        self.assertNotIn('tmdb_configured',body)
+        status,_,_=self.request('POST','/api/settings/metadata',{'tmdb_credential':KEY},client=client);self.assertEqual(status,401)
 
     def test_gzip_static_response_and_etag_revalidation_keep_exact_content(self):
         path=self.config.root/'static/assets/example.js';path.parent.mkdir(parents=True,exist_ok=True)

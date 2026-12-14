@@ -8,6 +8,25 @@ class ReleaseQualityTests(unittest.TestCase):
     def item(self,title,**kwargs):
         return {'key':title,'title':title,'release':releases.parse(title,kwargs.pop('group_id','g'))}
 
+    def test_repeated_season_markers_never_silently_select_first_episode(self):
+        same=releases.parse('Show S02E03-S02E05 [1080p]')
+        self.assertEqual((same['season'],same['episodes'],same['batch']),(2,[3,4,5],True))
+        for title in ('Show S01E12-S02E03 [1080p]', 'Show S01E12 + S02E01 全13集',
+                      'Show S02E06-S02E03', 'Show S01E01-S01E999'):
+            with self.subTest(title=title):
+                item=self.item(title)
+                release=item['release']
+                self.assertEqual((release['season'],release['episodes'],release['batch']),(None,[],True))
+                self.assertTrue(releases.admit(item,releases.rules({'allow_batches':True})))
+
+    def test_audio_language_does_not_fabricate_subtitles(self):
+        for label in ('日语音轨','Audio: Japanese','JPN Audio'):
+            self.assertEqual(releases.parse(f'[G] S02E02-E03 [{label}][1080p]')['version'],'unknown')
+        data=releases.parse('[G] S02E02-E03 [日语音轨][CHS][1080p]')
+        self.assertEqual((data['season'],data['episodes'],data['version'],data['resolution']),(2,[2,3],'chs','1080p'))
+        self.assertEqual(releases.parse('[G] Example [1100] [CHT-JP]')['episodes'],[1100])
+        self.assertEqual(releases.parse('[G] Example [2026] [1080p]')['episodes'],[])
+
     def test_quality_score_orders_known_attributes_and_keeps_unknown_low(self):
         low=self.item('[G] Demo - 01 [720p][H264][WEB].mkv')
         high=self.item('[G] Demo - 01 [1080p][H265][BluRay].mkv')

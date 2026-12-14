@@ -13,13 +13,24 @@ MODES = {"default", "standard", "full", "original", "custom"}
 DIRECTORY_MODES = {"series", "season", "custom"}
 TOKENS = {
     "series_zh", "series_ja", "series_en", "year", "season", "season_number",
-    "episode", "episode_range", "episode_title", "group", "subtitle",
+    "episode", "episode_range", "episode_title", "group", "subtitle", "subtitle_code",
     "resolution", "codec", "source", "ext",
 }
 
 
 def _text(value):
     return "" if value is None else str(value).strip()
+
+
+def vps_subdirectory(value):
+    """Validate one portable directory name beneath the organized library path."""
+    if isinstance(value, str) and not value.strip():
+        return ''
+    if (not isinstance(value, str) or len(value) > 80 or value.startswith(('.', ' '))
+            or value.endswith(('.', ' ')) or re.search(r'[<>:"/\\|?*\x00-\x1f\x7f]', value)
+            or re.fullmatch(r'(?:CON|PRN|AUX|NUL|(?:COM|LPT)[0-9¹²³])(?:\..*)?', value, re.I)):
+        raise AppError('INVALID_VPS_SUBDIRECTORY', 'VPS 下载子目录须为 1–80 个字符的安全目录名')
+    return value
 
 
 def validate(config=None):
@@ -72,6 +83,15 @@ def _codec(title):
     return match.group(0).strip("[【(（ ]") if match else ""
 
 
+def subtitle_code(version):
+    """Return a stable, language-explicit media filename label."""
+    return {
+        'chs':'CHS', 'cht':'CHT', 'chs-ja':'CHS-JP', 'cht-ja':'CHT-JP',
+        'chs-cht':'CHS-CHT', 'chs-cht-ja':'CHS-CHT-JP',
+        'zh-ja':'ZH-JP', 'ja':'JP', 'none':'NO-SUBS',
+    }.get(str(version or '').casefold(), '')
+
+
 def values(*, series_zh, work, season, episodes, episode_title="", parsed=None,
            release=None, extension="", source="Mikan"):
     parsed = parsed or {}
@@ -98,6 +118,7 @@ def values(*, series_zh, work, season, episodes, episode_title="", parsed=None,
         "episode_title": _text(episode_title),
         "group": _text(parsed.get("group") or release.get("group")),
         "subtitle": _text(parsed.get("version_label") or VERSIONS.get(version, "未标注")),
+        "subtitle_code": subtitle_code(version),
         "resolution": next((r['resolution'] for r in (parsed,release) if r.get('resolution') not in {None,'','unknown'}),''),
         "codec": next((r['codec'] for r in (parsed,release) if r.get('codec') not in {None,'','unknown'}),_codec(title)),
         "source": _text(parsed.get("source") or release.get("source") or source),
@@ -119,7 +140,7 @@ def render(config, *, original_name, values_map):
         if config["mode"] == "full":
             template += " [{group}] [{subtitle}] [{resolution}] [{codec}] [{source}]"
     else:
-        template = "{series_zh} - {season_number}{episode_range} [{group}] [{subtitle}] [{resolution}]"
+        template = "{series_zh} - {season_number}{episode_range} [{group}] [{subtitle_code}] [{resolution}]"
     try:
         result = template.format_map({k: _text(v) for k, v in values_map.items()})
     except (KeyError, ValueError):

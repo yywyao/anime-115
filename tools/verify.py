@@ -10,7 +10,8 @@ class Record(unittest.TextTestResult):
     def addSkip(self,test,reason):super().addSkip(test,reason);self.records.append({'name':test.id(),'result':'skipped','reason':reason})
 suite=unittest.defaultTestLoader.discover(str(root/'tests'),pattern='test_*.py',top_level_dir=str(root))
 result=unittest.TextTestRunner(verbosity=2,resultclass=Record).run(suite)
-files=[f for f in (root/'mikan115').glob('*.py')]+[root/'static/assets/mikan115-app.js',root/'static/mikan115-ui.js']
+files=[f for f in (root/'mikan115').glob('*.py')]+[root/'templates/index.html']
+files.extend(f for f in (root/'static/seanime').rglob('*') if f.is_file())
 report={'verified_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'python':platform.python_version(),
         'tests_run':result.testsRun,'success':result.wasSuccessful(),'skipped':len(result.skipped),'cases':result.records,
         'environment':'local-only HTTP mock services, artificial cookies and local test accounts',

@@ -14,7 +14,16 @@ class NamingTemplates(unittest.TestCase):
 
     def test_default_keeps_standard_shape(self):
         self.assertEqual(render({}, original_name='old.mkv', values_map=self.data),
-                         '弹珠汽水瓶里的千岁同学 - S01E15-E17 [DMG&SumiSora] [简日] [1080p]')
+                         '弹珠汽水瓶里的千岁同学 - S01E15-E17 [DMG&SumiSora] [CHS-JP] [1080p]')
+
+    def test_formal_subtitle_codes_omit_unknown_fields(self):
+        from mikan115.naming_templates import subtitle_code
+        self.assertEqual(subtitle_code('chs'),'CHS')
+        self.assertEqual(subtitle_code('cht-ja'),'CHT-JP')
+        self.assertEqual(subtitle_code('unknown'),'')
+        data={**self.data,'group':'','subtitle_code':'','resolution':''}
+        self.assertEqual(render({},original_name='old.mkv',values_map=data),
+                         '弹珠汽水瓶里的千岁同学 - S01E15-E17')
 
     def test_custom_is_data_only_and_supports_metadata(self):
         config=validate({'mode':'custom','template':'{series_zh} ({series_ja}) {season_number}{episode_range} [{codec}]'})

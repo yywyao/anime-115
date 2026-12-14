@@ -5,7 +5,7 @@ import time
 import unittest
 from datetime import datetime,timezone
 from email.utils import format_datetime
-from mikan115.errors import AppError
+from mikan115.errors import AppError, ProviderError
 from mikan115.feed_sources import FeedSources
 from mikan115.feed_matching import bound_reason
 from tests.test_workflow import Harness
@@ -19,6 +19,37 @@ def feed(title='[Test] Test Show S02E01 [1080p][简日]',ident='b'*40,date=None)
 
 
 class FeedAdapters(Harness):
+    def test_feed_entry_limit_accepts_1000_and_rejects_1001(self):
+        f=self.app.rss.feeds;source=f.normalize('https://nyaa.si/')
+        def raw(count):
+            items=''.join(f'<item><title>[Test] Test Show S01E{index:04d}</title>'
+                          f'<nyaa:infoHash>{index:040x}</nyaa:infoHash></item>' for index in range(count))
+            return ('<rss xmlns:nyaa="https://nyaa.si/xmlns/nyaa"><channel>'+items+'</channel></rss>').encode()
+        self.assertEqual(len(f.entries(source,raw(1000))),1000)
+        with self.assertRaises(ProviderError) as caught:f.entries(source,raw(1001))
+        self.assertEqual(caught.exception.code,'RSS_INCOMPLETE')
+
+    def test_rss_item_with_multiple_distinct_magnets_fails_closed(self):
+        f=self.app.rss.feeds;source=f.normalize('https://nyaa.si/')
+        def raw(*hashes):
+            links=''.join(f'<link rel="enclosure" href="magnet:?xt=urn:btih:{identity}"/>' for identity in hashes)
+            return f'<rss><channel><item><title>[Test] Test Show S01E01</title>{links}</item></channel></rss>'.encode()
+        self.assertEqual(f.entries(source,raw('a'*40,'a'*40))[0]['infohash'],'a'*40)
+        self.assertEqual(f.entries(source,raw('a'*40,'b'*40)),[])
+
+    def test_mikan_page_needs_matching_path_and_unambiguous_magnet(self):
+        from unittest.mock import patch
+        feeds=self.app.rss.feeds
+        episode='a'*40
+        item=dict(provider='mikan',episode_path='/Home/Episode/'+episode,resource_hash=episode,
+                  torrent=self.mock.base+'/Download/file.torrent',bangumi_id='236',infohash='',key='original')
+        row=dict(resourceHash=episode,torrentUrl=item['torrent'],magnetUrl='magnet:?xt=urn:btih:'+'b'*40)
+        for rows in [[dict(row,torrentUrl=self.mock.base+'/Download/other.torrent')],
+                     [dict(row,resourceHash='d'*40)],[row,dict(row,magnetUrl='magnet:?xt=urn:btih:'+'c'*40)]]:
+            with patch.object(self.catalog,'mikan_detail',return_value={'subgroups':[{'resources':rows}]}):
+                feeds.resolve_mikan_rows([item])
+                self.assertEqual((item['key'],item['infohash']),('original',''))
+
     def test_supported_search_links_are_canonicalized_and_unsafe_sources_rejected(self):
         f=self.app.rss.feeds
         for raw,provider,fragment in [

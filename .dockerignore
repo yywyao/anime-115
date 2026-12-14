@@ -4,6 +4,9 @@
 data
 runtime
 source-reference
+work
+outputs
+verification
 **/secret.key
 **/*.pem
 **/*.key
@@ -16,12 +19,15 @@ source-reference
 **/*.sqlite-*
 **/*.sqlite3
 **/*.sqlite3-*
-!seed/catalog.sqlite
+seed/**
+static/provider-logos/mal-official.svg
 logs
 cache
 **/__pycache__
 **/*.pyc
 frontend/node_modules
+seanime-web/node_modules
+seanime-web/dist
 release
 test-results
 work-run-*.json

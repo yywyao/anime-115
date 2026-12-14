@@ -1,2 +1,4 @@
-cryptography==50.0.2
+cryptography==51.0.1
 opencc-python-reimplemented==0.1.7
+tzdata==2026.6
+Pillow==13.0.0

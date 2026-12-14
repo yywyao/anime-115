@@ -41,17 +41,25 @@ def record(store,level,component,event,task_id,details):
         code=safe.get('code')
         notice=(
             'cloud_ready' if event=='TASK_STATE' and safe.get('stage')=='FILES_READY' else
+            'cloud_failed' if event=='TASK_STATE' and safe.get('stage') in {'FAILED','AUTH_REQUIRED'} else
             'episodes_missing' if event=='NAMING_REVIEW' and code=='BATCH_EPISODES_MISSING' else
-            'naming_failed' if event=='NAMING_REVIEW' else None
+            'naming_failed' if event=='NAMING_REVIEW' else
+            'naming_done' if event=='NAMING_DONE' else
+            'organize_done' if event=='FILES_PUBLISHED' else None
         )
         if notice:enqueue(store,db,notice,task_id)
+        if event=='WORKER_FAILED' and component in {'rss','server','library'} and code!='NOTIFICATION_WORKER_FAILED':
+            enqueue(store,db,'automation_failed',task_id or f'{component}:{code}:{int(now)//3600}')
 
 
 def known_secrets(store,config=None):
     values=[];binding=store.binding(False)
     media=store.all("SELECT config_encrypted FROM media_servers") if store.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_servers'") else []
     for encrypted in [binding['cookie_encrypted'] if binding else '',store.setting('pending_115_cookie'),
-                      *[store.setting(k) for k in ('alist_connection','alist_credentials','sonarr_credentials','tmdb_credentials','native_alist_password','managed_preview_alist_password',NOTIFICATION_KEY)],
+                      *[store.setting(k) for k in ('alist_connection','alist_credentials','alist_mount_password',
+                                                 'openlist_connection','openlist_credentials','openlist_mount_password',
+                                                 'sonarr_credentials','tmdb_credentials','native_alist_password',
+                                                 'managed_preview_alist_password',NOTIFICATION_KEY)],
                       *[row['config_encrypted'] for row in media]]:
         if not encrypted:continue
         try:text=store.decrypt(encrypted)
@@ -65,7 +73,9 @@ def known_secrets(store,config=None):
             for item in [decoded,*[v for v in decoded.values() if isinstance(v,dict)]]:
                 values.extend(v for k,v in item.items() if k in {'password','token','api_key','cookie','secret','chat_id','url'} and isinstance(v,str))
     values.append(store.setting('setup_token') or '')
-    if config:values.extend(str(getattr(config,k,'') or '') for k in ('setup_token','alist_password','sonarr_api_key'))
+    if config:
+        values.extend(str(getattr(config,k,'') or '') for k in ('setup_token','alist_password','alist_token',
+                                                               'openlist_password','openlist_token','sonarr_api_key'))
     return sorted({v for v in values if len(v)>=6},key=len,reverse=True)
 
 
@@ -96,16 +106,25 @@ class Diagnostics:
         return {'logs':rows,'retention_days':14}
 
     def report(self,include_logs=True):
+        from .catalog_background import metadata_source_status
+
         version=os.environ.get('MIKAN_RUNNING_VERSION','bundled')
         if not re.fullmatch(r'[a-f0-9]{40}|bundled',version):version='bundled'
         statuses={row['state']:row['n'] for row in self.store.all('SELECT state,count(*) n FROM transfers GROUP BY state')
                   if row['state'] in {'NEW','SUBMITTING','SUBMIT_UNKNOWN','CLOUD_DOWNLOADING','WAITING_FILES','FILES_READY','AUTH_REQUIRED','FAILED','CANCELED'}}
+        refs=self.store.one("SELECT last_success,next_due,failures FROM catalog_sync WHERE key='references'") or {}
+        background=bool(getattr(self.config,'catalog_auto_update',False))
+        catalog={'state':('disabled' if not background else 'retrying' if refs.get('failures') else
+                          'ready' if refs.get('last_success') else 'initializing'),
+                 'last_success':refs.get('last_success',0),'next_retry':refs.get('next_due',0) if refs.get('failures') else 0,
+                 'sources':metadata_source_status(self.store,self.config)}
         report={'generated_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'version':version,
                 'system':platform.system(),'python':platform.python_version(),
                 'configured':{'tmdb':bool(self.store.setting('tmdb_credentials')),'115':bool(self.store.binding(False)),
                               'alist_automatic':bool(getattr(self.config,'alist_managed',False)),
                               'sonarr':bool(getattr(self.config,'sonarr_managed',False) or self.store.setting('sonarr_credentials')),
-                              'custom_directory':self.store.setting('cloud_root_name','anime')!='anime'},'transfers':statuses}
+                              'custom_directory':self.store.setting('cloud_root_name','anime')!='anime'},'transfers':statuses,
+                'catalog_mappings':catalog}
         if include_logs:
             report['logs']=[{k:v for k,v in row.items() if k not in {'id','task_id'}} for row in self.logs(limit=30)['logs']]
         return report

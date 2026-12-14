@@ -5,3 +5,7 @@
 *.webp -text
 *.woff -text
 *.woff2 -text
+docs/DEV_HANDOFF.md export-ignore
+seed/* export-ignore
+seed/update-manifest.json -export-ignore
+static/provider-logos/mal-official.svg export-ignore

@@ -1,17 +1,49 @@
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock,patch
 
 from mikan115.errors import AppError,ProviderError
 from mikan115.library import Library
-from mikan115.library_paths import rename_directory
+from mikan115.library_paths import rename_directory,rename_noreplace
 from tests import test_library as library_tests
 from tests.test_workflow import Harness
 from tests.mock_services import COOKIE
+
+
+class NativeRenameTests(unittest.TestCase):
+    def test_missing_libc_wrapper_keeps_parent_descriptor_and_noreplace(self):
+        libc=Mock(renameat2=None)
+        libc.syscall.return_value=0
+        with patch('mikan115.library_paths.os') as platform,patch('mikan115.library_paths.sys.platform','linux'), \
+             patch('ctypes.CDLL',return_value=libc),patch('ctypes.sizeof',return_value=8):
+            platform.name='posix'
+            platform.fsencode.side_effect=os.fsencode
+            for machine,number in [('x86_64',316),('aarch64',276)]:
+                platform.uname.return_value.machine=machine
+                rename_noreplace('part','episode.mkv',directory_fd=12)
+                libc.syscall.assert_called_with(number,12,b'part',12,b'episode.mkv',1)
+            platform.uname.return_value.machine='unknown'
+            with self.assertRaises(AppError) as error:rename_noreplace('part','episode.mkv')
+            self.assertEqual(error.exception.code,'LIBRARY_RENAME_UNSUPPORTED')
+            self.assertEqual(libc.syscall.call_count,2)
+            platform.rename.assert_not_called()
+
+    def test_linux_wrapper_fails_closed_when_filesystem_rejects_noreplace(self):
+        libc=Mock()
+        libc.renameat2.return_value=-1
+        with patch('mikan115.library_paths.os') as platform,patch('mikan115.library_paths.sys.platform','linux'), \
+             patch('ctypes.CDLL',return_value=libc),patch('ctypes.get_errno',return_value=errno.EINVAL):
+            platform.name='posix'
+            platform.fsencode.side_effect=os.fsencode
+            with self.assertRaises(AppError) as error:rename_noreplace('part','episode.mkv')
+            self.assertEqual(error.exception.code,'LIBRARY_RENAME_UNSUPPORTED')
+            libc.renameat2.assert_called_once_with(-100,b'part',-100,b'episode.mkv',1)
+            platform.rename.assert_not_called()
 
 
 class LocalRootMigration(unittest.TestCase):
@@ -56,6 +88,17 @@ class LocalRootMigration(unittest.TestCase):
         fresh=Library(self.store,self.workflow,catalog=self.library.catalog);fresh.migrate_root()
         self.assertEqual(new.stat().st_ino,inode);self.assertIsNone(self.store.setting('library_root_rename'))
         self.assertTrue(all(Path(row['target_path']).is_file() for row in self.store.all('SELECT target_path FROM library_items')))
+
+    def test_cross_device_blocks_without_copy_or_losing_the_original(self):
+        old,new=self.legacy()
+        original=old.stat().st_ino
+        with patch('mikan115.library_paths.rename_directory',side_effect=OSError(errno.EXDEV,'cross device')),self.assertRaises(AppError) as error:
+            self.library.migrate_root()
+        self.assertEqual(error.exception.code,'LIBRARY_CROSS_DEVICE')
+        self.assertFalse(new.exists())
+        self.assertEqual(old.stat().st_ino,original)
+        self.assertEqual(sorted(file.read_bytes() for file in old.rglob('*.mkv')),[b'one',b'tri'])
+        self.assertTrue(self.store.setting('library_root_rename'))
 
     def test_existing_foreign_target_is_not_merged_or_overwritten(self):
         old,new=self.legacy();new.mkdir();(new/'private.txt').write_bytes(b'keep')

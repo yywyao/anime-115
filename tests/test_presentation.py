@@ -10,7 +10,7 @@ from mikan115.store import Store
 
 
 class ArtworkLanguage(unittest.TestCase):
-    def test_only_japanese_portrait_poster_is_selected_for_the_exact_season(self):
+    def test_only_explicit_neutral_portrait_is_selected_for_the_exact_season(self):
         with tempfile.TemporaryDirectory() as temp:
             metadata=Metadata(Store(Path(temp)))
             calls=[]
@@ -20,10 +20,12 @@ class ArtworkLanguage(unittest.TestCase):
                     {'file_path':'/cn.jpg','iso_639_1':'zh','width':680,'height':1020,'vote_average':10},
                     {'file_path':'/wide.jpg','iso_639_1':'ja','width':1920,'height':1080,'vote_average':10},
                     {'file_path':'/japan.jpg','iso_639_1':'ja','width':680,'height':1020},
+                    {'file_path':'/unknown.jpg','width':680,'height':1020,'vote_average':10},
+                    {'file_path':'/neutral.jpg','iso_639_1':None,'width':680,'height':1020},
                 ]}
             metadata.call=call
-            self.assertEqual(metadata.poster('tv','77',2),'https://image.tmdb.org/t/p/w500/japan.jpg')
-            self.assertEqual(calls,[('/tv/77/season/2/images',{'language':'ja'})])
+            self.assertEqual(metadata.poster('tv','77',2),'https://image.tmdb.org/t/p/w500/neutral.jpg')
+            self.assertEqual(calls,[('/tv/77/season/2/images',{'include_image_language':'null'})])
 
     def test_single_season_episode_label_omits_first_season(self):
         self.assertEqual(Metadata.episode_display_title('剧名 第一季',1,3),'剧名 · 第 3 集')
@@ -48,6 +50,7 @@ class LocalizedCatalog(unittest.TestCase):
         self.temp.cleanup()
 
     def test_home_uses_chinese_title_and_season_poster_even_for_old_schedule_cache(self):
+        self.store.set_setting('tmdb_credentials',self.store.encrypt('configured-test-fixture'))
         self.catalog.save_works([self.work])
         item={'id':'one','title':'旧标题','poster_url':'https://image.tmdb.org/t/p/w500/old.jpg'}
         self.store.cache_set('schedule:v2:2026:冬',{'bangumis':[item],'days':[]})
@@ -56,11 +59,27 @@ class LocalizedCatalog(unittest.TestCase):
         self.assertEqual(result['homePoster'],'https://image.tmdb.org/t/p/w500/first.jpg')
 
     def test_sequel_does_not_borrow_first_season_poster_or_lose_its_number(self):
+        cover='https://lain.bgm.tv/pic/cover/l/ab/cd/100.jpg'
+        self.store.cache_set('bangumi:poster:100',cover,60)
         sequel={**self.work,'title_zh_cn':'名侦探光之美少女！','tmdb_season':2,
+                'provider_ids':{'bangumi':'200'},
                 'tmdb_mapping':{**self.work['tmdb_mapping'],'season':2}}
         result=self.catalog.home_presentation(sequel)
         self.assertEqual(result['homeTitle'],'名侦探光之美少女！ · 第 2 季')
-        self.assertEqual(result['homePoster'],self.work['mikan_poster_url'])
+        self.assertEqual(result['homePoster'],'')
+
+    def test_independent_poster_is_preferred_to_a_resource_site_cover(self):
+        self.store.set_setting('tmdb_credentials',self.store.encrypt('configured-test-fixture'))
+        cover='https://lain.bgm.tv/pic/cover/l/ab/cd/200.jpg'
+        self.store.cache_set('bangumi:poster:200',cover,60)
+        sequel={**self.work,'tmdb_season':2,'poster_url':self.work['mikan_poster_url'],
+                'provider_ids':{'bangumi':'200'},
+                'tmdb_mapping':{**self.work['tmdb_mapping'],'season':2}}
+        self.catalog.public_tmdb_data('tv','77')
+        self.catalog._public_season_posters={'77:2':'/season-two.jpg'}
+        result=self.catalog.home_presentation(sequel)
+        self.assertEqual(result['homePoster'],'https://image.tmdb.org/t/p/w500/season-two.jpg')
+        self.assertEqual(result['homePosterFallback'],cover)
 
     def test_detail_accepts_chinese_synopsis_and_suppresses_foreign_one(self):
         wrong={**self.work,'provider_ids':{}}

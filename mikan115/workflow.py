@@ -49,6 +49,84 @@ class Workflow:
         self.worker_id=secrets.token_hex(12)
         self.next_connection_check=0.
         self.layout=None
+        with store.transaction() as db:
+            db.execute('''CREATE TABLE IF NOT EXISTS transfer_destination_defaults (
+                transfer_id TEXT PRIMARY KEY REFERENCES transfers(id) ON DELETE CASCADE,
+                cloud_directory_id TEXT, vps_root_id TEXT)''')
+            migrated=db.execute("SELECT value FROM settings WHERE key='destination_defaults_migrated'").fetchone()
+            if not migrated:
+                cloud_id=store.setting('cloud_default_directory_id','') or None
+                vps_id=store.setting('library_selected_root','') or None
+                old_tasks=[row['id'] for row in db.execute('SELECT id FROM transfers').fetchall()]
+                db.executemany('INSERT OR IGNORE INTO transfer_destination_defaults VALUES(?,?,?)',
+                               [(tid,cloud_id,vps_id) for tid in old_tasks])
+                db.execute("INSERT INTO settings VALUES('destination_defaults_migration_pending',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                           ('1' if old_tasks and vps_id is None else '0',))
+                db.execute("INSERT INTO settings VALUES('destination_defaults_migrated','1') ON CONFLICT(key) DO UPDATE SET value='1'")
+
+    def get_default_directory(self):
+        binding=self.store.binding(False)
+        if not binding:return {'id':None,'name':None,'is_root':True}
+        selected=self.store.setting('cloud_default_directory_id','')
+        if not selected:return {'id':str(binding['root_cid']),'name':binding['root_name'],'is_root':True}
+        row=self.store.one('SELECT id,name FROM cloud_media_roots WHERE id=? AND root_cid=?',
+                           (str(selected),str(binding['root_cid'])))
+        if not row:raise AppError('CLOUD_ROOT_NOT_REGISTERED','默认 115 目录未获管理员批准或已失效',409)
+        return {'id':row['id'],'name':row['name'],'is_root':False}
+
+    def set_default_directory(self,directory_id=None):
+        with self.connection_lock:
+            binding=self.store.binding()
+            if directory_id in (None,'',str(binding['root_cid'])):
+                self.store.set_setting('cloud_default_directory_id','')
+                return self.get_default_directory()
+            cid=Pan115.folder_id(directory_id)
+            approved=self.store.one('SELECT id,name FROM cloud_media_roots WHERE id=? AND root_cid=?',
+                                    (cid,str(binding['root_cid'])))
+            if not approved:raise AppError('CLOUD_ROOT_NOT_REGISTERED','请选择已批准的 115 媒体库目录',409)
+            _,pan=self.scope()
+            target=self.target_directory(pan,binding,cid)
+            if target['path']!=approved['name']:
+                raise AppError('DIRECTORY_SCOPE_CHANGED','115 媒体库目录已变化，请重新批准',409)
+            self.store.set_setting('cloud_default_directory_id',cid)
+            return self.get_default_directory()
+
+    def _destination_snapshot(self,naming):
+        naming=naming or {}
+        binding=self.store.binding()
+        cloud_id=naming.get('cloud_directory_id')
+        if cloud_id in (None,''):
+            cloud_id=self.store.setting('cloud_default_directory_id','') or None
+        if cloud_id:
+            cloud_id=Pan115.folder_id(cloud_id)
+            approved=self.store.one('SELECT id FROM cloud_media_roots WHERE id=? AND root_cid=?',
+                                    (cloud_id,str(binding['root_cid'])))
+            if not approved:raise AppError('CLOUD_ROOT_NOT_REGISTERED','所选 115 目录未获批准或已失效',409)
+            pan=self.pan_factory(self.store.decrypt(binding['cookie_encrypted']))
+            self.target_directory(pan,binding,cloud_id)
+        library=getattr(self,'library',None)
+        explicit_vps=naming.get('vps_root_id')
+        if library is not None:
+            vps_id=library.snapshot_root_id(explicit_vps)
+        else:
+            vps_id=explicit_vps or self.store.setting('library_selected_root') or None
+        return cloud_id,vps_id
+
+    def task_cloud_destination(self,task,binding,pan):
+        """Resolve a task's pinned 115 destination within the owned mount root."""
+        # Older tasks staged under the mount even when a naming rule specified
+        # a publish subfolder. Only the creation snapshot pins staging.
+        defaults=self.store.one('SELECT cloud_directory_id FROM transfer_destination_defaults WHERE transfer_id=?',(task['id'],))
+        selected=defaults['cloud_directory_id'] if defaults else None
+        if not selected:return str(binding['root_cid']),''
+        cid=Pan115.folder_id(selected)
+        approved=self.store.one('SELECT name FROM cloud_media_roots WHERE id=? AND root_cid=?',
+                                (cid,str(binding['root_cid'])))
+        if not approved:raise AppError('CLOUD_ROOT_NOT_REGISTERED','任务的 115 目标目录未获批准或已失效',409)
+        target=self.target_directory(pan,binding,cid)
+        if target['path']!=approved['name']:
+            raise AppError('DIRECTORY_SCOPE_CHANGED','115 目标目录已变化，请重新批准',409)
+        return cid,target['path']
 
     def marker(self,uid):return f'mikan115:{self.store.instance_id}:{uid}'
 
@@ -58,10 +136,14 @@ class Workflow:
         identity=json.loads(self.store.decrypt(self.store.setting('verified_115_identity'))) if self.store.setting('verified_115_identity') else {}
         alist=self.alist.status()
         return {'configured':bool(b or pending),'ready':bool(b and b['ready']),
+                'storage_backend':getattr(self.alist,'backend','alist'),
+                'storage_configured':alist['configured'],'storage_managed':alist['managed'],
                 'account_uid':identity.get('uid') or (b['account_uid'] if b else None),
                 'account_name':identity.get('name') or (b['account_name'] if b else None),
                 'transfer_folder':b['root_name'] if b else None,
                 'directory_name':self.store.setting('cloud_root_name','anime'),
+                'directory_id':b['root_cid'] if b else None,
+                'directory_mode':'existing' if self.store.setting('cloud_root_selection') else 'managed',
                 'cookie_verified':self.cookie_verified(),
                 'cookie_error':self.store.setting('cookie_error') or None,
                 'alist_mount':b['mount_path'] if b else None,
@@ -107,28 +189,103 @@ class Workflow:
             with self.store.transaction() as db:db.execute('UPDATE binding SET ready=0 WHERE id=1')
             return self.connection_status()
 
-    def configure_directory(self,name):
+    def _verified_pan(self):
+        if not self.cookie_verified():raise AppError('COOKIE_VERIFICATION_REQUIRED','请先验证 CK',409)
+        binding=self.store.binding(False)
+        encrypted=self.store.setting('pending_115_cookie') or (binding and binding['cookie_encrypted'])
+        pan=self.pan_factory(self.store.decrypt(encrypted))
+        identity=pan.identity()
+        if binding and identity['uid']!=binding['account_uid']:
+            raise AppError('TASK_ACCOUNT_MISMATCH','115 账号与现有任务不一致',409)
+        return pan,identity
+
+    def browse_directories(self,parent_cid='0'):
+        parent=Pan115.folder_id(parent_cid,allow_root=True)
+        with self.connection_lock:
+            pan,_=self._verified_pan()
+            if parent!='0':pan.directory_info(parent)
+            items=[]
+            seen=set()
+            for row in pan.list_files(parent):
+                if not isinstance(row,dict):raise ProviderError('PAN115_INVALID_FILES','115 文件列表格式异常')
+                if row.get('fid'):continue
+                cid=Pan115.folder_id(row.get('cid'))
+                if cid in seen:raise ProviderError('PAN115_INVALID_FILES','115 返回了重复目录标识')
+                seen.add(cid)
+                name=str(row.get('n') or row.get('name') or '')
+                if not name or any(ord(c)<32 or ord(c)==127 or c in '/\\' for c in name):
+                    raise ProviderError('PAN115_INVALID_FILES','115 返回了无效目录名称')
+                items.append({'id':cid,'name':name})
+            return {'items':items,'parent_id':parent}
+
+    def target_directory(self,pan,binding,directory_id):
+        """Return a verified descendant path relative to the selected cloud root."""
+        cid=Pan115.folder_id(directory_id)
+        info=pan.directory_info(cid)
+        ancestors=info['ancestors']
+        root=str(binding['root_cid'])
+        matches=[index for index,row in enumerate(ancestors) if row['id']==root]
+        if len(matches)!=1:raise AppError('TARGET_OUTSIDE_ROOT','目标目录不属于当前 115 保存目录',409)
+        if ancestors[matches[0]]['name']!=binding['root_name']:
+            raise AppError('FOLDER_SCOPE_MISMATCH','保存目录已变化，请重新选择',409)
+        relative=ancestors[matches[0]+1:]
+        if any(not row['name'] or row['name'] in {'.','..'} or any(c in row['name'] for c in ('/','\\','\0')) for row in relative):
+            raise AppError('UNSAFE_PATH','目标目录路径无效',409)
+        self.alist.safe_path(binding['mount_path'],'/'.join(row['name'] for row in relative))
+        return {'id':cid,'path':'/'.join(row['name'] for row in relative)}
+
+    def configure_directory(self,name='',*,directory_id=None,create=False):
+        selected=None
         name=root_name(name)
+        if type(create) is not bool or (create and directory_id is not None):
+            raise AppError('INVALID_FOLDER','请选择目录或创建目录')
         if self.store.setting('update_maintenance')=='1':raise AppError('UPDATE_IN_PROGRESS','更新中，请稍后再试',503)
         with self.connection_lock:
             if not self.cookie_verified():raise AppError('COOKIE_VERIFICATION_REQUIRED','请先验证 CK',409)
-            try:return self._bind('',self.store.setting('cookie_source','third_party'),'','',directory=name)
+            if directory_id is not None or create:
+                pan,identity=self._verified_pan()
+                prior=self.store.binding(False)
+                if create:
+                    from .cloud_layout import normalized
+                    matches=[row for row in pan.list_files('0') if not row.get('fid') and normalized(str(row.get('n') or row.get('name') or ''))==normalized(name)]
+                    cid=Pan115.folder_id(matches[0].get('cid')) if len(matches)==1 else None
+                    if matches and (not prior or cid!=str(prior['root_cid'])):
+                        raise AppError('DEDICATED_FOLDER_ALREADY_EXISTS','已存在同名目录，请从列表中明确选择',409)
+                    if cid is None:cid=pan.create_folder('0',name)
+                else:cid=Pan115.folder_id(directory_id)
+                info=pan.directory_info(cid)
+                root_name(info['name']);name=info['name']
+                selected={**info,'account_uid':identity['uid']}
+            try:return self._bind('',self.store.setting('cookie_source','third_party'),'','',directory=name,selected_directory=selected)
             except AppError as error:
-                with self.store.transaction() as db:db.execute('UPDATE binding SET ready=0 WHERE id=1')
+                if not selected:
+                    with self.store.transaction() as db:db.execute('UPDATE binding SET ready=0 WHERE id=1')
                 self.store.set_setting('connection_error',error.message);self.store.set_setting('connection_error_code',error.code);raise
 
     def configure_alist(self,body):
         with self.connection_lock:
+            service=getattr(self.alist,'label','AList')
             if self.store.one("SELECT 1 FROM transfers WHERE state IN ('SUBMITTING','SUBMIT_UNKNOWN','CLOUD_DOWNLOADING','WAITING_FILES') LIMIT 1"):
                 if body.get('check') is not True:
-                    raise AppError('ACTIVE_TRANSFERS','转存处理中，请完成后修改 Alist 连接',409)
+                    raise AppError('ACTIVE_TRANSFERS',f'转存处理中，请完成后修改 {service} 连接',409)
             if body.get('check') is True:
-                if set(body)!={'check'}:raise AppError('INVALID_ALIST_SETTINGS','Alist 设置无效')
+                if set(body)!={'check'}:raise AppError('INVALID_ALIST_SETTINGS',f'{service} 设置无效')
                 return self.alist.status(check=True)
+            previous_url=self.alist.status()['url']
             result=self.alist.configure(body)
-            if self.store.binding(False):
-                with self.store.transaction() as db:db.execute('UPDATE binding SET ready=0 WHERE id=1')
-            if self.store.binding(False) or self.store.setting('pending_115_cookie'):
+            binding=self.store.binding(False)
+            pending=self.store.setting('pending_115_cookie')
+            changed=self.alist.base_url!=previous_url and bool(binding or pending)
+            with self.store.transaction() as db:
+                if binding:db.execute('UPDATE binding SET ready=0 WHERE id=1')
+                if changed:
+                    db.executemany('INSERT OR REPLACE INTO settings VALUES(?,?)',[
+                        ('connection_directory_pending','1'),
+                        ('storage_endpoint_pending','1'),
+                        ('connection_error','文件服务地址已更改，请保存转存目录以授权新服务'),
+                        ('connection_error_code','STORAGE_REBIND_REQUIRED'),
+                    ])
+            if (binding or pending) and self.store.setting('connection_directory_pending')!='1':
                 try:self.bind()
                 except AppError:return {**result,'connection':self.connection_status()}
             return {**result,'connection':self.connection_status()}
@@ -139,6 +296,8 @@ class Workflow:
         if not all(isinstance(value,str) for value in (cookie,alist_password,alist_token)):
             raise AppError('INVALID_CONNECTION_FIELDS','连接设置格式不正确')
         with self.connection_lock:
+            if (alist_password or alist_token) and getattr(self.alist,'backend','alist')!='alist':
+                raise AppError('INVALID_CONNECTION_FIELDS','请在文件服务设置中配置 OpenList 凭据')
             try:
                 return self._bind(cookie,cookie_source,alist_password,alist_token)
             except AppError as error:
@@ -147,7 +306,12 @@ class Workflow:
                 self.store.set_setting('connection_error_code',error.code)
                 raise
 
-    def _bind(self,cookie,cookie_source,alist_password,alist_token,*,directory=None):
+    def _bind(self,cookie,cookie_source,alist_password,alist_token,*,directory=None,selected_directory=None):
+        url=self.alist.base_url
+        approved=self.store.setting('storage_binding_url')
+        new_service=self.store.setting('storage_endpoint_pending')=='1' or bool(approved and approved!=url)
+        if new_service and directory is None:
+            raise AppError('STORAGE_REBIND_REQUIRED','文件服务地址已更改，请保存转存目录以授权新服务',409)
         prior,pan,identity,cookie=self._verify_cookie(cookie,cookie_source)
         uid=identity['uid']
         encrypted=self.store.encrypt(cookie)
@@ -156,8 +320,35 @@ class Workflow:
             self.alist.reset_auth_cache()
         self.alist.preflight()
         name=root_name(directory if directory is not None else self.store.setting('cloud_root_name','anime'))
-        mount='/mikan115-'+self.store.instance_id[:8]
-        if prior:
+        saved_selection=self.store.setting('cloud_root_selection')
+        selected=selected_directory or (json.loads(saved_selection) if saved_selection else None)
+        service=hashlib.sha256((getattr(self.alist,'backend','alist')+':'+url).encode()).hexdigest()
+        mount=prior['mount_path'] if prior else '/mikan115-'+self.store.instance_id[:8]
+        known_mount=None
+        if not prior and getattr(self.alist,'backend','alist')=='openlist':
+            suffix=getattr(self.config,'openlist_mount_suffix','')
+            if suffix:
+                if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}',suffix):
+                    raise AppError('INVALID_OPENLIST_MOUNT','OpenList 挂载后缀须为 1–32 个字母、数字、横线或下划线')
+                mount+='-'+suffix
+        if selected:
+            if selected['account_uid']!=uid:raise AppError('TASK_ACCOUNT_MISMATCH','115 账号与所选目录不一致',409)
+            info=pan.directory_info(selected['id'])
+            if selected_directory is None and (info['name']!=selected['name'] or info['parent_id']!=selected['parent_id']):
+                raise ProviderError('FOLDER_SCOPE_MISMATCH','保存目录已变化，请重新选择目录')
+            if directory is not None and name!=root_name(info['name']):
+                raise AppError('EXISTING_FOLDER_RESELECT','已选目录请通过目录列表重新选择',409)
+            root_name(info['name'])
+            cid=info['id'];name=info['name']
+            selected={**info,'account_uid':uid}
+            if prior and str(prior['root_cid'])!=cid:
+                if not new_service:
+                    with self.store.transaction() as db:
+                        db.execute('INSERT OR IGNORE INTO cloud_mounts VALUES(?,?,?,?,?)',
+                                   (service,uid,prior['root_cid'],prior['mount_path'],prior['storage_id']))
+                known_mount=self.store.one('SELECT mount_path,storage_id FROM cloud_mounts WHERE service=? AND account_uid=? AND cid=?',(service,uid,cid))
+                mount=known_mount['mount_path'] if known_mount else '/mikan115-'+self.store.instance_id[:8]+'-'+hashlib.sha256(cid.encode()).hexdigest()[:12]
+        elif prior:
             cid=prior['root_cid']
             if self.layout:
                 prior=self.layout.root(pan,prior,target=name,allow_current=directory is not None);name=prior['root_name']
@@ -168,17 +359,40 @@ class Workflow:
             if matches:raise AppError('DEDICATED_FOLDER_ALREADY_EXISTS','目录名称已被使用，请换一个名称',409)
             cid=pan.create_folder('0',name)
             self.store.set_setting('cloud_root_name',name)
-        with self.store.transaction() as c:
-            c.execute('''INSERT INTO binding VALUES(1,?,?,?,?,?,?,?,0,?)
-                ON CONFLICT(id) DO UPDATE SET account_name=excluded.account_name,
-                cookie_encrypted=excluded.cookie_encrypted,ready=0,updated_at=excluded.updated_at''',
-                (uid,identity['name'],encrypted,cid,name,mount,prior['storage_id'] if prior else 0,time.time()))
-        pan.verify_child('0',cid,name)
-        sid=self.alist.provision(cookie,uid,cid,mount,self.marker(uid),prior['storage_id'] if prior and prior['storage_id'] else None)
+        if not selected:
+            with self.store.transaction() as c:
+                c.execute('''INSERT INTO binding VALUES(1,?,?,?,?,?,?,?,0,?)
+                    ON CONFLICT(id) DO UPDATE SET account_name=excluded.account_name,root_cid=excluded.root_cid,
+                    root_name=excluded.root_name,mount_path=excluded.mount_path,
+                    cookie_encrypted=excluded.cookie_encrypted,ready=0,updated_at=excluded.updated_at''',
+                    (uid,identity['name'],encrypted,cid,name,mount,prior['storage_id'] if prior else 0,time.time()))
+                c.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',('cloud_root_name',name))
+        pan.verify_child(selected['parent_id'] if selected else '0',cid,name)
+        current_id=known_mount['storage_id'] if known_mount else prior['storage_id'] if prior and prior['mount_path']==mount and not new_service else None
+        sid=self.alist.provision(cookie,uid,cid,mount,self.marker(uid),current_id)
         self.alist.list_files(mount)
+        mount_meta=self.alist.mount_metadata_id(mount)
         with self.store.transaction() as c:
-            c.execute('UPDATE binding SET storage_id=?,ready=1,updated_at=? WHERE id=1',(sid,time.time()))
-            c.execute("DELETE FROM settings WHERE key IN ('pending_115_cookie','connection_error','connection_error_code','connection_directory_pending','cookie_error','cookie_error_code')")
+            c.execute('''INSERT INTO binding VALUES(1,?,?,?,?,?,?,?,1,?)
+                ON CONFLICT(id) DO UPDATE SET account_name=excluded.account_name,root_cid=excluded.root_cid,
+                root_name=excluded.root_name,mount_path=excluded.mount_path,cookie_encrypted=excluded.cookie_encrypted,
+                storage_id=excluded.storage_id,ready=1,updated_at=excluded.updated_at''',
+                (uid,identity['name'],encrypted,cid,name,mount,sid,time.time()))
+            if selected and prior and str(prior['root_cid'])!=cid:
+                if new_service and c.execute('SELECT 1 FROM transfers LIMIT 1').fetchone():
+                    raise AppError('STORAGE_REBIND_REQUIRED','请单独确认原存储服务后再更换目录',409)
+                old={k:prior[k] for k in ('root_cid','root_name','mount_path','storage_id','account_uid')}
+                old.update(service=service,selection=json.loads(saved_selection) if saved_selection else None)
+                c.execute("INSERT OR IGNORE INTO settings SELECT 'transfer_root:'||id,? FROM transfers WHERE account_uid=?",
+                          (json.dumps(old),uid))
+                c.execute("INSERT OR IGNORE INTO settings VALUES('original_cloud_root',?)",(str(prior['root_cid']),))
+                c.execute("DELETE FROM settings WHERE key='cloud_default_directory_id'")
+            if selected:c.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',('cloud_root_selection',json.dumps(selected)))
+            if selected:c.execute('INSERT OR REPLACE INTO cloud_mounts VALUES(?,?,?,?,?)',(service,uid,cid,mount,sid))
+            if mount_meta:c.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',(getattr(self.alist,'backend','alist')+'_meta_id',mount_meta))
+            c.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',('cloud_root_name',name))
+            c.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',('storage_binding_url',url))
+            c.execute("DELETE FROM settings WHERE key IN ('pending_115_cookie','connection_error','connection_error_code','connection_directory_pending','storage_endpoint_pending','cookie_error','cookie_error_code')")
             c.execute("INSERT INTO settings VALUES('cloud_directory_version','2') ON CONFLICT(key) DO UPDATE SET value=excluded.value")
         return self.connection_status()
 
@@ -209,19 +423,41 @@ class Workflow:
 
     def scope(self,task=None):
         b=self.store.binding()
+        approved=self.store.setting('storage_binding_url')
+        if approved and approved!=self.alist.base_url:
+            raise AppError('STORAGE_REBIND_REQUIRED','文件服务地址已更改，请保存转存目录以授权新服务',409)
         if task and task['account_uid']!=b['account_uid']:
             raise AppError('TASK_ACCOUNT_MISMATCH','任务所属账号与当前连接不一致',409)
         cookie=self.store.decrypt(b['cookie_encrypted'])
         pan=self.pan_factory(cookie)
-        if self.layout and b['root_name']!=self.store.setting('cloud_root_name','anime'):b=self.layout.root(pan,b)
-        pan.verify_child('0',b['root_cid'],b['root_name'])
+        selected=self.store.setting('cloud_root_selection')
+        selected=json.loads(selected) if selected else None
+        snapshot=self.store.setting('transfer_root:'+task['id']) if task and task.get('id') else None
+        if snapshot:
+            old=json.loads(snapshot)
+            service=hashlib.sha256((getattr(self.alist,'backend','alist')+':'+self.alist.base_url).encode()).hexdigest()
+            if old['account_uid']!=b['account_uid'] or old['service']!=service:
+                raise AppError('STORAGE_REBIND_REQUIRED','原任务的存储服务或账号已变化',409)
+            b={**b,**{k:old[k] for k in ('root_cid','root_name','mount_path','storage_id')}}
+            selected=old['selection']
+        if selected:
+            if selected['id']!=b['root_cid'] or selected['account_uid']!=b['account_uid']:
+                raise AppError('FOLDER_SCOPE_MISMATCH','保存目录身份不一致',409)
+            info=pan.directory_info(b['root_cid'])
+            if info['parent_id']!=selected['parent_id'] or info['name']!=b['root_name']:
+                raise AppError('FOLDER_SCOPE_MISMATCH','保存目录已变化，请重新选择',409)
+            pan.verify_child(selected['parent_id'],b['root_cid'],b['root_name'])
+        else:
+            if not snapshot and self.layout and b['root_name']!=self.store.setting('cloud_root_name','anime'):b=self.layout.root(pan,b)
+            pan.verify_child('0',b['root_cid'],b['root_name'])
         self.alist.assert_scope(b['storage_id'],b['root_cid'],b['mount_path'],self.marker(b['account_uid']),b['account_uid'],cookie)
         if task and task.get('task_cid'):
             layout=self.layout.row(task['id']) if self.layout else None
             if layout and layout['status']=='PUBLISHED':self.layout.scope(task,pan,b,layout)
             else:
-                pan.verify_child(b['root_cid'],task['task_cid'],task['infohash'])
-                expected=self.alist.safe_path(b['mount_path'],task['infohash'])
+                parent_cid,parent_path=self.task_cloud_destination(task,b,pan)
+                pan.verify_child(parent_cid,task['task_cid'],task['infohash'])
+                expected=self.alist.safe_path(b['mount_path'],posixpath.join(parent_path,task['infohash']) if parent_path else task['infohash'])
                 if task['task_path']!=expected:raise AppError('TASK_SCOPE_MISMATCH','任务目录不匹配，已停止操作',409)
         return b,pan
 
@@ -250,6 +486,7 @@ class Workflow:
                 if not old_scope and existing['work_id'] and self.layout:
                     old_scope=work_scope(self.layout.catalog,self.layout.catalog.work(existing['work_id']))
                 if old_scope and old_scope!=naming['scope_key']:raise AppError('RESOURCE_WORK_CONFLICT','相同资源已关联其他作品，请核对作品与季度',409)
+            snapshot=None if existing else self._destination_snapshot(naming)
             with self.store.transaction() as c:
                 maintenance=c.execute("SELECT value FROM settings WHERE key='update_maintenance'").fetchone()
                 if maintenance and maintenance['value']=='1':raise AppError('UPDATE_IN_PROGRESS','更新中，请稍后再试',503)
@@ -281,6 +518,8 @@ class Workflow:
                 tid=row['id'] if row else secrets.token_hex(16)
                 if not row:c.execute('INSERT INTO transfers(id,account_uid,infohash,magnet,title,work_id,state,created_at,updated_at) VALUES(?,?,?,?,?,?,\'NEW\',?,?)',
                     (tid,b['account_uid'],infohash,magnet,str(title or infohash)[:300],str(work_id)[:150],now,now))
+                if not row and snapshot is not None:
+                    c.execute('INSERT INTO transfer_destination_defaults VALUES(?,?,?)',(tid,snapshot[0],snapshot[1]))
                 elif naming and not c.execute('SELECT work_id FROM transfers WHERE id=?',(tid,)).fetchone()['work_id']:
                     c.execute('UPDATE transfers SET work_id=? WHERE id=?',(str(work_id),tid))
                 c.execute('INSERT OR IGNORE INTO transfer_owners VALUES(?,?)',(tid,user['id']))
@@ -308,7 +547,13 @@ class Workflow:
         allowed={'state','task_cid','task_path','alist_task_id','cloud_file_id','progress','error_code','error_message','lease_until','lease_owner','attempts','next_poll_at'}
         if not set(values)<=allowed:raise RuntimeError('Unknown transfer column')
         values['updated_at']=time.time()
-        with self.store.transaction() as c:c.execute('UPDATE transfers SET '+','.join(k+'=?' for k in values)+' WHERE id=?',(*values.values(),tid))
+        with self.store.transaction() as c:
+            updated=c.execute('UPDATE transfers SET '+','.join(k+'=?' for k in values)+' WHERE id=?',(*values.values(),tid))
+            if updated.rowcount and values.get('error_code')=='COOKIE_EXPIRED':
+                c.executemany('INSERT OR REPLACE INTO settings VALUES(?,?)', (
+                    ('cookie_error_code','COOKIE_EXPIRED'),
+                    ('cookie_error','115 CK 已失效，请更新 CK'),
+                ))
         if values.get('error_code'):self.store.log('warning','transfer','TASK_ERROR',tid,code=values['error_code'])
         if values.get('state'):self.store.log('info','transfer','TASK_STATE',tid,stage=values['state'])
 
@@ -320,8 +565,22 @@ class Workflow:
             cloud_post_started=False
             try:
                 b,pan=self.scope(task)
-                cid=pan.ensure_task_folder(b['root_cid'],task['infohash'])
-                path=self.alist.safe_path(b['mount_path'],task['infohash'])
+                parent_cid,parent_path=self.task_cloud_destination(task,b,pan)
+                parent_mount=self.alist.safe_path(b['mount_path'],parent_path)
+                path=self.alist.safe_path(parent_mount,task['infohash'])
+                if task['task_cid']:
+                    cid=task['task_cid']
+                elif self.store.setting('cloud_root_selection') or parent_cid!=str(b['root_cid']):
+                    if any(not row.get('fid') and str(row.get('n') or row.get('name') or '')==task['infohash']
+                           for row in pan.list_files(parent_cid)):
+                        raise AppError('TASK_FOLDER_CONFLICT','所选目录已有同名任务目录，请核对后重试',409)
+                    cid=pan.create_folder(parent_cid,task['infohash'])
+                    # A successful create owns this CID. Journal it even if the
+                    # following read is throttled, then verify it before submission.
+                    self.update(tid,task_cid=cid,task_path=path)
+                    pan.verify_child(parent_cid,cid,task['infohash'])
+                else:
+                    cid=pan.ensure_task_folder(parent_cid,task['infohash'])
                 self.update(tid,task_cid=cid,task_path=path)
                 task.update(task_cid=cid,task_path=path)
                 # Do not resubmit a hash which already exists in a different daily folder.
@@ -330,14 +589,17 @@ class Workflow:
                     self.update(tid,state='CLOUD_DOWNLOADING',progress=float(existing.get('percentDone') or 0),next_poll_at=0)
                     self.store.event(tid,'RECOVERED','已关联专用目录内的同一磁力任务')
                 else:
-                    self.alist.list_files(b['mount_path']) # refresh a newly created child folder
+                    self.alist.list_files(parent_mount) # refresh a newly created child folder
                     cloud_post_started=True
                     upstream_id=self.alist.submit_cloud(path,task['magnet'])
                     self.update(tid,state='CLOUD_DOWNLOADING',alist_task_id=upstream_id,next_poll_at=0)
                     self.store.event(tid,'CLOUD_SUBMITTED','已发送至 115 专用目录，等待云下载完成')
             except AppError as e:
-                state='SUBMIT_UNKNOWN' if e.uncertain and cloud_post_started else ('AUTH_REQUIRED' if e.code=='COOKIE_EXPIRED' else 'FAILED')
-                self.update(tid,state=state,error_code=e.code,error_message=e.message,next_poll_at=time.time()+15)
+                deferred=e.code=='PAN115_RATE_LIMITED' and not cloud_post_started and not e.uncertain
+                state='NEW' if deferred else ('SUBMIT_UNKNOWN' if e.uncertain and cloud_post_started else
+                    ('AUTH_REQUIRED' if e.code=='COOKIE_EXPIRED' else 'FAILED'))
+                delay=max(60,getattr(e,'retry_after',0)) if deferred else 15
+                self.update(tid,state=state,error_code=e.code,error_message=e.message,next_poll_at=time.time()+delay)
                 self.store.event(tid,state,e.message)
             finally:self.update(tid,lease_until=0,lease_owner=None)
 
@@ -367,14 +629,24 @@ class Workflow:
         else:rows=self.store.all('SELECT t.* FROM transfers t JOIN transfer_owners o ON o.transfer_id=t.id WHERE o.user_id=? ORDER BY t.created_at DESC LIMIT 300',(user['id'],))
         return [self.public(x) for x in rows]
 
-    def page(self,user,page,*,ready=False):
+    def page(self,user,page,*,ready=False,mine=False,published=False,work_id=None):
         if not re.fullmatch(r'[0-9]{1,6}',str(page)) or not 1<=int(page):
             raise AppError('INVALID_PAGE','页码无效')
         page=int(page);limit=50
-        owner='' if user['is_admin'] else ' JOIN transfer_owners o ON o.transfer_id=t.id AND o.user_id=?'
-        state=" WHERE t.state='FILES_READY'" if ready else ''
-        args=() if user['is_admin'] else (user['id'],)
-        rows=self.store.all('SELECT t.* FROM transfers t'+owner+state+' ORDER BY t.created_at DESC,t.id DESC LIMIT ? OFFSET ?',
+        all_owners=user['is_admin'] and not mine
+        owner='' if all_owners else ' JOIN transfer_owners o ON o.transfer_id=t.id AND o.user_id=?'
+        clauses=["t.state='FILES_READY'"] if ready or published else []
+        order='t.created_at'
+        if published:
+            clauses.append("EXISTS(SELECT 1 FROM cloud_layouts l WHERE l.transfer_id=t.id AND l.status='PUBLISHED')")
+            order='t.updated_at'
+        args=() if all_owners else (user['id'],)
+        if work_id is not None:
+            if not re.fullmatch(r'[\w:~.-]{1,100}',str(work_id)):raise AppError('WORK_REQUIRED','作品编号无效')
+            clauses.append('t.work_id=?')
+            args+=(work_id,)
+        state=' WHERE '+' AND '.join(clauses) if clauses else ''
+        rows=self.store.all('SELECT t.* FROM transfers t'+owner+state+' ORDER BY '+order+' DESC,t.id DESC LIMIT ? OFFSET ?',
                             (*args,limit+1,(page-1)*limit))
         return {'tasks':[self.public(row) for row in rows[:limit]],'page':page,'has_more':len(rows)>limit}
 

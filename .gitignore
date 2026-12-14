@@ -26,8 +26,10 @@ test-results/
 work-run-*.json
 coverage/
 
-# Public, reproducible catalog snapshot required by the app
-!seed/catalog.sqlite
+# Optional local catalog inputs
+/seed/*
+!/seed/update-manifest.json
+/static/provider-logos/mal-official.svg
 
 # Tooling and editor output
 __pycache__/
@@ -36,7 +38,8 @@ __pycache__/
 *.egg-info/
 .venv/
 venv/
-frontend/node_modules/
+seanime-web/node_modules/
+seanime-web/dist/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
