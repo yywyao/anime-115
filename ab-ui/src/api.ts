@@ -27,6 +27,8 @@ import type {
   TransferResponse,
   UpdateStatus,
   FeedbackReport,
+  FeedbackConfig,
+  FeedbackReportMeta,
   CoverPrefs,
   CoverSelection,
   CoverSearchItem,
@@ -120,6 +122,11 @@ export const api = {
   /** 退出登录：作废服务端会话并清 Cookie */
   async logout() {
     return request(`${API}/auth/logout`, { method: 'POST', body: '{}' })
+  },
+
+  /** 公开会话探测：未登录返回 authenticated=false（HTTP 200） */
+  authSession(): Promise<{ authenticated: boolean; user: string }> {
+    return request(`${API}/auth/session`)
   },
 
   /** 凭原密码修改登录密码；成功后吊销其他设备会话，当前设备保持登录 */
@@ -254,6 +261,42 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     })
+  },
+
+  submitFeedback(payload: {
+    category: string
+    title: string
+    description: string
+    steps?: string
+    expected?: string
+    contact?: string
+    page_url?: string
+    user_agent?: string
+    browser_errors?: string[]
+  }): Promise<FeedbackReport> {
+    return request(`${APP}/feedback/submit`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+
+  feedbackConfig(): Promise<FeedbackConfig> {
+    return request(`${APP}/feedback/config`)
+  },
+
+  saveFeedbackConfig(token: string, clear = false): Promise<FeedbackConfig> {
+    return request(`${APP}/feedback/config`, {
+      method: 'POST',
+      body: JSON.stringify({ token, clear }),
+    })
+  },
+
+  feedbackReports(): Promise<{ items: FeedbackReportMeta[] }> {
+    return request(`${APP}/feedback/reports`)
+  },
+
+  feedbackReport(id: string): Promise<{ id: string; markdown: string; report: any }> {
+    return request(`${APP}/feedback/reports/${encodeURIComponent(id)}`)
   },
 
   discover(): Promise<DiscoverResponse> {

@@ -57,11 +57,9 @@ export default function App() {
 
   useEffect(() => {
     api
-      .status()
-      .then(() => setAuthed(true))
-      .catch((e) => {
-        if (!e?.unauthorized) setAuthed(false)
-      })
+      .authSession()
+      .then((s) => setAuthed(!!s?.authenticated))
+      .catch(() => setAuthed(false))
       .finally(() => setChecking(false))
   }, [])
 

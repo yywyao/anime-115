@@ -445,7 +445,10 @@ export interface NotifyTestResult {
 export interface FeedbackReport {
   ok: boolean
   repo: string
+  report_id?: string
+  saved?: boolean
   generated_at: string
+  category?: string
   title: string
   issue_url: string
   issue_body: string
@@ -453,6 +456,31 @@ export interface FeedbackReport {
   full_json: string
   truncated: boolean
   redacted: boolean
+  submitted?: boolean
+  reason?: string
+  message?: string
+  issue_url_created?: string
+  issue_number?: number | null
+}
+
+export interface FeedbackConfig {
+  repo: string
+  configured: boolean
+  source: string
+  token_hint: string
+  ok?: boolean
+  verified?: boolean
+  message?: string
+}
+
+export interface FeedbackReportMeta {
+  id: string
+  generated_at: string
+  category: string
+  title: string
+  version: string
+  submitted: boolean
+  issue_url: string
 }
 
 export interface UpdateStatus {
@@ -465,6 +493,14 @@ export interface UpdateStatus {
   release_url: string
   published_at: string
   checked_at: number
+  stale?: boolean
+  last_error?: string
+  last_error_at?: number
+  last_error_kind?: string
+  next_retry_at?: number
+  check_ttl?: number
+  changed_files?: number
+  skipped_files?: number
   auto_update: boolean
   helper_installed: boolean
   helper_updated_at: number
