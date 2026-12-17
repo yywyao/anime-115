@@ -361,8 +361,12 @@ export default function MetaPage() {
     api.pushScope(id).catch(() => {})
     api
       .bgmMeta(id)
-      .then((m) => {
+      .then((m: any) => {
         if (!alive) return
+        if (m?.pending) {
+          setPreparing(true)
+          return
+        }
         setMeta(m)
         if (!(m.region && m.region !== 'jp')) {
           api
@@ -399,17 +403,21 @@ export default function MetaPage() {
       try {
         const m = await api.bgmMeta(id)
         if (!alive) return
-        setMeta(m)
-        setPreparing(false)
-        if (!(m.region && m.region !== 'jp')) {
-          api
-            .releases(id)
-            .then((r) => {
-              if (alive) setRel(r)
-            })
-            .catch(() => {})
+        if ((m as any)?.pending) {
+          // 仍在采集：继续按退避节奏等待
+        } else {
+          setMeta(m)
+          setPreparing(false)
+          if (!(m.region && m.region !== 'jp')) {
+            api
+              .releases(id)
+              .then((r) => {
+                if (alive) setRel(r)
+              })
+              .catch(() => {})
+          }
+          return
         }
-        return
       } catch {
         /* 继续等 */
       }
