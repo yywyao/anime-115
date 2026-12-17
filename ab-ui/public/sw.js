@@ -3,7 +3,7 @@
  * 只缓存应用壳（index.html / manifest / 图标 / 带哈希的静态资源），
  * 所有业务接口（登录、状态、元数据、封面代理、任务、订阅……）一律直连网络，绝不缓存。
  */
-const CACHE = 'anime115-shell-v44'
+const CACHE = 'anime115-shell-v45'
 
 const APP_ROOT = new URL('./', self.location.href).pathname // 根作用域 '/'
 const PRECACHE = [
