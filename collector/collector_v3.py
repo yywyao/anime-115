@@ -1745,9 +1745,11 @@ META_KINDS = (
 )
 
 
-def _fetch_meta(db: sqlite3.Connection, bgm: int, ttl: int, now: int) -> int:
+def _fetch_meta(db: sqlite3.Connection, bgm: int, ttl: int, now: int, kinds: tuple[str, ...] | None = None) -> int:
     got = 0
     for kind, tpl in META_KINDS:
+        if kinds is not None and kind not in kinds:
+            continue
         row = meta_row(db, bgm, kind)
         if row and ttl and now - row[1] < ttl:
             continue
@@ -2116,9 +2118,9 @@ def initial_collect(db: sqlite3.Connection, bgm: int, suffix: str, headers: dict
 
 
 def quick_initial(db: sqlite3.Connection, bgm: int, now: int | None = None) -> bool:
-    """快速阶段：只抓 Bangumi 主体/角色/关联/制作人员并导出一版可用 meta。"""
+    """快速阶段：只抓 Bangumi 主体并立刻导出可用 meta（角色/关联留给补齐阶段）。"""
     now = now or int(time.time())
-    _fetch_meta(db, bgm, 0, now)
+    _fetch_meta(db, bgm, 0, now, kinds=("subject",))
     if not meta_row(db, bgm, "subject"):
         return False
     export_one(db, bgm, fetch_summary=False)
@@ -2129,6 +2131,7 @@ def quick_initial(db: sqlite3.Connection, bgm: int, now: int | None = None) -> b
 def enrich_initial(db: sqlite3.Connection, bgm: int, suffix: str, headers: dict, now: int | None = None) -> None:
     """补充阶段：评分、自动映射、TMDB 分季图、蜜柑 RSS，再导出完整 meta。"""
     now = now or int(time.time())
+    _fetch_meta(db, bgm, 0, now, kinds=("characters", "persons", "relations"))
     subject = load_meta_payload(db, bgm, "subject") or {}
     try:
         collect_ratings(db, bgm, suffix, headers, now)

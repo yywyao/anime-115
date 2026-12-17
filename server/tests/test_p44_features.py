@@ -189,6 +189,33 @@ def test_tmdb_url_with_auth_joins_query_correctly(tmp_path, monkeypatch):
     assert mod._tmdb_url_with_auth("https://api.themoviedb.org/3/tv/1", "?api_key=abc").endswith("/tv/1?api_key=abc")
 
 
+def test_quick_initial_exports_subject_before_secondary_meta(tmp_path, monkeypatch):
+    mod = _load_collector(tmp_path, monkeypatch)
+    mod.DB.parent.mkdir(parents=True, exist_ok=True)
+    mod.META_DIR.mkdir(parents=True, exist_ok=True)
+    db = mod.db_rw()
+    mod.bootstrap_mapping(db)
+    calls = []
+
+    def fake_bgm_get(url):
+        calls.append(url)
+        assert url == "/v0/subjects/611077"
+        return {
+            "id": 611077,
+            "name": "名探偵プリキュア！",
+            "name_cn": "名侦探光之美少女！",
+            "date": "2026-02-01",
+            "summary": "",
+            "images": {"large": "https://lain.bgm.tv/pic/cover/l/test.jpg"},
+        }
+
+    monkeypatch.setattr(mod, "bgm_get", fake_bgm_get)
+    assert mod.quick_initial(db, 611077, now=123) is True
+    meta = json.loads((mod.META_DIR / "611077.json").read_text("utf-8"))
+    assert meta["name_cn"] == "名侦探光之美少女！"
+    assert calls == ["/v0/subjects/611077"]
+
+
 def test_collect_ratings_repairs_missing_anilist_media_row(tmp_path, monkeypatch):
     mod = _load_collector(tmp_path, monkeypatch)
     db = mod.db_rw()
@@ -261,7 +288,7 @@ def test_process_requests_quick_exports_meta_and_dedupes(tmp_path, monkeypatch):
     req.write_text(json.dumps({"bgm": 555, "ts": int(time.time())}), "utf-8")
     called = {"enrich": []}
 
-    def fake_fetch_meta(db, bgm, ttl, now):
+    def fake_fetch_meta(db, bgm, ttl, now, kinds=None):
         mod.save_meta(db, bgm, "subject", {"name": "新番", "name_cn": "新番", "summary": "中文简介", "rating": {"score": 8.0}, "images": {}})
         return 1
 
