@@ -46,7 +46,14 @@ function BgmCard({ item, overlay, onOpen }: BgmCardProps) {
   const posterSrcSet = item.poster
     ? [342, 500, 780].map((w) => `${artSrc(item.poster, w)} ${w}w`).join(', ')
     : undefined
-  const backdrop = artSrc(item.backdrop || item.poster, 780)
+  // 横图位只使用横图，不使用竖图裁切填充
+  const backdrop = item.backdrop ? artSrc(item.backdrop, 780) : ''
+  const dateLabel = [year, season ? `${season}番` : ''].filter(Boolean).join(' ')
+  const tags = (item.tags || []).filter((t) => {
+    const s = String(t).trim()
+    if (!s || s === year || s === dateLabel) return false
+    return !/^\d{4}\s*年/.test(s) && !/^\d{4}\s*[-/]/.test(s)
+  })
 
   function open() {
     if (onOpen) onOpen(item)
@@ -151,15 +158,17 @@ function BgmCard({ item, overlay, onOpen }: BgmCardProps) {
               <div className="line-clamp-2 text-pretty text-[14px] font-medium leading-tight text-white">{title}</div>
               {alt && <div className="mt-0.5 line-clamp-1 text-[11px] text-fg-3">{alt}</div>}
               <RatingBadges ratings={item.ratings} score={item.score} center className="mt-1.5" />
-              <div className="mt-1 flex items-center justify-center gap-1.5 text-[11.5px] text-fg-3">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-3 w-3">
-                  <rect x="3" y="5" width="18" height="16" rx="2" />
-                  <path d="M8 3v4M16 3v4M3 10h18" />
-                </svg>
-                <span>{[year, season ? `${season}番` : ''].filter(Boolean).join(' ')}</span>
-              </div>
-              {item.tags && item.tags.length > 0 && (
-                <div className="mt-0.5 line-clamp-1 text-[11px] text-fg-4">{item.tags.slice(0, 3).join(' · ')}</div>
+              {dateLabel && (
+                <div className="mt-1 flex items-center justify-center gap-1.5 text-[11.5px] text-fg-3">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-3 w-3">
+                    <rect x="3" y="5" width="18" height="16" rx="2" />
+                    <path d="M8 3v4M16 3v4M3 10h18" />
+                  </svg>
+                  <span>{dateLabel}</span>
+                </div>
+              )}
+              {tags.length > 0 && (
+                <div className="mt-0.5 line-clamp-1 text-[11px] text-fg-4">{tags.slice(0, 3).join(' · ')}</div>
               )}
             </div>
             <div

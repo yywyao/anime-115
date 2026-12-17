@@ -335,14 +335,18 @@ def test_image_prefs_and_region_filter(monkeypatch, tmp_path):
     assert payload["airing_total"] == 1
 
 
-def test_image_prefs_none_is_strict(monkeypatch, tmp_path):
+def test_image_prefs_same_size_fallback_chain(monkeypatch, tmp_path):
     eng = make_engine(tmp_path, monkeypatch)
     eng.TMDB_PREFS_FILE = tmp_path / "tmdb-prefs.json"
-    eng.TMDB_PREFS_FILE.write_text('{"poster_lang":"none","backdrop_lang":"none"}', "utf-8")
-    assert eng._pick_lang_art({"zh": "/pzh.jpg", "ja": "/pja.jpg", "en": "/pen.jpg"}, "none") is None
+    eng.META_DIR = tmp_path / "meta"
+    eng.META_DIR.mkdir(parents=True, exist_ok=True)
+    # 无语言：无字 → 日文 → 中文；其他语言优先自身，再按 无字 → 日文 → 中文
+    assert eng._pick_lang_art({"zh": "/pzh.jpg", "ja": "/pja.jpg", "en": "/pen.jpg"}, "none") == "/pja.jpg"
     assert eng._pick_lang_art({"": "/p0.jpg", "zh": "/pzh.jpg"}, "none") == "/p0.jpg"
     assert eng._pick_lang_art({"zh": "/pzh.jpg"}, "zh") == "/pzh.jpg"
     assert eng._pick_lang_art({"": "/p0.jpg"}, "en") == "/p0.jpg"
+    assert eng._pick_lang_art({"ja": "/pja.jpg"}, "en") == "/pja.jpg"
+    eng.TMDB_PREFS_FILE.write_text('{"poster_lang":"none","backdrop_lang":"none"}', "utf-8")
     prefs = eng._tmdb_prefs()
     item = {
         "poster_langs": {"zh": "/pzh.jpg", "ja": "/pja.jpg"},
@@ -353,25 +357,51 @@ def test_image_prefs_none_is_strict(monkeypatch, tmp_path):
         "backdrop_anilist": "/anilist-banner.jpg",
     }
     out = eng._apply_image_prefs(item, prefs)
-    assert out["poster"] == "/anilist-cover.jpg" and out["poster_from"] == "anilist"
+    assert out["poster"] == "/pja.jpg" and out["poster_from"] == "tmdb"
     assert out["backdrop"] == "/anilist-banner.jpg" and out["backdrop_from"] == "anilist"
-    no_anilist = {"poster_langs": {"zh": "/pzh.jpg"}, "backdrop_langs": {"zh": "/bzh.jpg"}, "poster": "/fallback.jpg", "backdrop": "/bzh.jpg"}
-    out2 = eng._apply_image_prefs(no_anilist, prefs)
-    assert out2["poster"] == "" and out2["poster_from"] is None
-    assert out2["backdrop"] == "" and out2["backdrop_from"] is None
-    # 缺少无字竖图时使用同作品的无字横图裁切，避免空白，但绝不使用带字语言图
-    backdrop_fallback = {
+    no_tmdb = {"poster_anilist": "/anilist-cover.jpg", "backdrop_anilist": "/anilist-banner.jpg"}
+    out2 = eng._apply_image_prefs(no_tmdb, prefs)
+    assert out2["poster"] == "/anilist-cover.jpg" and out2["poster_from"] == "anilist"
+    assert out2["backdrop"] == "/anilist-banner.jpg" and out2["backdrop_from"] == "anilist"
+    # 没有 TMDB 且没有 AniList：海报回退 BGM；横图不使用竖图裁切
+    fallback = {"poster_bgm": "https://bgm/cover.jpg", "backdrop_langs": {"zh": "/bzh.jpg"}}
+    out3 = eng._apply_image_prefs(fallback, prefs)
+    assert out3["poster"] == "https://bgm/cover.jpg" and out3["poster_from"] == "bgm"
+    # 无字竖图缺失时同类型回退日文，不拿横图充竖图
+    same_type = {
         "poster_langs": {"zh": "/pzh.jpg", "ja": "/pja.jpg"},
         "backdrop_langs": {"": "/b0.jpg", "zh": "/bzh.jpg"},
-        "poster": "/bgm-cover.jpg",
+        "poster_bgm": "https://bgm/cover.jpg",
         "backdrop": "/bzh.jpg",
     }
-    out3 = eng._apply_image_prefs(backdrop_fallback, prefs)
-    assert out3["poster"] == "/b0.jpg" and out3["poster_from"] == "backdrop"
-    assert out3["backdrop"] == "/b0.jpg" and out3["backdrop_from"] == "tmdb"
-    # 有 AniList 竖图时仍优先用 AniList
-    out4 = eng._apply_image_prefs({**backdrop_fallback, "poster_anilist": "/anilist-cover.jpg"}, prefs)
-    assert out4["poster"] == "/anilist-cover.jpg" and out4["poster_from"] == "anilist"
+    out4 = eng._apply_image_prefs(same_type, prefs)
+    assert out4["poster"] == "/pja.jpg" and out4["poster_from"] == "tmdb"
+    assert out4["backdrop"] == "/b0.jpg" and out4["backdrop_from"] == "tmdb"
+    # 首次安装无 Key 且未自定义偏好：默认 BGM 竖封面
+    eng.TMDB_PREFS_FILE.unlink()
+    if eng.TMDB_FILE.exists():
+        eng.TMDB_FILE.unlink()
+    assert eng._apply_image_prefs(same_type, eng._tmdb_prefs())["poster"] == "https://bgm/cover.jpg"
+    # 候选排名与单作品覆盖
+    eng.TMDB_PREFS_FILE.write_text('{"poster_lang":"ja","backdrop_lang":"none"}', "utf-8")
+    ranked = {
+        "bgm": 9,
+        "poster_langs": {"ja": "/ja1.jpg"},
+        "poster_choices": {"ja": ["/ja1.jpg", "/ja2.jpg", "/ja3.jpg"]},
+        "backdrop_langs": {"": "/b1.jpg"},
+        "backdrop_choices": {"": ["/b1.jpg", "/b2.jpg"]},
+    }
+    p2 = dict(eng._tmdb_prefs())
+    assert eng._apply_image_prefs(ranked, p2)["poster"] == "/ja1.jpg"
+    cover = eng.cover_prefs()
+    cover["ranks"]["poster"]["ja"] = 2
+    eng._save_cover_prefs(cover)
+    assert eng._apply_image_prefs(ranked, p2)["poster"] == "/ja2.jpg"
+    cover = eng.cover_prefs()
+    cover["overrides"]["9"] = {"poster": "/ja3.jpg"}
+    eng._save_cover_prefs(cover)
+    assert eng._apply_image_prefs(ranked, p2)["poster"] == "/ja3.jpg"
+    assert eng._apply_image_prefs(ranked, p2)["poster_from"] == "custom"
 
 
 def test_discover_cache_ver6_hit(monkeypatch, tmp_path):

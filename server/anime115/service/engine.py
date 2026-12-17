@@ -2158,6 +2158,15 @@ class Engine:
     TMDB_PREFS_FILE = paths.TMDB_PREFS_FILE
     TMDB_LANGS = ("none", "zh", "ja", "en")
 
+    def _has_tmdb_key(self) -> bool:
+        try:
+            return bool(self.TMDB_FILE.read_text("ascii").strip())
+        except OSError:
+            return False
+
+    def _prefs_customized(self) -> bool:
+        return self.TMDB_PREFS_FILE.is_file()
+
     def _tmdb_prefs(self) -> dict[str, str]:
         out = {"poster_lang": "none", "backdrop_lang": "none"}
         try:
@@ -2176,60 +2185,188 @@ class Engine:
         if not isinstance(mapping, dict):
             return None
         want = "" if pref == "none" else pref
-        # 明确选择「无语言」时只接受 TMDB 无字图，绝不自动换成中日英带字封面
-        order: list[str] = [want] if pref == "none" else [want, "", "zh", "ja", "en"]
-        seen: set[str] = set()
+        if pref == "none":
+            order = ["", "ja", "zh"]
+        else:
+            order = [want] + [x for x in ("", "ja", "zh") if x != want]
         for lang in order:
-            if lang in seen:
-                continue
-            seen.add(lang)
             val = mapping.get(lang)
             if isinstance(val, str) and val:
                 return val
         return None
 
+    @staticmethod
+    def _pick_lang_art_rank(candidates: dict[str, list[str]], pref: str, rank: int = 1) -> str | None:
+        if pref == "none":
+            order = ["", "ja", "zh"]
+        else:
+            want = "" if pref == "none" else pref
+            order = [want] + [x for x in ("", "ja", "zh") if x != want]
+        idx = max(1, min(3, int(rank or 1))) - 1
+        for lang in order:
+            lst = candidates.get(lang) or []
+            if lst:
+                return lst[min(idx, len(lst) - 1)]
+        return None
+
+    def _cover_prefs_file(self) -> Path:
+        return self.META_DIR / "cover-prefs.json"
+
+    @staticmethod
+    def _cover_prefs_default() -> dict[str, Any]:
+        return {
+            "ranks": {
+                "poster": {"none": 1, "zh": 1, "ja": 1, "en": 1},
+                "backdrop": {"none": 1, "zh": 1, "ja": 1, "en": 1},
+            },
+            "overrides": {},
+            "schemes": {},
+            "active_scheme": "",
+        }
+
+    def cover_prefs(self) -> dict[str, Any]:
+        out = self._cover_prefs_default()
+        try:
+            raw = json.loads(self._cover_prefs_file().read_text("utf-8"))
+        except (OSError, ValueError):
+            return out
+        if not isinstance(raw, dict):
+            return out
+        ranks = raw.get("ranks") if isinstance(raw.get("ranks"), dict) else {}
+        for cat in ("poster", "backdrop"):
+            src = ranks.get(cat) if isinstance(ranks.get(cat), dict) else {}
+            for lang in ("none", "zh", "ja", "en"):
+                try:
+                    r = int(src.get(lang, 1))
+                except (TypeError, ValueError):
+                    r = 1
+                out["ranks"][cat][lang] = r if 1 <= r <= 3 else 1
+        overrides = raw.get("overrides") if isinstance(raw.get("overrides"), dict) else {}
+        cleaned: dict[str, dict[str, str]] = {}
+        for bgm, val in overrides.items():
+            if not str(bgm).isdigit() or not isinstance(val, dict):
+                continue
+            rec = {}
+            for cat in ("poster", "backdrop"):
+                p = val.get(cat)
+                if isinstance(p, str) and p and len(p) <= 600 and (p.startswith("/") or p.startswith("http://") or p.startswith("https://")):
+                    rec[cat] = p
+            if rec:
+                cleaned[str(bgm)] = rec
+        out["overrides"] = cleaned
+        schemes = raw.get("schemes") if isinstance(raw.get("schemes"), dict) else {}
+        out["schemes"] = {str(k): v for k, v in schemes.items() if isinstance(v, dict) and len(str(k)) <= 60}
+        out["active_scheme"] = str(raw.get("active_scheme") or "")[:60]
+        return out
+
+    def _save_cover_prefs(self, data: dict[str, Any]) -> None:
+        path = self._cover_prefs_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.parent / ".cover-prefs.tmp"
+        tmp.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+        try:
+            self.DISCOVER_CACHE.unlink()
+        except OSError:
+            pass
+
+    @staticmethod
+    def _candidate_map(item: dict[str, Any], cat: str, images: dict[str, Any] | None = None) -> dict[str, list[str]]:
+        out: dict[str, list[str]] = {}
+        choices = item.get(cat + "_choices")
+        if isinstance(choices, dict):
+            for lang, arr in choices.items():
+                if not isinstance(arr, list):
+                    continue
+                paths: list[str] = []
+                for x in arr:
+                    p = x.get("path") if isinstance(x, dict) else x
+                    if isinstance(p, str) and p and p not in paths:
+                        paths.append(p)
+                    if len(paths) >= 3:
+                        break
+                if paths:
+                    out[str(lang or "")] = paths
+        elif images:
+            lst = images.get(cat) if isinstance(images.get(cat), list) else []
+            for x in lst:
+                if not isinstance(x, dict) or not x.get("path"):
+                    continue
+                lang = str(x.get("lang") or "")
+                bucket = out.setdefault(lang, [])
+                p = str(x["path"])
+                if len(bucket) < 3 and p not in bucket:
+                    bucket.append(p)
+        lang_map = item.get(cat + "_langs")
+        if isinstance(lang_map, dict):
+            for lang, p in lang_map.items():
+                if isinstance(p, str) and p:
+                    bucket = out.setdefault(str(lang or ""), [])
+                    if p not in bucket:
+                        bucket.insert(0, p)
+                        del bucket[3:]
+        if not out and isinstance(item.get(cat), str) and str(item[cat]).startswith("/"):
+            out[""] = [str(item[cat])]
+        return out
+
+    def _resolve_image(
+        self,
+        item: dict[str, Any],
+        cat: str,
+        prefs: dict[str, str],
+        *,
+        images: dict[str, Any] | None = None,
+        bgm_fallback: str = "",
+    ) -> tuple[str, str | None]:
+        """统一图片解析：同类型同尺寸回退，不跨 poster/backdrop 裁切。
+        顺序：单作品覆盖 → TMDB（所选语言 → 无字 → 日文 → 中文，按语言排名取候选）→ AniList 同类型 → BGM（仅海报）→ 占位。
+        首次安装无 TMDB Key 且未自定义偏好时默认优先 BGM。
+        """
+        images = images or {}
+        cover = self.cover_prefs()
+        try:
+            bgm_key = str(int(item.get("bgm") or 0) or "")
+        except (TypeError, ValueError):
+            bgm_key = ""
+        if bgm_key:
+            ov = (cover.get("overrides") or {}).get(bgm_key, {}).get(cat)
+            if isinstance(ov, str) and ov:
+                return ov, "custom"
+        candidates = self._candidate_map(item, cat, images)
+        lang_pref = prefs.get(cat + "_lang", "none")
+        anilist = item.get(cat + "_anilist")
+        if not (isinstance(anilist, str) and anilist):
+            anilist = ""
+        bgm = bgm_fallback
+        if cat == "poster" and not bgm:
+            bgm = item.get("poster_bgm") if isinstance(item.get("poster_bgm"), str) else ""
+        if not bgm and cat == "poster" and isinstance(item.get("subject"), dict):
+            simg = item["subject"].get("images") if isinstance(item["subject"].get("images"), dict) else {}
+            bgm = simg.get("large") or simg.get("medium") or simg.get("common") or ""
+        # 首次安装/升级无 TMDB Key 且未自定义偏好：默认优先 BGM 图片
+        if cat == "poster" and not self._has_tmdb_key() and not self._prefs_customized() and bgm:
+            return str(bgm), "bgm"
+        rank = int(((cover.get("ranks") or {}).get(cat) or {}).get(lang_pref, 1) or 1)
+        p = self._pick_lang_art_rank(candidates, lang_pref, rank)
+        if p:
+            return p, "tmdb"
+        if anilist:
+            return str(anilist), "anilist"
+        if cat == "poster" and bgm:
+            return str(bgm), "bgm"
+        return "", None
+
     def _apply_image_prefs(self, item: dict[str, Any], prefs: dict[str, str] | None = None) -> dict[str, Any]:
-        """按 TMDB 图片语言偏好选择竖图/横图；无语言为严格模式，仅使用无字图，缺失时回退 AniList/无字横图/占位。"""
+        """按统一图片解析器选择竖图/横图（同尺寸回退，不裁切、不跨类型）。"""
         prefs = prefs or self._tmdb_prefs()
         out = dict(item)
-        # 同一作品没有无字竖图时，优先用无字横图裁切填充，避免卡片/海报出现空白占位；不会回退到带字语言图
-        nl_backdrop = (
-            self._pick_lang_art(item.get("backdrop_langs"), "none")
-            or (item.get("backdrop_tl") if isinstance(item.get("backdrop_tl"), str) else "")
-            or item.get("backdrop_anilist")
-            or ""
-        )
-        b = self._pick_lang_art(item.get("backdrop_langs"), prefs["backdrop_lang"])
-        if b:
-            out["backdrop"] = b
-            out["backdrop_from"] = "tmdb"
-        elif prefs["backdrop_lang"] == "none":
-            if nl_backdrop:
-                out["backdrop"] = nl_backdrop
-                out["backdrop_from"] = "tmdb" if self._pick_lang_art(item.get("backdrop_langs"), "none") or item.get("backdrop_tl") else "anilist"
-            else:
-                out["backdrop"] = ""
-                out["backdrop_from"] = None
-        elif not item.get("backdrop") and item.get("backdrop_anilist"):
-            out["backdrop"] = item["backdrop_anilist"]
-            out["backdrop_from"] = "anilist"
-        p = self._pick_lang_art(item.get("poster_langs"), prefs["poster_lang"])
-        if p:
-            out["poster"] = p
-            out["poster_from"] = "tmdb"
-        elif prefs["poster_lang"] == "none":
-            if item.get("poster_anilist"):
-                out["poster"] = item["poster_anilist"]
-                out["poster_from"] = "anilist"
-            elif nl_backdrop:
-                out["poster"] = nl_backdrop
-                out["poster_from"] = "backdrop"
-            else:
-                out["poster"] = ""
-                out["poster_from"] = None
-        elif not item.get("poster") and item.get("poster_anilist"):
-            out["poster"] = item["poster_anilist"]
-            out["poster_from"] = "anilist"
+        poster, pfrom = self._resolve_image(item, "poster", prefs)
+        backdrop, bfrom = self._resolve_image(item, "backdrop", prefs)
+        out["poster"] = poster
+        out["backdrop"] = backdrop
+        out["poster_from"] = pfrom
+        out["backdrop_from"] = bfrom
         return out
 
     async def tmdb_status(self) -> dict[str, Any]:
@@ -2259,6 +2396,143 @@ class Engine:
             pass
         return {"ok": True, "prefs": payload}
 
+    async def cover_candidates(self, bgm: int) -> dict[str, Any]:
+        path = self._meta_path(bgm)
+        if not path.is_file():
+            raise ServiceError("元数据还没准备好")
+        try:
+            data = json.loads(path.read_text("utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ServiceError("元数据读取失败") from exc
+        choices: dict[str, Any] = {}
+        try:
+            idx = json.loads((self.META_DIR / "index.json").read_text("utf-8"))
+            it = (idx.get("items") or {}).get(str(bgm)) or {}
+        except (OSError, ValueError):
+            it = {}
+        images = data.get("images") if isinstance(data.get("images"), dict) else {}
+        for cat in ("poster", "backdrop"):
+            raw_cat = data.get("cover_choices", {}).get(cat) if isinstance(data.get("cover_choices"), dict) else None
+            result: dict[str, list[dict[str, Any]]] = {}
+            if isinstance(raw_cat, dict):
+                for lang, arr in raw_cat.items():
+                    if not isinstance(arr, list):
+                        continue
+                    items = []
+                    for x in arr:
+                        if isinstance(x, dict) and isinstance(x.get("path"), str) and x["path"]:
+                            items.append({k: x.get(k) for k in ("path", "w", "h", "vote", "votes")})
+                        elif isinstance(x, str) and x:
+                            items.append({"path": x, "w": 0, "h": 0, "vote": 0, "votes": 0})
+                    if items:
+                        result[str(lang or "")] = items[:3]
+            if not result:
+                for lang, paths in self._candidate_map(it, cat, images).items():
+                    result[lang] = [{"path": p, "w": 0, "h": 0, "vote": 0, "votes": 0} for p in paths[:3]]
+            choices[cat] = result
+        cover = self.cover_prefs()
+        return {
+            "ok": True,
+            "bgm": bgm,
+            "name": data.get("name_cn") or data.get("name") or str(bgm),
+            "candidates": choices,
+            "override": (cover.get("overrides") or {}).get(str(bgm), {}),
+            "prefs": cover,
+        }
+
+    async def set_cover_ranks(self, ranks: Any) -> dict[str, Any]:
+        if not isinstance(ranks, dict):
+            raise ServiceError("封面排名配置不合法")
+        data = self.cover_prefs()
+        for cat in ("poster", "backdrop"):
+            src = ranks.get(cat)
+            if src is None:
+                continue
+            if not isinstance(src, dict):
+                raise ServiceError("封面排名配置不合法")
+            for lang in ("none", "zh", "ja", "en"):
+                if lang not in src:
+                    continue
+                v = src.get(lang)
+                if isinstance(v, bool) or not isinstance(v, int) or v < 1 or v > 3:
+                    raise ServiceError("候选排名只能是 1-3")
+                data["ranks"][cat][lang] = v
+        self._save_cover_prefs(data)
+        return {"ok": True, "prefs": data}
+
+    async def set_cover_override(self, bgm: int, poster: Any = None, backdrop: Any = None) -> dict[str, Any]:
+        try:
+            bgm = int(bgm)
+        except (TypeError, ValueError) as exc:
+            raise ServiceError("bgm 不合法") from exc
+        if bgm <= 0:
+            raise ServiceError("bgm 不合法")
+        cand = await self.cover_candidates(bgm)
+        valid: dict[str, set[str]] = {
+            cat: {x["path"] for arr in (cand["candidates"].get(cat) or {}).values() for x in arr if x.get("path")}
+            for cat in ("poster", "backdrop")
+        }
+        data = self.cover_prefs()
+        rec = dict((data.get("overrides") or {}).get(str(bgm)) or {})
+        for cat, val in (("poster", poster), ("backdrop", backdrop)):
+            if val is None:
+                continue
+            if val == "":
+                rec.pop(cat, None)
+                continue
+            if not isinstance(val, str) or val not in valid[cat]:
+                raise ServiceError("只能选择该作品的候选图片")
+            rec[cat] = val
+        if rec:
+            data["overrides"][str(bgm)] = rec
+        else:
+            data["overrides"].pop(str(bgm), None)
+        data["active_scheme"] = ""
+        self._save_cover_prefs(data)
+        return {"ok": True, "bgm": bgm, "override": rec, "prefs": data}
+
+    async def save_cover_scheme(self, name: str) -> dict[str, Any]:
+        nm = (name or "").strip()
+        if not nm or len(nm) > 40:
+            raise ServiceError("方案名称需为 1-40 个字")
+        data = self.cover_prefs()
+        data["schemes"][nm] = {
+            "ranks": json.loads(json.dumps(data["ranks"])),
+            "overrides": json.loads(json.dumps(data["overrides"])),
+            "updated_at": int(time.time()),
+        }
+        data["active_scheme"] = nm
+        self._save_cover_prefs(data)
+        return {"ok": True, "name": nm, "prefs": data}
+
+    async def apply_cover_scheme(self, name: str) -> dict[str, Any]:
+        nm = (name or "").strip()
+        data = self.cover_prefs()
+        scheme = data["schemes"].get(nm)
+        if not isinstance(scheme, dict):
+            raise ServiceError("方案不存在")
+        data["ranks"] = json.loads(json.dumps(scheme.get("ranks") or self._cover_prefs_default()["ranks"]))
+        data["overrides"] = json.loads(json.dumps(scheme.get("overrides") or {}))
+        data["active_scheme"] = nm
+        self._save_cover_prefs(data)
+        return {"ok": True, "prefs": data}
+
+    async def delete_cover_scheme(self, name: str) -> dict[str, Any]:
+        nm = (name or "").strip()
+        data = self.cover_prefs()
+        if nm not in data["schemes"]:
+            raise ServiceError("方案不存在")
+        data["schemes"].pop(nm, None)
+        if data.get("active_scheme") == nm:
+            data["active_scheme"] = ""
+        self._save_cover_prefs(data)
+        return {"ok": True, "prefs": data}
+
+    async def reset_cover_prefs(self) -> dict[str, Any]:
+        data = self._cover_prefs_default()
+        self._save_cover_prefs(data)
+        return {"ok": True, "prefs": data}
+
     async def set_tmdb_key(self, value: str) -> dict[str, Any]:
         key = (value or "").strip()
         if not (re.fullmatch(r"[A-Fa-f0-9]{32}", key) or re.fullmatch(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", key)):
@@ -2285,6 +2559,17 @@ class Engine:
         tmp.write_text(key + "\n", encoding="ascii")
         os.chmod(tmp, 0o600)
         os.replace(tmp, self.TMDB_FILE)
+        # 首次填写 Key 且用户尚未自定义偏好：自动默认日文竖封面 + 无字横版
+        if not self._prefs_customized():
+            self.TMDB_PREFS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            p_tmp = self.TMDB_PREFS_FILE.parent / ".tmdb-prefs.tmp"
+            p_tmp.write_text(json.dumps({"poster_lang": "ja", "backdrop_lang": "none"}, ensure_ascii=False), "utf-8")
+            os.chmod(p_tmp, 0o644)
+            os.replace(p_tmp, self.TMDB_PREFS_FILE)
+        try:
+            self.DISCOVER_CACHE.unlink()
+        except OSError:
+            pass
         return {"ok": True}
 
     META_DIR = paths.META_DIR
@@ -2344,32 +2629,30 @@ class Engine:
                     data[k] = it.get(k)
             prefs = self._tmdb_prefs()
             images = data.get("images") if isinstance(data.get("images"), dict) else {}
-            bp = self._pick_lang_art(it.get("poster_langs"), prefs["poster_lang"])
-            bb = self._pick_lang_art(it.get("backdrop_langs"), prefs["backdrop_lang"])
-            # 严格无语言且没有无字竖图时，用无字横图裁切填充竖图位，避免详情/卡片出现空白封面
-            if not bp and prefs["poster_lang"] == "none":
-                blst = images.get("backdrop") if isinstance(images.get("backdrop"), list) else []
-                nl_backdrop = (
-                    self._pick_lang_art(it.get("backdrop_langs"), "none")
-                    or (it.get("backdrop_tl") if isinstance(it.get("backdrop_tl"), str) else "")
-                    or (data.get("backdrop_tl") if isinstance(data.get("backdrop_tl"), str) else "")
-                    or next((x.get("path") for x in blst if isinstance(x, dict) and (x.get("lang") or "") == "" and x.get("path")), "")
-                )
-                if nl_backdrop:
-                    bp = nl_backdrop
-            for key, cat, chosen in (("preferred_poster", "poster", bp), ("preferred_backdrop", "backdrop", bb)):
-                if chosen:
-                    data[key] = chosen
-                elif prefs[cat + "_lang"] == "none":
-                    # 严格无语言：只允许无字 TMDB 图/AniList 兜底；不再回退带字图或 Bangumi 封面
-                    lst = images.get(cat) if isinstance(images.get(cat), list) else []
-                    hit = next((x.get("path") for x in lst if isinstance(x, dict) and (x.get("lang") or "") == "" and x.get("path")), "")
-                    data[key] = hit or (it.get(cat + "_tl") if isinstance(it.get(cat + "_tl"), str) else "") or ""
-                else:
-                    want = prefs[cat + "_lang"]
-                    lst = images.get(cat) if isinstance(images.get(cat), list) else []
-                    hit = next((x.get("path") for x in lst if isinstance(x, dict) and (x.get("lang") or "") == want and x.get("path")), "")
-                    data[key] = hit or it.get(key) or it.get(cat) or ""
+            merged = dict(it)
+            for cat in ("poster", "backdrop"):
+                if not merged.get(cat + "_langs") and isinstance(images.get(cat), list):
+                    lm: dict[str, str] = {}
+                    for x in images.get(cat):
+                        if isinstance(x, dict) and x.get("path"):
+                            lang = str(x.get("lang") or "")
+                            if lang not in lm:
+                                lm[lang] = str(x["path"])
+                    merged[cat + "_langs"] = lm
+            for key in ("poster_anilist", "backdrop_anilist"):
+                if not merged.get(key) and data.get(key):
+                    merged[key] = data.get(key)
+            if data.get("poster_bgm"):
+                merged.setdefault("poster_bgm", data.get("poster_bgm"))
+            if not merged.get("poster_bgm") and isinstance(data.get("subject"), dict):
+                simg = data["subject"].get("images") if isinstance(data["subject"].get("images"), dict) else {}
+                merged["poster_bgm"] = simg.get("large") or simg.get("medium") or simg.get("common") or ""
+            pp, pfrom = self._resolve_image(merged, "poster", prefs)
+            bb, bfrom = self._resolve_image(merged, "backdrop", prefs)
+            data["preferred_poster"] = pp
+            data["preferred_backdrop"] = bb
+            data["preferred_poster_from"] = pfrom
+            data["preferred_backdrop_from"] = bfrom
             if "has_res" in it and "has_res" not in data:
                 data["has_res"] = it.get("has_res")
             if not isinstance(data.get("ratings"), dict) and isinstance(it.get("ratings"), dict):

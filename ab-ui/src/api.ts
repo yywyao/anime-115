@@ -56,35 +56,52 @@ export function artSrc(p?: string | null, width = 342) {
   return posterSrc(p, width)
 }
 
+const inflightGets = new Map<string, Promise<any>>()
+
 async function request<T = any>(path: string, init: RequestInit = {}): Promise<T> {
-  const resp = await fetch(path, {
-    credentials: 'same-origin',
-    headers: {
-      ...(init.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(init.headers || {}),
-    },
-    ...init,
-  })
-  if (resp.status === 401) {
-    const err = new Error('未登录或登录已过期')
-    ;(err as any).unauthorized = true
-    throw err
+  const method = (init.method || 'GET').toUpperCase()
+  const dedupeKey = method === 'GET' && !init.signal && !init.body ? path : ''
+  if (dedupeKey) {
+    const existing = inflightGets.get(dedupeKey)
+    if (existing) return existing as Promise<T>
   }
-  const text = await resp.text()
-  let data: any = null
-  try {
-    data = text ? JSON.parse(text) : null
-  } catch {
-    data = text
+  const task = (async () => {
+    const resp = await fetch(path, {
+      credentials: 'same-origin',
+      headers: {
+        ...(init.body ? { 'Content-Type': 'application/json' } : {}),
+        ...(init.headers || {}),
+      },
+      ...init,
+    })
+    if (resp.status === 401) {
+      const err = new Error('未登录或登录已过期')
+      ;(err as any).unauthorized = true
+      throw err
+    }
+    const text = await resp.text()
+    let data: any = null
+    try {
+      data = text ? JSON.parse(text) : null
+    } catch {
+      data = text
+    }
+    if (!resp.ok) {
+      const detail =
+        data?.detail ||
+        (typeof data === 'string' ? data : '') ||
+        `HTTP ${resp.status}`
+      throw new Error(detail)
+    }
+    return data as T
+  })()
+  if (dedupeKey) {
+    inflightGets.set(dedupeKey, task)
+    task.finally(() => {
+      if (inflightGets.get(dedupeKey) === task) inflightGets.delete(dedupeKey)
+    }).catch(() => {})
   }
-  if (!resp.ok) {
-    const detail =
-      data?.detail ||
-      (typeof data === 'string' ? data : '') ||
-      `HTTP ${resp.status}`
-    throw new Error(detail)
-  }
-  return data as T
+  return task
 }
 
 export const api = {
@@ -146,6 +163,31 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ poster_lang, backdrop_lang }),
     })
+  },
+
+  coverPrefs(): Promise<{ ok: boolean; prefs: any }> {
+    return request(`${APP}/covers/prefs`)
+  },
+  saveCoverRanks(ranks: any): Promise<{ ok: boolean; prefs: any }> {
+    return request(`${APP}/covers/ranks`, { method: 'POST', body: JSON.stringify({ ranks }) })
+  },
+  coverCandidates(bgm: number): Promise<any> {
+    return request(`${APP}/covers/candidates/${bgm}`)
+  },
+  setCoverOverride(bgm: number, patch: { poster?: string; backdrop?: string }): Promise<any> {
+    return request(`${APP}/covers/override`, { method: 'POST', body: JSON.stringify({ bgm, ...patch }) })
+  },
+  saveCoverScheme(name: string): Promise<any> {
+    return request(`${APP}/covers/schemes/save`, { method: 'POST', body: JSON.stringify({ name }) })
+  },
+  applyCoverScheme(name: string): Promise<any> {
+    return request(`${APP}/covers/schemes/apply`, { method: 'POST', body: JSON.stringify({ name }) })
+  },
+  deleteCoverScheme(name: string): Promise<any> {
+    return request(`${APP}/covers/schemes/delete`, { method: 'POST', body: JSON.stringify({ name }) })
+  },
+  resetCoverPrefs(): Promise<any> {
+    return request(`${APP}/covers/reset`, { method: 'POST', body: '{}' })
   },
 
   saveTmdb(key: string) {

@@ -333,6 +333,58 @@ def build_router(engine) -> APIRouter:
         except ServiceError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @router.get("/covers/prefs")
+    async def covers_prefs_get() -> dict[str, Any]:
+        return {"ok": True, "prefs": engine.cover_prefs()}
+
+    @router.post("/covers/ranks")
+    async def covers_ranks_set(body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await engine.set_cover_ranks(body.get("ranks"))
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/covers/candidates/{bgm}")
+    async def covers_candidates(bgm: int) -> dict[str, Any]:
+        try:
+            return await engine.cover_candidates(bgm)
+        except ServiceError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/covers/override")
+    async def covers_override(body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await engine.set_cover_override(
+                body.get("bgm"), poster=body.get("poster"), backdrop=body.get("backdrop")
+            )
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/covers/schemes/save")
+    async def covers_scheme_save(body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await engine.save_cover_scheme(str(body.get("name") or ""))
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/covers/schemes/apply")
+    async def covers_scheme_apply(body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await engine.apply_cover_scheme(str(body.get("name") or ""))
+        except ServiceError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/covers/schemes/delete")
+    async def covers_scheme_delete(body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await engine.delete_cover_scheme(str(body.get("name") or ""))
+        except ServiceError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/covers/reset")
+    async def covers_reset() -> dict[str, Any]:
+        return await engine.reset_cover_prefs()
+
     @router.get("/collector")
     async def collector() -> dict[str, Any]:
         return await engine.collector_status()

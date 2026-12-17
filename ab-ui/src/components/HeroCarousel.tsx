@@ -9,8 +9,9 @@ import MetaLine from './MetaLine'
 import TitleLogo from './TitleLogo'
 
 const AUTOPLAY_MS = 10000
-const desktopArtOf = (it: DiscoverItem) => it.backdrop_tl || it.backdrop || it.poster || it.poster_tl || ''
-const mobileArtOf = (it: DiscoverItem) => it.poster_tl || it.backdrop_tl || it.poster || it.backdrop || ''
+// 横图/竖图各用同尺寸图片，不跨类型裁切回退
+const desktopArtOf = (it: DiscoverItem) => it.backdrop || ''
+const mobileArtOf = (it: DiscoverItem) => it.poster || ''
 
 const MASK_BOTTOM =
   'linear-gradient(to bottom, #000 0%, #000 50%, rgba(0,0,0,0.55) 76%, transparent 100%)'
@@ -220,7 +221,15 @@ export default function HeroCarousel({ items, compact = false, className = '', o
               </div>
 
               <div className="anim-hero-text max-w-xl">
-                {cur.summary && <p className="mt-3 line-clamp-2 text-[13px] leading-6 text-white/75">{cur.summary}</p>}
+                {cur.summary && (
+                  <div
+                    className="no-scrollbar mt-3 max-h-[72px] overflow-y-auto overscroll-contain pr-1 text-left text-[13px] leading-6 text-white/75"
+                    tabIndex={0}
+                    aria-label="作品简介，可滚动查看"
+                  >
+                    <p>{cur.summary}</p>
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -329,9 +338,14 @@ export default function HeroCarousel({ items, compact = false, className = '', o
           )}
 
           {cur.summary && (
-            <p className="anim-hero-text mt-2 line-clamp-2 max-w-[34rem] text-[12.5px] leading-5 text-white/75">
-              {cur.summary}
-            </p>
+            <div
+              className="anim-hero-text no-scrollbar mt-2 max-h-[68px] w-full max-w-[34rem] overflow-y-auto overscroll-contain px-1 text-[12.5px] leading-5 text-white/75"
+              tabIndex={0}
+              onClick={(e) => e.stopPropagation()}
+              aria-label="作品简介，可滚动查看"
+            >
+              <p>{cur.summary}</p>
+            </div>
           )}
         </div>
 

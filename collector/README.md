@@ -4,14 +4,15 @@
 
 ## 图片精选规则
 
-- 每个语言桶独立精选，互不跨语言覆盖；最终导出 `poster_langs` / `backdrop_langs` 的四套语言结果：
+- 每个语言桶独立精选，互不跨语言覆盖；最终导出 `poster_langs` / `backdrop_langs` 与 `poster_choices` / `backdrop_choices`（每语言前 3 张候选），详情 JSON 含完整 `cover_choices` 与全部候选 `images`：
   1. 方向/宽高比：竖图优先 portrait，横图优先 landscape；
   2. TMDB 票数 `vote_count` 降序；
   3. 分辨率面积 `width*height` 降序；
   4. 平均分 `vote_average` 降序；
   5. 路径升序稳定兜底。
 - 支持旧采集库无损导入（映射、元数据、图片候选、简介缓存与旧 `meta`），图片请求仅合并新候选，缺失语言不删除旧路径；升级前可用独立 staging 目录 `rebuild` 全量重导出，校验通过后再切换。
-- 无 TMDB Key 时不会清空已有语言图片；用户后续在设置页填入 Key 后，下一轮 `run` 会自动分批补抓并重新精选。
+- 无 TMDB Key 时不会清空已有语言图片；用户后续在设置页填入 Key 后，下一轮 `run` 会自动分批补抓并重新精选；缺少 TMDB 图的作品自动补 AniList 海报/横幅，仍缺失时前端海报兜底 BGM 封面。
+- 运维补齐命令：`python3 collector_v3.py catchup --seconds 600`（批量检查中文简介、刷新图片并按需补 AniList 图）；`reindex` 可仅重导出索引。
 
 ## 历史自动能力
 

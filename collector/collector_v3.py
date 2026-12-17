@@ -990,6 +990,17 @@ def export_one(db: sqlite3.Connection, bgm: int, *, fetch_summary: bool | None =
     logos = _pick_logos(db, targets)
     if logos:
         images["logo"] = logos
+    cover_choices: dict[str, dict[str, list[dict]]] = {"poster": {}, "backdrop": {}}
+    for cat in ("poster", "backdrop"):
+        for x in sorted(
+            images.get(cat) or [],
+            key=lambda r: _art_key(cat, (r.get("lang", ""), r.get("path", ""), r.get("w", 0),
+                                        r.get("h", 0), r.get("vote", 0), r.get("votes", 0))),
+        ):
+            lang = x.get("lang") or ""
+            bucket = cover_choices[cat].setdefault(lang, [])
+            if len(bucket) < 3:
+                bucket.append({k: x.get(k) for k in ("path", "w", "h", "vote", "votes", "scope")})
     amedia = _anilist_media_row(db, bgm)
     suffix, headers = tmdb_auth()
     if fetch_summary is None:
@@ -1017,6 +1028,7 @@ def export_one(db: sqlite3.Connection, bgm: int, *, fetch_summary: bool | None =
         "tmdb": targets,
         "mikan": mikan_ids(db, bgm),
         "images": images,
+        "cover_choices": cover_choices,
         "genres": genres_for(db, subject, targets),
         "ratings": ratings_payload(db, bgm, subject),
         "anilist_id": amedia.get("anilist_id"),
@@ -1134,6 +1146,11 @@ def backfill_summaries(db: sqlite3.Connection, suffix: str, headers: dict, *, li
     except (OSError, ValueError):
         pass
     try:
+        for (v,) in db.execute("SELECT bgm FROM scope ORDER BY bgm").fetchall():
+            add(v)
+    except sqlite3.OperationalError:
+        pass
+    try:
         airing_ids = [int(r[0]) for r in db.execute("SELECT bgm FROM airing ORDER BY weekday, bgm").fetchall()]
     except sqlite3.OperationalError:
         airing_ids = []
@@ -1143,7 +1160,7 @@ def backfill_summaries(db: sqlite3.Connection, suffix: str, headers: dict, *, li
         files = sorted(META_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
     except OSError:
         files = []
-    for p in files[:300]:
+    for p in files:
         if p.stem.isdigit():
             add(int(p.stem))
     changed = 0
@@ -1176,8 +1193,34 @@ def backfill_summaries(db: sqlite3.Connection, suffix: str, headers: dict, *, li
     return changed
 
 
+def _art_backfill_one(bgm: int, suffix: str, headers: dict, now: int) -> bool:
+    try:
+        conn = db_rw()
+    except Exception:  # noqa: BLE001
+        return False
+    try:
+        row = conn.execute("SELECT checked_at FROM art_checks WHERE bgm=?", (bgm,)).fetchone()
+        if row and now - int(row[0] or 0) < IMG_TTL_AIRING:
+            return False
+        targets = tmdb_targets(conn, bgm)
+        if targets:
+            tmdb_images(conn, bgm, targets, suffix, headers)
+            export_one(conn, bgm, fetch_summary=False)
+        with conn:
+            conn.execute("INSERT OR REPLACE INTO art_checks(bgm,checked_at) VALUES(?,?)", (bgm, now))
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print("art backfill %s failed: %s" % (bgm, type(exc).__name__), flush=True)
+        return False
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def art_backfill(db: sqlite3.Connection, suffix: str, headers: dict, *, limit: int = 20,
-                 deadline: float | None = None) -> int:
+                 deadline: float | None = None, workers: int = 1) -> int:
     """有 TMDB Key 时按 scope 分批刷新图片（合并写入，缺少语言保留旧路径）；无 Key 直接跳过。"""
     if not (suffix or headers):
         return 0
@@ -1187,23 +1230,216 @@ def art_backfill(db: sqlite3.Connection, suffix: str, headers: dict, *, limit: i
         ids = [int(r[0]) for r in db.execute("SELECT bgm FROM scope ORDER BY bgm").fetchall()]
     except sqlite3.OperationalError:
         return 0
+    if workers > 1 and limit > 0:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        try:
+            checked = {int(b): int(ts or 0) for b, ts in db.execute("SELECT bgm, checked_at FROM art_checks").fetchall()}
+        except sqlite3.OperationalError:
+            checked = {}
+        todo = [b for b in ids if not (checked.get(b) and now - checked[b] < IMG_TTL_AIRING)][:limit]
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, 6))) as ex:
+            futs = [ex.submit(_art_backfill_one, b, suffix, headers, now) for b in todo]
+            for f in as_completed(futs):
+                if deadline is not None and time.monotonic() > deadline:
+                    break
+                if f.result():
+                    processed += 1
+        return processed
     for bgm in ids:
         if processed >= limit or (deadline is not None and time.monotonic() > deadline):
             break
-        try:
-            row = db.execute("SELECT checked_at FROM art_checks WHERE bgm=?", (bgm,)).fetchone()
-            if row and now - int(row[0] or 0) < IMG_TTL_AIRING:
-                continue
-            targets = tmdb_targets(db, bgm)
-            if targets:
-                tmdb_images(db, bgm, targets, suffix, headers)
-                export_one(db, bgm, fetch_summary=False)
-            with db:
-                db.execute("INSERT OR REPLACE INTO art_checks(bgm,checked_at) VALUES(?,?)", (bgm, now))
+        if _art_backfill_one(bgm, suffix, headers, now):
             processed += 1
-        except Exception as exc:  # noqa: BLE001
-            print("art backfill %s failed: %s" % (bgm, type(exc).__name__), flush=True)
     return processed
+
+
+def _art_fill_missing_one(bgm: int, suffix: str, headers: dict) -> bool:
+    try:
+        conn = db_rw()
+    except Exception:  # noqa: BLE001
+        return False
+    try:
+        targets = tmdb_targets(conn, bgm)
+        if targets and (suffix or headers):
+            tmdb_images(conn, bgm, targets, suffix, headers)
+        export_one(conn, bgm, fetch_summary=False)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print("art fill %s failed: %s" % (bgm, type(exc).__name__), flush=True)
+        return False
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def art_fill_missing(db: sqlite3.Connection, suffix: str, headers: dict, *, limit: int = 200,
+                     deadline: float | None = None, workers: int = 4) -> int:
+    """只补齐缺失 poster/backdrop 的作品，避免全量重复刷新阻塞首次补齐。"""
+    try:
+        ids = [int(r[0]) for r in db.execute("SELECT bgm FROM scope ORDER BY bgm").fetchall()]
+    except sqlite3.OperationalError:
+        return 0
+    missing: list[int] = []
+    for bgm in ids:
+        if len(missing) >= limit:
+            break
+        try:
+            payload = json.loads((META_DIR / ("%d.json" % bgm)).read_text("utf-8"))
+        except (OSError, ValueError):
+            continue
+        imgs = payload.get("images") if isinstance(payload.get("images"), dict) else {}
+        has_p = bool(imgs.get("poster")) or bool(payload.get("poster_anilist"))
+        has_b = bool(imgs.get("backdrop")) or bool(payload.get("backdrop_anilist"))
+        if not has_p or not has_b:
+            missing.append(bgm)
+    if not missing:
+        return 0
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    done = 0
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, 6))) as ex:
+        futs = [ex.submit(_art_fill_missing_one, b, suffix, headers) for b in missing]
+        for f in as_completed(futs):
+            if deadline is not None and time.monotonic() > deadline:
+                break
+            if f.result():
+                done += 1
+    return done
+
+
+def _summary_fill_one(bgm: int, suffix: str, headers: dict, now: int) -> tuple[int, int]:
+    try:
+        conn = db_rw()
+    except Exception:  # noqa: BLE001
+        return 0, 0
+    try:
+        row = conn.execute("SELECT checked_at FROM summary_checks WHERE bgm=?", (bgm,)).fetchone()
+        if row and now - int(row[0] or 0) < 30 * 86400:
+            return 0, 0
+        payload = json.loads((META_DIR / ("%d.json" % bgm)).read_text("utf-8"))
+        subject = payload.get("subject") or {}
+        if payload.get("summary_zh") or not _summary_needs_zh(subject):
+            return 0, 0
+        targets = tmdb_targets(conn, bgm)
+        zh = tmdb_overview_zh(conn, targets, suffix, headers) if targets else ""
+        with conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO summary_checks(bgm,checked_at,result) VALUES(?,?,?)",
+                (bgm, now, "zh" if zh else "none"),
+            )
+        if zh:
+            export_one(conn, bgm)
+            return 1, 1
+        return 0, 1
+    except Exception:  # noqa: BLE001
+        return 0, 0
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def summaries_fill_missing(db: sqlite3.Connection, suffix: str, headers: dict, *, limit: int = 200,
+                           deadline: float | None = None, workers: int = 6) -> tuple[int, int]:
+    """并行为尚需中文简介且未检查的作品调用 TMDB zh-CN，直到补齐队列为空。"""
+    if not (suffix or headers):
+        return 0, 0
+    now = int(time.time())
+    try:
+        ids = [int(r[0]) for r in db.execute("SELECT bgm FROM scope ORDER BY bgm").fetchall()]
+        checked = {int(b): int(ts or 0) for b, ts in db.execute("SELECT bgm, checked_at FROM summary_checks").fetchall()}
+        zh_done = {int(b) for (b,) in db.execute("SELECT bgm FROM summary_cache WHERE summary_zh != ''").fetchall()}
+    except sqlite3.OperationalError:
+        return 0, 0
+    queue: list[int] = []
+    for bgm in ids:
+        if len(queue) >= limit:
+            break
+        if bgm in zh_done or (checked.get(bgm) and now - checked[bgm] < 30 * 86400):
+            continue
+        try:
+            payload = json.loads((META_DIR / ("%d.json" % bgm)).read_text("utf-8"))
+        except (OSError, ValueError):
+            continue
+        if payload.get("summary_zh"):
+            continue
+        if _summary_needs_zh(payload.get("subject") or {}):
+            queue.append(bgm)
+    if not queue:
+        return 0, 0
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    changed = checked_n = 0
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, 8))) as ex:
+        futs = [ex.submit(_summary_fill_one, b, suffix, headers, now) for b in queue]
+        for f in as_completed(futs):
+            if deadline is not None and time.monotonic() > deadline:
+                break
+            c, k = f.result()
+            changed += c
+            checked_n += k
+    return changed, checked_n
+
+
+def anilist_backfill(db: sqlite3.Connection, *, limit: int = 40, deadline: float | None = None) -> int:
+    """为缺少 TMDB 海报/横图且尚无 AniList 媒体的作品补齐 AniList 同类型图片。"""
+    done = 0
+    try:
+        ids = [int(r[0]) for r in db.execute("SELECT bgm FROM scope ORDER BY bgm").fetchall()]
+    except sqlite3.OperationalError:
+        return 0
+    for bgm in ids:
+        if done >= limit or (deadline is not None and time.monotonic() > deadline):
+            break
+        if _anilist_media_row(db, bgm).get("anilist_id"):
+            continue
+        try:
+            payload = json.loads((META_DIR / ("%d.json" % bgm)).read_text("utf-8"))
+        except (OSError, ValueError):
+            continue
+        imgs = payload.get("images") if isinstance(payload.get("images"), dict) else {}
+        if imgs.get("poster") and imgs.get("backdrop"):
+            continue
+        subject = payload.get("subject") or {}
+        title = subject.get("name") or subject.get("name_cn") or ""
+        if not title:
+            continue
+        try:
+            year = int((subject.get("date") or "0")[:4])
+        except (TypeError, ValueError):
+            year = 0
+        try:
+            media = _anilist_search(title, year)
+            if media and media.get("id"):
+                _save_anilist_media(db, bgm, media, int(time.time()))
+                export_one(db, bgm, fetch_summary=False)
+                done += 1
+        except Exception as exc:  # noqa: BLE001
+            print("anilist backfill %s failed: %s" % (bgm, type(exc).__name__), flush=True)
+    return done
+
+
+def catchup(seconds: int = 600) -> None:
+    """一次性补齐（运维命令）：简介检查 + 图片刷新 + AniList 图片兜底直到全部检查完或无进展。"""
+    db = db_rw()
+    bootstrap_mapping(db)
+    ensure_legacy_import(db)
+    load_scope(db)
+    suffix, headers = tmdb_auth()
+    deadline = time.monotonic() + max(30, seconds)
+    while time.monotonic() < deadline:
+        art_done = art_fill_missing(db, suffix, headers, limit=200, deadline=deadline, workers=4) if (suffix or headers) else 0
+        summary_done, summary_checked = summaries_fill_missing(db, suffix, headers, limit=400, deadline=deadline, workers=6)
+        anilist_done = 0
+        if time.monotonic() < deadline:
+            anilist_done = anilist_backfill(db, limit=40, deadline=deadline)
+        print("catchup summary_changed=%d checked=%d art=%d anilist=%d" % (
+            summary_done, summary_checked, art_done, anilist_done), flush=True)
+        if art_done == 0 and summary_done == 0 and summary_checked == 0 and anilist_done == 0:
+            break
+    export_index(db)
+    print("catchup done", flush=True)
 
 
 def _pick_art(db: sqlite3.Connection, targets: list[dict]) -> tuple[str | None, str | None, str | None, str | None]:
@@ -1286,6 +1522,7 @@ def export_index(db: sqlite3.Connection) -> None:
         targets = tmdb_targets(db, bgm)
         poster, backdrop, poster_tl, backdrop_tl = _pick_art(db, targets)
         lang_maps: dict[str, dict[str, str]] = {"poster": {}, "backdrop": {}}
+        lang_choices: dict[str, dict[str, list[str]]] = {"poster": {}, "backdrop": {}}
         for t in targets:
             scope = "%s/%d" % (t["kind"], t["id"])
             if t.get("season") is not None and int(t["season"]) >= 0:
@@ -1299,12 +1536,17 @@ def export_index(db: sqlite3.Connection) -> None:
                     ).fetchall()
                 except sqlite3.OperationalError:
                     rows = []
-                # 每种语言按无字优先/方向/票数/尺寸精选最佳图，避免 SQL 任意行序
+                # 每种语言按方向/票数/尺寸精选前 3 张作为候选；默认第 1 张
                 for row in sorted(rows, key=lambda r: _art_key(cat, r)):
                     lang = row[0] or ""
                     path = row[1]
-                    if path and lang not in lang_maps[cat]:
+                    if not path:
+                        continue
+                    if lang not in lang_maps[cat]:
                         lang_maps[cat][lang] = path
+                    bucket = lang_choices[cat].setdefault(lang, [])
+                    if len(bucket) < 3 and path not in bucket:
+                        bucket.append(path)
         simg = subject.get("images") or {}
         bgm_cover = simg.get("large") or simg.get("medium") or simg.get("common") or None
         if not (isinstance(bgm_cover, str) and bgm_cover.startswith("http")):
@@ -1344,6 +1586,8 @@ def export_index(db: sqlite3.Connection) -> None:
             "poster_anilist": al_cover,
             "poster_langs": lang_maps["poster"],
             "backdrop_langs": lang_maps["backdrop"],
+            "poster_choices": lang_choices["poster"],
+            "backdrop_choices": lang_choices["backdrop"],
             "poster_tl": poster_tl,
             "backdrop": backdrop or al_banner,
             "backdrop_from": "tmdb" if backdrop else ("anilist" if al_banner else None),
@@ -2093,7 +2337,7 @@ def status() -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["run", "once", "status", "export", "reindex", "reart", "ratings", "seed", "calendar", "logos", "grouprank", "rebuild"])
+    ap.add_argument("cmd", choices=["run", "once", "status", "export", "reindex", "reart", "ratings", "seed", "calendar", "logos", "grouprank", "rebuild", "catchup"])
     ap.add_argument("--seconds", type=int, default=300)
     ap.add_argument("--wait-lock", type=int, default=0)
     ap.add_argument("--bgm", type=int)
@@ -2103,6 +2347,9 @@ def main() -> None:
     args = ap.parse_args()
     if args.cmd == "status":
         status()
+        return
+    if args.cmd == "catchup":
+        catchup(args.seconds)
         return
     if args.cmd == "seed":
         db = db_rw()

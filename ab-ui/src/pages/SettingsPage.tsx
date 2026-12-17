@@ -4,6 +4,7 @@ import { useToast } from '../App'
 import BangumiCard from '../components/BangumiCard'
 import SystemUpdateCard from '../components/SystemUpdateCard'
 import FeedbackCard from '../components/FeedbackCard'
+import CoverManagerCard from '../components/CoverManagerCard'
 import type { NotifyStatus, PluginStatus } from '../types'
 
 function StepList({ status }: { status: PluginStatus }) {
@@ -428,10 +429,12 @@ export default function SettingsPage() {
             </button>
           </div>
           <p className="mt-2 text-[11.5px] leading-5 text-fg-3">
-            竖封面用于卡片与海报，横图用于详情页顶部与悬浮预览；选择「无语言」时严格只使用无字图，找不到时回退 AniList 横竖图或占位图，不会自动换成中日英带字封面；选择中文/日语/English 时优先对应语言图，不存在时回退无语言图。
+            竖封面用于卡片与海报，横图用于详情页顶部与悬浮预览。无语言顺序：无字图 → 日文 → 中文；其他语言缺失后按无字 → 日文 → 中文补齐；同类型同尺寸回退，不裁切。没有 TMDB 图时依次使用 AniList 同类型图与 BGM 封面（横图无同尺寸时用中性占位）。
           </p>
         </div>
       </section>
+
+      <CoverManagerCard />
 
       {/* Telegram 通知 */}
       <section className="card mb-4">

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Link } from 'react-router-dom'
-import { api, posterSrc } from '../api'
+import { api, artSrc, posterSrc } from '../api'
 import { useToast } from '../App'
 import type { BgmMeta, ReleaseItem, ReleasesResponse, SuggestResponse } from '../types'
 import MarqueeText from './MarqueeText'
@@ -199,36 +199,14 @@ export default function ReleaseSheet({
     return [...rows].sort((a, b) => Number(isRec(b)) - Number(isRec(a)))
   }, [base, effEpisode, suggest])
 
-  const strictPoster = (meta?.poster_lang || 'none') === 'none'
-  const strictBackdrop = (meta?.backdrop_lang || 'none') === 'none'
   const preferredPoster = meta?.preferred_poster || ''
   const preferredBackdrop = meta?.preferred_backdrop || ''
-  const backdrop = preferredBackdrop
-    ? { path: preferredBackdrop }
-    : strictBackdrop
-      ? null
-      : (meta?.images?.backdrop || []).find((x) => x.lang === '') || meta?.images?.backdrop?.[0]
-  const poster = preferredPoster
-    ? { path: preferredPoster }
-    : strictPoster
-      ? null
-      : (meta?.images?.poster || []).find((x) => x.lang === '') || meta?.images?.poster?.[0]
+  // 服务端统一解析；同类型回退，不再前端用横图裁切充竖图
+  const backdrop = preferredBackdrop ? { path: preferredBackdrop } : null
+  const poster = preferredPoster ? { path: preferredPoster } : null
 
   const keyOf = (g?: string | null, r?: string | null) => `${(g || '').trim().toLowerCase()}|${(r || '').trim().toLowerCase()}`
-  const cover = useMemo(() => {
-    if (strictPoster) {
-      if (meta?.poster_anilist) return meta.poster_anilist
-      const p = (meta?.images?.poster || []).find((x) => x.lang === '')
-      if (p?.path) return `https://image.tmdb.org/t/p/w342${p.path}`
-      const b = (meta?.images?.backdrop || []).find((x) => x.lang === '')
-      return b?.path ? `https://image.tmdb.org/t/p/w342${b.path}` : undefined
-    }
-    const simg: any = meta?.subject?.images || {}
-    const bg = simg.large || simg.medium || simg.common || ''
-    if (bg) return bg as string
-    const p = (meta?.images?.poster || []).find((x) => x.lang === '') || meta?.images?.poster?.[0]
-    return p?.path ? `https://image.tmdb.org/t/p/w342${p.path}` : undefined
-  }, [meta, strictPoster])
+  const cover = preferredPoster || undefined
   const subscribed = useMemo(() => {
     const set = new Set<string>()
     for (const s of meta?.subs || []) {
@@ -316,11 +294,11 @@ export default function ReleaseSheet({
           <div className="hidden min-h-0 flex-col border-r border-line-1 p-5 md:flex">
             <div className="overflow-hidden rounded-xl bg-surface-2">
               {backdrop ? (
-                <img src={posterSrc(`https://image.tmdb.org/t/p/w780${backdrop.path}`, 780)} alt="" className="aspect-video w-full object-cover" />
+                <img src={artSrc(backdrop?.path, 780)} alt="" className="aspect-video w-full object-cover" />
               ) : cover ? (
-                <img src={posterSrc(cover, 780)} alt="" className="aspect-video w-full object-cover" />
+                <img src={artSrc(cover, 780)} alt="" className="aspect-video w-full object-cover" />
               ) : poster ? (
-                <img src={posterSrc(`https://image.tmdb.org/t/p/w342${poster.path}`, 342)} alt="" className="aspect-video w-full object-cover" />
+                <img src={artSrc(poster?.path, 342)} alt="" className="aspect-video w-full object-cover" />
               ) : (
                 <div className="aspect-video w-full bg-surface-1" />
               )}

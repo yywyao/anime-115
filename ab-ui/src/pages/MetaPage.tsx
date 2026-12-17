@@ -409,38 +409,19 @@ export default function MetaPage() {
   }, [preparing, id])
 
   const { poster, backdrop, mobilePoster } = useMemo(() => {
-    const s = meta?.subject || {}
-    const simg = s.images || {}
-    const bgmCover = (simg.large || simg.medium || simg.common || '') as string
-    const plist = meta?.images?.poster || []
-    const ptl = meta?.poster_tl || (plist.find((x) => x.lang === '') || {}).path || ''
-    const phit = plist.find((x) => x.lang === '') || null
-    const tmdbPoster = phit ? phit.path : ''
-    const blist = meta?.images?.backdrop || []
-    const btl = meta?.backdrop_tl || (blist.find((x) => x.lang === '') || {}).path || ''
-    const bhit = blist.find((x) => x.lang === '') || null
+    // 服务端统一解析：同类型/同尺寸回退，不再在前端用横图或错误语言兜底
     const preferredPoster = meta?.preferred_poster || ''
     const preferredBackdrop = meta?.preferred_backdrop || ''
-    const posterLang = meta?.poster_lang || 'none'
-    const backdropLang = meta?.backdrop_lang || 'none'
-    const anilistPoster = meta?.poster_anilist || ''
-    const anilistBackdrop = meta?.backdrop_anilist || ''
-    const strictPoster = posterLang === 'none'
-    const strictBackdrop = backdropLang === 'none'
-    const noLangBackdrop = btl || anilistBackdrop
     return {
-      // 严格无语言：只接受无字图，缺失时回退 AniList/无字横图/占位，不偷偷换带字封面
-      poster: preferredPoster || (strictPoster ? (anilistPoster || noLangBackdrop) : (bgmCover || tmdbPoster || anilistPoster)),
-      backdrop: preferredBackdrop || (strictBackdrop ? (btl || anilistBackdrop) : (bhit?.path || anilistBackdrop)),
-      mobilePoster: strictPoster
-        ? (ptl || btl || anilistPoster || '')
-        : (ptl || btl || tmdbPoster || bgmCover || anilistPoster || (bhit ? bhit.path : '')),
+      poster: preferredPoster,
+      backdrop: preferredBackdrop,
+      mobilePoster: preferredPoster,
     }
   }, [meta])
 
   // 图片主色：移动端用竖版海报，桌面端用横图；作为图下方底色 + 整页长底色（主色深色版）向下持续渲染
   const mobileImg = mobilePoster ? artSrc(mobilePoster, 780) : ''
-  const desktopImg = backdrop || poster ? artSrc(backdrop || poster, 1280) : ''
+  const desktopImg = backdrop ? artSrc(backdrop, 1280) : ''
   const tint = useTint(isDesktop ? desktopImg : mobileImg)
 
   if (preparing) {
@@ -672,7 +653,7 @@ export default function MetaPage() {
 
         <button
           onClick={() => setSheet({ bgm: id })}
-          className="mt-3 inline-flex h-11 w-full max-w-[420px] items-center justify-center gap-2 rounded-full bg-white px-6 text-[14.5px] font-semibold text-black shadow-[0_10px_30px_rgba(0,0,0,0.35)] transition-transform duration-200 hover:scale-[1.015] active:scale-[.98]"
+          className="mt-3 inline-flex h-11 w-full max-w-[420px] items-center justify-center gap-2 rounded-full bg-white/85 px-6 text-[14.5px] font-semibold text-black shadow-[0_10px_30px_rgba(0,0,0,0.35)] ring-1 ring-white/20 backdrop-blur-lg transition-transform duration-200 hover:scale-[1.015] hover:bg-white/95 active:scale-[.98]"
         >
           <svg viewBox="0 0 24 24" fill="currentColor" className="h-4 w-4" aria-hidden="true">
             <path d="M8 5.5v13a1 1 0 0 0 1.52.85l10-6.5a1 1 0 0 0 0-1.7l-10-6.5A1 1 0 0 0 8 5.5Z" />
@@ -690,13 +671,13 @@ export default function MetaPage() {
       {/* 移动端 Tab 条：透明外层 + 悬浮胶囊，不再铺整条色块 */}
       <div className="sticky top-0 z-20 mt-2">
         <div className="flex justify-center py-2">
-          <div className="no-scrollbar flex max-w-[900px] items-center gap-1 overflow-x-auto rounded-full bg-black/25 px-1.5 py-1 backdrop-blur-xl">
+          <div className="no-scrollbar flex max-w-[900px] items-center gap-1 overflow-x-auto rounded-full bg-black/20 px-1.5 py-1 ring-1 ring-white/10 backdrop-blur-xl">
             {TABS.map((t) => (
               <button
                 key={t.id}
                 onClick={() => setTab(t.id)}
                 className={`inline-flex min-h-[38px] shrink-0 items-center rounded-full px-4 py-2 text-[13.5px] font-medium transition-colors duration-150 ${
-                  tab === t.id ? 'bg-surface-4 text-white' : 'text-fg-3 hover:bg-surface-2 hover:text-white'
+                  tab === t.id ? 'bg-white/15 text-white ring-1 ring-white/15 backdrop-blur-md' : 'text-white/70 hover:bg-white/10 hover:text-white'
                 }`}
               >
                 {t.label}
@@ -755,7 +736,7 @@ export default function MetaPage() {
 
               {/* 桌面端此前没有订阅入口（只有移动端有），这里补上同一个主按钮 */}
               <div className="mt-4 flex flex-wrap items-center gap-2">
-                <button onClick={() => setSheet({ bgm: id })} className="btn-primary">
+                <button onClick={() => setSheet({ bgm: id })} className="inline-flex h-9 items-center gap-1.5 rounded-full bg-white/80 px-4 text-[13px] font-semibold text-black ring-1 ring-white/20 backdrop-blur-lg transition-colors hover:bg-white/95">
                   <svg viewBox="0 0 24 24" fill="currentColor" className="h-3.5 w-3.5" aria-hidden="true">
                     <path d="M8 5.5v13a1 1 0 0 0 1.52.85l10-6.5a1 1 0 0 0 0-1.7l-10-6.5A1 1 0 0 0 8 5.5Z" />
                   </svg>
@@ -775,13 +756,13 @@ export default function MetaPage() {
         {/* 桌面 Tab 条：透明外层 + 悬浮胶囊 */}
         <div className="sticky top-0 z-20 mt-4">
           <div className="mx-auto flex max-w-[1600px] px-5 py-2 sm:px-8 lg:px-10">
-            <div className="no-scrollbar flex gap-1 overflow-x-auto rounded-full bg-black/20 px-1.5 py-1 backdrop-blur-xl">
+            <div className="no-scrollbar flex gap-1 overflow-x-auto rounded-full bg-black/20 px-1.5 py-1 ring-1 ring-white/10 backdrop-blur-xl">
               {TABS.map((t) => (
                 <button
                   key={t.id}
                   onClick={() => setTab(t.id)}
                   className={`inline-flex min-h-[38px] shrink-0 items-center rounded-full px-4 py-2 text-[14px] font-medium transition-colors duration-150 ${
-                    tab === t.id ? 'bg-surface-4 text-white' : 'text-fg-3 hover:bg-surface-2 hover:text-white'
+                    tab === t.id ? 'bg-white/15 text-white ring-1 ring-white/15 backdrop-blur-md' : 'text-white/70 hover:bg-white/10 hover:text-white'
                   }`}
                 >
                   {t.label}

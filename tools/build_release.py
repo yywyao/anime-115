@@ -24,7 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 # 根目录白名单（只收这些公开文件/目录）
-ROOT_FILES = [".gitignore", "README.md", "CHANGELOG.md"]
+ROOT_FILES = [".gitignore", "README.md", "README.en.md", "CHANGELOG.md"]
 ROOT_DIRS = [".github", "server", "ab-ui", "collector", "deploy"]
 TOOLS_FILES = ["ci.sh", "ci.ps1", "build_release.py"]
 
@@ -134,7 +134,7 @@ def build(version: str, out: Path) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--version", default="2.9.0")
+    ap.add_argument("--version", default="4.0.0")
     ap.add_argument("--out", default="dist/release")
     args = ap.parse_args()
     build(args.version, (ROOT / args.out) if not Path(args.out).is_absolute() else Path(args.out))

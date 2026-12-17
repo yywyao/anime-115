@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import sys
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import parse_qs, quote
@@ -69,6 +70,53 @@ COOKIE_MAX_AGE = 30 * 24 * 3600
 PRIMARY_PREFIX = "/api/v1/anime115"
 LEGACY_PREFIX = "/api/v1/plugins/anime115"
 
+_LOGIN_FAILS: dict[str, list[float]] = {}
+_LOGIN_WINDOW = 600.0
+_LOGIN_MAX_FAILS = 8
+
+
+def _login_blocked(ip: str) -> bool:
+    now = time.monotonic()
+    lst = [t for t in _LOGIN_FAILS.get(ip, []) if now - t < _LOGIN_WINDOW]
+    if lst:
+        _LOGIN_FAILS[ip] = lst
+    else:
+        _LOGIN_FAILS.pop(ip, None)
+    return len(lst) >= _LOGIN_MAX_FAILS
+
+
+def _login_fail(ip: str) -> None:
+    now = time.monotonic()
+    lst = [t for t in _LOGIN_FAILS.get(ip, []) if now - t < _LOGIN_WINDOW]
+    lst.append(now)
+    _LOGIN_FAILS[ip] = lst
+
+
+@app.middleware("http")
+async def _security_headers(request: Request, call_next):
+    path = request.url.path
+    if request.method in ("POST", "PUT", "PATCH", "DELETE") and path.startswith("/api/"):
+        origin = request.headers.get("origin")
+        host = request.headers.get("host") or ""
+        if origin and host:
+            origin_host = origin.split("://", 1)[-1].split("/", 1)[0].lower()
+            if origin_host != host.lower():
+                return JSONResponse({"detail": "跨站请求被拒绝"}, status_code=403)
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; "
+        "frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+    )
+    if path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
 
 def _client_ip(request: Request) -> str:
     raw = (
@@ -117,10 +165,15 @@ async def auth_login(request: Request) -> JSONResponse:
     password = str(body.get("password") or "")
     if not username or not password:
         raise HTTPException(status_code=401, detail="用户名或密码错误")
+    ip = _client_ip(request)
+    if _login_blocked(ip):
+        raise HTTPException(status_code=429, detail="登录尝试过于频繁，请稍后再试")
     ok, user = auth.verify_login(username, password)
     if not ok:
-        log.warning("登录失败：user=%s ip=%s", username[:64], _client_ip(request))
+        _login_fail(ip)
+        log.warning("登录失败：user=%s ip=%s", username[:64], ip)
         raise HTTPException(status_code=401, detail="用户名或密码错误")
+    _LOGIN_FAILS.pop(ip, None)
     token = auth.create_session(user)
     resp = JSONResponse({"ok": True, "user": user})
     resp.set_cookie(

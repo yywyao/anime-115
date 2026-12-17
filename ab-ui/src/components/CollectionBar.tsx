@@ -104,12 +104,14 @@ export default function CollectionBar({ bgm, className = '', variant = 'full' }:
     setBusy(key)
     try {
       const res = await api.bangumiSetCollection({ bgm, ...patch })
-      setItem(res.item)
-      cache.set(bgm, { bound: true, item: res.item, at: Date.now() })
+      const nextItem = res.item || null
+      setItem(nextItem)
+      cache.set(bgm, { bound: true, item: nextItem, at: Date.now() })
       window.dispatchEvent(
-        new CustomEvent(COLLECTION_EVENT, { detail: { bgm, bound: true, item: res.item } }),
+        new CustomEvent(COLLECTION_EVENT, { detail: { bgm, bound: true, item: nextItem } }),
       )
       if (patch.type !== undefined) setRateOpen(false)
+      if (patch.type === 0) toast.push('已取消收藏', 'info')
       if (res.push_error) {
         toast.push(`已保存到本地，Bangumi 同步失败：${res.push_error}`, 'err')
       } else if (res.action && res.action.action && res.action.action !== 'none') {
@@ -130,15 +132,16 @@ export default function CollectionBar({ bgm, className = '', variant = 'full' }:
   const curRate = item?.rate || 0
 
   function pickStatus(type: number) {
-    if (busy || curType === type) return
-    apply({ type }, `t${type}`)
+    if (busy) return
+    // 再次点击当前状态 = 取消收藏；误触可恢复
+    apply({ type: curType === type ? 0 : type }, curType === type ? 't0' : `t${type}`)
   }
 
   if (variant === 'compact') {
     return (
       <div className={`flex w-full justify-center ${className}`} onClick={(e) => e.stopPropagation()}>
         <div
-          className="grid w-full grid-cols-5 gap-0.5 rounded-full bg-black/35 p-0.5 backdrop-blur-md ring-1 ring-white/10"
+          className="grid w-full grid-cols-5 gap-0.5 rounded-full bg-black/25 p-0.5 backdrop-blur-lg ring-1 ring-white/10"
           role="group"
           aria-label="Bangumi 收藏状态"
         >
@@ -150,15 +153,16 @@ export default function CollectionBar({ bgm, className = '', variant = 'full' }:
                 type="button"
                 disabled={busy !== null}
                 aria-pressed={active}
+                title={active ? '再次点击取消收藏' : s.label}
                 onClick={(e) => {
                   e.stopPropagation()
                   pickStatus(s.type)
                 }}
                 className={`inline-flex h-7 min-w-0 items-center justify-center rounded-full px-0 text-[11px] font-medium leading-none transition-colors duration-150 disabled:opacity-60 ${
-                  active ? 'bg-brand-500 text-white' : 'text-fg-2 hover:bg-white/10 hover:text-white'
+                  active ? 'bg-brand-500/75 text-white ring-1 ring-white/15' : 'text-fg-2 hover:bg-white/10 hover:text-white'
                 }`}
               >
-                {busy === `t${s.type}` ? '…' : s.label}
+                {busy === `t${s.type}` || (active && busy === 't0') ? '…' : s.label}
               </button>
             )
           })}
@@ -170,7 +174,7 @@ export default function CollectionBar({ bgm, className = '', variant = 'full' }:
   return (
     <div className={`flex flex-wrap items-center justify-center gap-2 ${className}`}>
       <div
-        className="inline-flex items-center gap-0.5 rounded-full bg-black/35 p-1 backdrop-blur-md ring-1 ring-white/10"
+        className="inline-flex items-center gap-0.5 rounded-full bg-black/25 p-1 backdrop-blur-lg ring-1 ring-white/10"
         role="group"
         aria-label="Bangumi 收藏状态"
       >
@@ -182,12 +186,13 @@ export default function CollectionBar({ bgm, className = '', variant = 'full' }:
               type="button"
               disabled={busy !== null}
               aria-pressed={active}
+              title={active ? '再次点击取消收藏' : s.label}
               onClick={() => pickStatus(s.type)}
               className={`inline-flex h-8 items-center rounded-full px-3 text-[12.5px] font-medium transition-colors duration-150 disabled:opacity-60 ${
-                active ? 'bg-brand-500 text-white' : 'text-fg-2 hover:bg-white/10 hover:text-white'
+                active ? 'bg-brand-500/75 text-white ring-1 ring-white/15' : 'text-fg-2 hover:bg-white/10 hover:text-white'
               }`}
             >
-              {busy === `t${s.type}` ? '…' : s.label}
+              {busy === `t${s.type}` || (active && busy === 't0') ? '…' : s.label}
             </button>
           )
         })}
@@ -199,7 +204,7 @@ export default function CollectionBar({ bgm, className = '', variant = 'full' }:
           disabled={busy !== null}
           aria-expanded={rateOpen}
           onClick={() => setRateOpen((v) => !v)}
-          className={`inline-flex h-[40px] items-center gap-1.5 rounded-full bg-black/35 px-3.5 text-[12.5px] font-medium backdrop-blur-md ring-1 ring-white/10 transition-colors duration-150 disabled:opacity-60 ${
+          className={`inline-flex h-[40px] items-center gap-1.5 rounded-full bg-black/25 px-3.5 text-[12.5px] font-medium backdrop-blur-lg ring-1 ring-white/10 transition-colors duration-150 disabled:opacity-60 ${
             curRate > 0 ? 'text-amber-300' : 'text-fg-2 hover:text-white'
           }`}
         >
@@ -210,7 +215,7 @@ export default function CollectionBar({ bgm, className = '', variant = 'full' }:
         </button>
 
         {rateOpen && (
-          <div className="absolute left-1/2 top-full z-30 mt-2 w-[268px] -translate-x-1/2 rounded-2xl bg-[#1b1b1b] p-2 shadow-card ring-1 ring-white/10">
+          <div className="absolute left-1/2 top-full z-30 mt-2 w-[268px] -translate-x-1/2 rounded-2xl bg-[#1b1b1b]/90 p-2 shadow-card ring-1 ring-white/10 backdrop-blur-xl">
             <div className="grid grid-cols-5 gap-1">
               {Array.from({ length: 10 }, (_, i) => i + 1).map((n) => (
                 <button

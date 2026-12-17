@@ -572,8 +572,8 @@ class BangumiService:
         if bgm <= 0:
             raise BangumiError("bgm 不合法")
         if type is not None:
-            if isinstance(type, bool) or type not in TYPE_LABELS:
-                raise BangumiError("收藏状态只能是 1-5")
+            if isinstance(type, bool) or type not in (0, *TYPE_LABELS):
+                raise BangumiError("收藏状态只能是 0-5（0 为取消收藏）")
         if rate is not None:
             if isinstance(rate, bool) or not isinstance(rate, int) or rate < 0 or rate > 10:
                 raise BangumiError("评分只能是 0-10 的整数")
@@ -586,34 +586,40 @@ class BangumiService:
             new_type = int(type) if type is not None else prev_type
             if new_type is None:
                 raise BangumiError("请先选择收藏状态")
-            new_rate = int(rate) if rate is not None else int(old.get("rate") or 0)
-            rec = dict(old)
-            if not rec.get("title") and not rec.get("name_cn"):
-                t, nc, p = self._meta_summary(bgm)
-                rec["title"] = t
-                rec["name_cn"] = nc
-                rec["poster"] = p
-            rec.update({
-                "type": new_type,
-                "rate": new_rate,
-                "updated_at": stamp,
-                "changed_at": stamp,
-                "src": "local",
-            })
-            cols[str(bgm)] = rec
+            if new_type == 0:
+                new_rate = 0
+                rec = None
+                cols.pop(str(bgm), None)
+            else:
+                new_rate = int(rate) if rate is not None else int(old.get("rate") or 0)
+                rec = dict(old)
+                if not rec.get("title") and not rec.get("name_cn"):
+                    t, nc, p = self._meta_summary(bgm)
+                    rec["title"] = t
+                    rec["name_cn"] = nc
+                    rec["poster"] = p
+                rec.update({
+                    "type": new_type,
+                    "rate": new_rate,
+                    "updated_at": stamp,
+                    "changed_at": stamp,
+                    "src": "local",
+                })
+                cols[str(bgm)] = rec
             bound = self.is_bound()
             if bound:
                 self._data["outbox"][str(bgm)] = {"type": new_type, "rate": new_rate, "since": now}
             self._flush()
-            row = self._row(bgm, self._data["collections"][str(bgm)])
+            row = self._row(bgm, self._data["collections"].get(str(bgm))) if rec else None
         pushed = False
         push_error: str | None = None
         if bound:
             pushed, push_error = await self._push_one(bgm)
             async with self._lock:
-                row = self._row(bgm, self._data["collections"].get(str(bgm)) or {})
+                cur = self._data["collections"].get(str(bgm))
+                row = self._row(bgm, cur) if cur else None
         action = None
-        if prev_type is None or int(prev_type) != new_type:
+        if new_type != 0 and (prev_type is None or int(prev_type) != new_type):
             action = await self._maybe_auto(bgm, new_type, prev_type, at=now, trigger="local")
         return {"item": row, "pushed": pushed, "push_error": push_error, "action": action}
 
