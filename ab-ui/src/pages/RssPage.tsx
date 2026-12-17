@@ -6,6 +6,7 @@ import type { PluginStatus, Subscription } from '../types'
 import Modal from '../components/Modal'
 import ConfirmDialog from '../components/ConfirmDialog'
 import StateBlock from '../components/StateBlock'
+import Icon from '../components/Icon'
 
 function relTime(iso?: string | null) {
   if (!iso) return '—'
@@ -185,20 +186,7 @@ export default function RssPage() {
   return (
     <div className="page-shell">
       <header className="page-head">
-        <div className="flex items-center gap-2.5">
-          <svg
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.8"
-            strokeLinecap="round"
-            className="h-5 w-5 text-fg-3"
-            aria-hidden="true"
-          >
-            <path d="M4 11a9 9 0 0 1 9 9" />
-            <path d="M4 4a16 16 0 0 1 16 16" />
-            <circle cx="5" cy="19" r="1.4" fill="currentColor" stroke="none" />
-          </svg>
+        <div className="flex flex-wrap items-center gap-2">
           <h1 className="page-title">RSS 管理</h1>
           {status?.ck_ok === false && (
             <span className="rounded-full bg-state-warn/10 px-2 py-0.5 text-[11px] text-state-warn">Cookie 失效</span>
@@ -334,17 +322,11 @@ export default function RssPage() {
                   aria-label={expanded ? '收起详情' : '展开详情'}
                   className="mt-0.5 grid h-9 w-9 shrink-0 place-items-center rounded-lg text-fg-4 transition-colors hover:bg-surface-3 hover:text-fg-1"
                 >
-                  <svg
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    className={`h-3.5 w-3.5 transition-transform duration-200 ${expanded ? 'rotate-180' : ''}`}
-                    aria-hidden="true"
-                  >
-                    <path d="m6 9 6 6 6-6" />
-                  </svg>
+                  <Icon
+                    name="chevron-down"
+                    size={14}
+                    className={`transition-transform duration-200 ${expanded ? 'rotate-180' : ''}`}
+                  />
                 </button>
 
                 <div className="hidden shrink-0 items-center gap-1 md:flex">{actions}</div>

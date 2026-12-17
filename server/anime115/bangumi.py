@@ -530,6 +530,26 @@ class BangumiService:
             "sync_state": state,
         }
 
+    def _apply_collection_posters(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """收藏封面开关开启时，用统一图片解析器覆盖列表/详情中的海报。"""
+        if not rows:
+            return rows
+        fn = getattr(self.engine, "collection_posters", None)
+        if not callable(fn):
+            return rows
+        try:
+            mapping = fn([(int(r["bgm"]), str(r.get("poster") or "")) for r in rows if r.get("bgm") is not None])
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("解析收藏封面失败：%s", exc)
+            return rows
+        if not isinstance(mapping, dict) or not mapping:
+            return rows
+        for row in rows:
+            poster = mapping.get(row.get("bgm"))
+            if isinstance(poster, str) and poster:
+                row["poster"] = poster
+        return rows
+
     def list_collections(self, type_filter: int | None = None) -> dict[str, Any]:
         counts = {str(t): 0 for t in TYPE_LABELS}
         items: list[dict[str, Any]] = []
@@ -545,11 +565,15 @@ class BangumiService:
                 continue
             items.append(self._row(bgm, rec))
         items.sort(key=lambda x: (str(x.get("changed_at") or ""), x["bgm"]), reverse=True)
+        self._apply_collection_posters(items)
         return {"items": items, "counts": counts}
 
     def get_collection(self, bgm: int) -> dict[str, Any]:
         rec = (self._data.get("collections") or {}).get(str(bgm))
-        return {"item": self._row(bgm, rec) if rec else None, "bound": self.is_bound()}
+        item = self._row(bgm, rec) if rec else None
+        if item:
+            self._apply_collection_posters([item])
+        return {"item": item, "bound": self.is_bound()}
 
     def _meta_summary(self, bgm: int) -> tuple[str, str, str]:
         meta = self.engine._read_meta_file(bgm) or {}
@@ -621,6 +645,8 @@ class BangumiService:
         action = None
         if new_type != 0 and (prev_type is None or int(prev_type) != new_type):
             action = await self._maybe_auto(bgm, new_type, prev_type, at=now, trigger="local")
+        if row:
+            self._apply_collection_posters([row])
         return {"item": row, "pushed": pushed, "push_error": push_error, "action": action}
 
     # ---------------------------------------------------------------- 推送

@@ -337,6 +337,7 @@ export interface BgmMeta {
   summary_zh?: string
   summary_source?: string
   has_res?: boolean
+  region?: string
 }
 
 export interface Rule {
@@ -350,6 +351,7 @@ export interface Rule {
   subtitles: string[]
   subtitle_tags?: string[]
   subtitle_effect?: string
+  include?: string[]
   exclude: string[]
   limit_mode: 'new' | 'recent_n'
   recent_n: number
@@ -371,6 +373,8 @@ export interface SuggestResponse {
   subtitles?: string[]
   subtitle_tags?: string[]
   subtitle_effect?: string
+  include?: string[]
+  exclude?: string[]
 }
 
 export interface BgmPerson {
@@ -553,4 +557,47 @@ export interface BangumiSetResult {
   pushed: boolean
   push_error?: string | null
   action?: { ok: boolean; action: string; message?: string; pending?: boolean } | null
+}
+
+export type CoverLang = 'none' | 'zh' | 'ja' | 'en'
+export type CoverCat = 'poster' | 'backdrop'
+export type CoverSelectMode = 'fixed' | 'top_random' | 'custom_random'
+
+export interface CoverSelectionCell {
+  mode: CoverSelectMode
+  rank: number
+  top: number
+  picks: number[]
+}
+
+export type CoverSelection = Record<CoverCat, Record<CoverLang, CoverSelectionCell>>
+
+export interface CoverPrefs {
+  version?: number
+  selection: CoverSelection
+  ranks: Record<CoverCat, Record<CoverLang, number>>
+  overrides: Record<string, Partial<Record<CoverCat, string>>>
+  schemes: Record<
+    string,
+    {
+      selection?: CoverSelection
+      ranks?: Record<CoverCat, Record<CoverLang, number>>
+      overrides?: Record<string, Partial<Record<CoverCat, string>>>
+      updated_at?: number
+    }
+  >
+  active_scheme: string
+  collection_use_tmdb: boolean
+}
+
+export interface CoverSearchItem {
+  bgm: number
+  name: string
+  name_cn: string
+  year?: string
+  date?: string
+  score?: number | null
+  poster?: string
+  mapped: boolean
+  tmdb?: { kind: string; id: number; season?: number | null }[]
 }

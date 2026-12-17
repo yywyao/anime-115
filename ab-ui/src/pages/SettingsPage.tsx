@@ -1,11 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { api } from '../api'
 import { useToast } from '../App'
 import BangumiCard from '../components/BangumiCard'
 import SystemUpdateCard from '../components/SystemUpdateCard'
 import FeedbackCard from '../components/FeedbackCard'
 import CoverManagerCard from '../components/CoverManagerCard'
+import Icon, { type IconName } from '../components/Icon'
 import type { NotifyStatus, PluginStatus } from '../types'
+
+type SettingsTab = 'account' | 'images' | 'subscriptions' | 'system'
+
+const SETTINGS_TABS: { id: SettingsTab; label: string; icon: IconName }[] = [
+  { id: 'account', label: '账号与存储', icon: 'settings' },
+  { id: 'images', label: '图片与元数据', icon: 'discover' },
+  { id: 'subscriptions', label: '订阅与通知', icon: 'collection' },
+  { id: 'system', label: '系统与安全', icon: 'status' },
+]
 
 function StepList({ status }: { status: PluginStatus }) {
   const steps = status.provision?.steps || []
@@ -34,6 +45,14 @@ function StepList({ status }: { status: PluginStatus }) {
 
 export default function SettingsPage() {
   const toast = useToast()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const rawTab = searchParams.get('tab')
+  const tab: SettingsTab = SETTINGS_TABS.some((t) => t.id === rawTab) ? (rawTab as SettingsTab) : 'account'
+  const setTab = (id: SettingsTab) => {
+    const next = new URLSearchParams(searchParams)
+    next.set('tab', id)
+    setSearchParams(next, { replace: true })
+  }
   const [status, setStatus] = useState<PluginStatus | null>(null)
   const [ck, setCk] = useState('')
   const [root, setRoot] = useState('anime')
@@ -285,11 +304,42 @@ export default function SettingsPage() {
   const provisionRunning = status?.provision?.running
 
   return (
-    <div className="page-shell-narrow">
+    <div className="mx-auto w-full max-w-[1180px] px-5 pb-24 sm:px-8 lg:px-10">
       <header className="page-head">
         <h1 className="page-title">设置</h1>
       </header>
 
+      <div className="grid gap-4 md:grid-cols-[176px_minmax(0,1fr)] md:items-start">
+        <nav
+          aria-label="设置分类"
+          role="tablist"
+          className="no-scrollbar -mx-1 flex gap-1.5 overflow-x-auto px-1 pb-1 md:sticky md:top-4 md:mx-0 md:flex-col md:overflow-visible md:px-0 md:pb-0"
+        >
+          {SETTINGS_TABS.map((t) => {
+            const active = tab === t.id
+            return (
+              <button
+                key={t.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setTab(t.id)}
+                className={`inline-flex min-h-[40px] shrink-0 items-center gap-2 rounded-full px-3.5 text-[12.5px] font-medium transition-colors md:w-full md:rounded-xl ${
+                  active
+                    ? 'bg-white text-black'
+                    : 'bg-surface-1 text-fg-3 hover:bg-surface-2 hover:text-fg-1'
+                }`}
+              >
+                <Icon name={t.icon} size={16} />
+                {t.label}
+              </button>
+            )
+          })}
+        </nav>
+
+        <div role="tabpanel" className="min-w-0">
+          {tab === 'account' && (
+            <>
       {/* CK */}
       <section className="card mb-4">
         <h2 className="section-title mb-4">115 账号</h2>
@@ -361,6 +411,55 @@ export default function SettingsPage() {
         )}
       </section>
 
+      {/* 面板二选一 */}
+      <section className="card mb-4">
+        <div className="mb-4 flex items-center justify-between">
+          <h2 className="section-title">存储面板</h2>
+          {status?.hint === false && (
+            <button className="inline-flex min-h-[36px] items-center text-xs text-brand-300 hover:underline" onClick={unmute}>
+              重新开启暂停提醒
+            </button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          {(['alist', 'openlist'] as const).map((name) => {
+            const info = status?.services?.[name]
+            const isActive = active === name
+            return (
+              <button
+                key={name}
+                onClick={() => switchPanel(name)}
+                disabled={switching !== null || provisionRunning}
+                aria-pressed={isActive}
+                className={`rounded-xl p-4 text-left transition ${
+                  isActive ? 'bg-brand-500/10 ring-1 ring-brand-400/40' : 'bg-surface-2 hover:bg-surface-3'
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-sm font-medium text-fg-1">{name === 'alist' ? 'AList' : 'OpenList'}</span>
+                  {isActive && (
+                    <span className="rounded-md bg-brand-500/25 px-1.5 py-0.5 text-[10px] text-brand-200">
+                      使用中
+                    </span>
+                  )}
+                </div>
+                <div className="mt-1.5 text-[11px] leading-5 text-fg-3">
+                  {switching === name ? '切换中…' : info?.detail || (isActive ? '已连接' : '已停用')}
+                </div>
+                {info?.storage?.status != null && (
+                  <div className="mt-1 text-[11px] text-state-ok">115 挂载：{info.storage.status}</div>
+                )}
+              </button>
+            )
+          })}
+        </div>
+      </section>
+            </>
+          )}
+
+          {tab === 'images' && (
+            <>
       {/* TMDB */}
       <section className="card mb-4">
         <div className="mb-4 flex items-center justify-between">
@@ -435,7 +534,11 @@ export default function SettingsPage() {
       </section>
 
       <CoverManagerCard />
+            </>
+          )}
 
+          {tab === 'subscriptions' && (
+            <>
       {/* Telegram 通知 */}
       <section className="card mb-4">
         <div className="flex items-center justify-between">
@@ -511,7 +614,11 @@ export default function SettingsPage() {
 
       {/* Bangumi 绑定 / 用 Bangumi 登录 / 收藏同步 */}
       <BangumiCard />
+            </>
+          )}
 
+          {tab === 'system' && (
+            <>
       {/* 账号安全：凭原密码修改登录密码 */}
       <section className="card mb-4">
         <div className="mb-4 flex items-center justify-between">
@@ -579,51 +686,10 @@ export default function SettingsPage() {
       {/* 系统更新 / 日志反馈 */}
       <SystemUpdateCard />
       <FeedbackCard />
-
-      {/* 面板二选一 */}
-      <section className="card mb-4">
-        <div className="mb-4 flex items-center justify-between">
-          <h2 className="section-title">存储面板</h2>
-          {status?.hint === false && (
-            <button className="inline-flex min-h-[36px] items-center text-xs text-brand-300 hover:underline" onClick={unmute}>
-              重新开启暂停提醒
-            </button>
+            </>
           )}
         </div>
-
-        <div className="grid grid-cols-2 gap-3">
-          {(['alist', 'openlist'] as const).map((name) => {
-            const info = status?.services?.[name]
-            const isActive = active === name
-            return (
-              <button
-                key={name}
-                onClick={() => switchPanel(name)}
-                disabled={switching !== null || provisionRunning}
-                aria-pressed={isActive}
-                className={`rounded-xl p-4 text-left transition ${
-                  isActive ? 'bg-brand-500/10 ring-1 ring-brand-400/40' : 'bg-surface-2 hover:bg-surface-3'
-                }`}
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-sm font-medium text-fg-1">{name === 'alist' ? 'AList' : 'OpenList'}</span>
-                  {isActive && (
-                    <span className="rounded-md bg-brand-500/25 px-1.5 py-0.5 text-[10px] text-brand-200">
-                      使用中
-                    </span>
-                  )}
-                </div>
-                <div className="mt-1.5 text-[11px] leading-5 text-fg-3">
-                  {switching === name ? '切换中…' : info?.detail || (isActive ? '已连接' : '已停用')}
-                </div>
-                {info?.storage?.status != null && (
-                  <div className="mt-1 text-[11px] text-state-ok">115 挂载：{info.storage.status}</div>
-                )}
-              </button>
-            )
-          })}
-        </div>
-      </section>
+      </div>
     </div>
   )
 }

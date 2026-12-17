@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { api } from '../api'
 import { useToast } from '../App'
 import type { CollectionItem } from '../types'
+import Icon from './Icon'
 
 const STATUSES: { type: number; label: string }[] = [
   { type: 1, label: '想看' },
@@ -208,9 +209,7 @@ export default function CollectionBar({ bgm, className = '', variant = 'full' }:
             curRate > 0 ? 'text-amber-300' : 'text-fg-2 hover:text-white'
           }`}
         >
-          <svg viewBox="0 0 24 24" fill="currentColor" className="h-3.5 w-3.5" aria-hidden="true">
-            <path d="M12 2.6l2.9 5.9 6.5.95-4.7 4.6 1.1 6.45L12 17.45 6.2 20.5l1.1-6.45L2.6 9.45l6.5-.95L12 2.6z" />
-          </svg>
+          <Icon name="star" size={14} />
           {curRate > 0 ? `${curRate} 分` : '评分'}
         </button>
 

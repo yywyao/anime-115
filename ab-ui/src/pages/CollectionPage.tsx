@@ -246,8 +246,8 @@ export default function CollectionPage() {
 
   return (
     <div className="pb-24">
-      <header className="sticky top-0 z-sticky bg-surface-0/90 px-5 pb-3 pt-[calc(1.5rem+env(safe-area-inset-top))] backdrop-blur-xl sm:px-8 md:pt-6 lg:px-10">
-        <div className="mx-auto w-full max-w-[1600px]">
+      <header className="page-sticky-head">
+        <div className="page-sticky-inner">
           <div className="flex items-center justify-between gap-3">
             <h1 className="page-title">我的收藏</h1>
             <button className="btn-ghost btn-sm" onClick={() => load()} disabled={loading}>
@@ -264,12 +264,12 @@ export default function CollectionPage() {
                     role="tab"
                     aria-selected={active}
                     onClick={() => setTab(t.key)}
-                    className={`filter-chip inline-flex shrink-0 items-center gap-1.5 min-h-[36px] ${
-                      active ? 'bg-brand-500 text-white' : 'bg-surface-2 text-fg-2 hover:bg-surface-3'
+                    className={`filter-chip inline-flex shrink-0 items-center gap-1.5 ${
+                      active ? 'filter-chip-on' : ''
                     }`}
                   >
                     {t.label}
-                    <span className={`text-[11px] tabular-nums ${active ? 'text-white/80' : 'text-fg-4'}`}>
+                    <span className={`text-[11px] tabular-nums ${active ? 'text-black/55' : 'text-fg-4'}`}>
                       {counts[t.key] ?? 0}
                     </span>
                   </button>
@@ -300,7 +300,7 @@ export default function CollectionPage() {
         </div>
       </header>
 
-      <div className="mx-auto max-w-[1600px] px-5 pt-5 sm:px-8 lg:px-10">
+      <div className="page-body">
         {err && (
           <StateBlock
             kind="error"

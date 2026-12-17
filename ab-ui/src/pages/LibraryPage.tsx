@@ -4,6 +4,7 @@ import type { BgmItem, DiscoverItem } from '../types'
 import BgmCard from '../components/BgmCard'
 import { CardSkeleton } from '../components/Skeleton'
 import StateBlock from '../components/StateBlock'
+import Icon from '../components/Icon'
 
 const TTL = 10 * 60 * 1000
 
@@ -131,22 +132,11 @@ export default function LibraryPage() {
 
   return (
     <div className="pb-24">
-      <header className="sticky top-0 z-sticky bg-surface-0/90 px-5 pb-3 pt-[calc(1.5rem+env(safe-area-inset-top))] backdrop-blur-xl sm:px-8 md:pt-6 lg:px-10">
-        <div className="mx-auto w-full max-w-[1600px]">
+      <header className="page-sticky-head">
+        <div className="page-sticky-inner">
           <h1 className="page-title">搜索</h1>
           <div className="pill-input mt-3">
-            <svg
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.9"
-              strokeLinecap="round"
-              className="h-[18px] w-[18px] shrink-0 text-fg-4"
-              aria-hidden="true"
-            >
-              <circle cx="11" cy="11" r="7" />
-              <path d="m20 20-3.6-3.6" />
-            </svg>
+            <Icon name="search" size={18} className="text-fg-4" />
             <input
               ref={inputRef}
               value={q}
@@ -172,9 +162,7 @@ export default function LibraryPage() {
                 className="grid h-6 w-6 shrink-0 place-items-center rounded-full text-fg-4 transition-colors hover:bg-surface-4 hover:text-fg-1"
                 aria-label="清空搜索词"
               >
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" className="h-3.5 w-3.5">
-                  <path d="M18 6 6 18M6 6l12 12" />
-                </svg>
+                <Icon name="close" size={14} />
               </button>
             )}
             <button
@@ -188,7 +176,7 @@ export default function LibraryPage() {
         </div>
       </header>
 
-      <div className="mx-auto max-w-[1600px] px-5 pt-5 sm:px-8 lg:px-10">
+      <div className="page-body">
         {/* 初始态：进入页面不再是整屏空白 */}
         {!done && !busy && (
           <div className="pt-10">

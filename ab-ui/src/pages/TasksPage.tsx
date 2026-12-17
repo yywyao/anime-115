@@ -4,6 +4,7 @@ import { useToast } from '../App'
 import type { TaskItem, TasksResponse } from '../types'
 import ConfirmDialog from '../components/ConfirmDialog'
 import StateBlock from '../components/StateBlock'
+import Icon from '../components/Icon'
 
 const STATE_META: Record<string, { text: string; cls: string }> = {
   submitted: { text: '已提交', cls: 'text-state-info' },
@@ -239,17 +240,11 @@ export default function TasksPage() {
                     aria-expanded={!isCollapsed}
                     className="flex w-full items-center gap-3 px-3 py-2.5 text-left transition-colors hover:bg-surface-2"
                   >
-                    <svg
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      className={`h-3.5 w-3.5 shrink-0 text-fg-4 transition-transform ${isCollapsed ? '-rotate-90' : ''}`}
-                      aria-hidden="true"
-                    >
-                      <path d="m6 9 6 6 6-6" />
-                    </svg>
+                    <Icon
+                      name="chevron-down"
+                      size={14}
+                      className={`text-fg-4 ${isCollapsed ? '-rotate-90' : ''}`}
+                    />
                     <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg-1">{series}</span>
                     <span className="shrink-0 text-[11px] text-fg-4">
                       {head?.latest_episode ? `最新 E${head.latest_episode}` : ''}

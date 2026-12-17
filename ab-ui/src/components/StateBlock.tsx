@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react'
+import Icon from './Icon'
 
 type Kind = 'loading' | 'empty' | 'error'
 
@@ -23,36 +24,8 @@ export default function StateBlock({ kind, title, desc, action, secondary, class
           aria-hidden="true"
         />
       )}
-      {kind === 'empty' && (
-        <svg
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.5"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          className="h-8 w-8 text-fg-4"
-          aria-hidden="true"
-        >
-          <rect x="3" y="4" width="18" height="16" rx="2.5" />
-          <path d="M3 10h18M8 15h5" />
-        </svg>
-      )}
-      {kind === 'error' && (
-        <svg
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.5"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          className="h-8 w-8 text-state-warn/80"
-          aria-hidden="true"
-        >
-          <path d="M12 9v4M12 17h.01" />
-          <path d="M10.3 3.9 2.6 17a2 2 0 0 0 1.7 3h15.4a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" />
-        </svg>
-      )}
+      {kind === 'empty' && <Icon name="inbox" size={32} className="text-fg-4" />}
+      {kind === 'error' && <Icon name="warning" size={32} className="text-state-warn/80" />}
       {title && <div className="state-title">{title}</div>}
       {desc && <div className="state-desc">{desc}</div>}
       {(action || secondary) && (

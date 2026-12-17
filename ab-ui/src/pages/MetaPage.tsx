@@ -13,6 +13,7 @@ import ConfirmDialog from '../components/ConfirmDialog'
 import CollectionBar from '../components/CollectionBar'
 import TitleLogo from '../components/TitleLogo'
 import StateBlock from '../components/StateBlock'
+import Icon from '../components/Icon'
 import { pickGenres } from '../metaFormat'
 
 type TabId = 'groups' | 'characters' | 'relations'
@@ -22,6 +23,7 @@ const TABS: { id: TabId; label: string }[] = [
   { id: 'characters', label: '角色' },
   { id: 'relations', label: '关联' },
 ]
+const NON_JP_TABS = TABS.filter((t) => t.id !== 'groups')
 
 
 function relTime(ts: number) {
@@ -120,16 +122,11 @@ function GroupsTab({ rel, onPick }: { rel: ReleasesResponse | null; onPick: (gro
               {row.latest > 0 && <span>{relTime(row.latest)}</span>}
             </div>
           </div>
-          <svg
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            className="h-4 w-4 shrink-0 text-fg-4 transition-transform group-hover:translate-x-0.5 group-hover:text-fg-3"
-          >
-            <path d="m9 6 6 6-6 6" />
-          </svg>
+          <Icon
+            name="chevron-right"
+            size={16}
+            className="text-fg-4 transition-transform group-hover:translate-x-0.5 group-hover:text-fg-3"
+          />
         </button>
       ))}
       </div>
@@ -258,6 +255,13 @@ export default function MetaPage() {
   const [isDesktop, setIsDesktop] = useState(
     () => typeof window !== 'undefined' && window.matchMedia('(min-width: 768px)').matches,
   )
+  const nonJapanese = !!meta?.region && meta.region !== 'jp'
+  const tabs = nonJapanese ? NON_JP_TABS : TABS
+
+  useEffect(() => {
+    if (!meta) return
+    if (!tabs.some((t) => t.id === tab)) setTab(tabs[0].id)
+  }, [meta, nonJapanese, tab])
 
   useEffect(() => {
     const mq = window.matchMedia('(min-width: 768px)')
@@ -350,12 +354,14 @@ export default function MetaPage() {
       .then((m) => {
         if (!alive) return
         setMeta(m)
-        api
-          .releases(id)
-          .then((r) => {
-            if (alive) setRel(r)
-          })
-          .catch(() => {})
+        if (!(m.region && m.region !== 'jp')) {
+          api
+            .releases(id)
+            .then((r) => {
+              if (alive) setRel(r)
+            })
+            .catch(() => {})
+        }
       })
       .catch((e: any) => {
         if (!alive) return
@@ -392,12 +398,14 @@ export default function MetaPage() {
         window.clearInterval(iv)
         setMeta(m)
         setPreparing(false)
-        api
-          .releases(id)
-          .then((r) => {
-            if (alive) setRel(r)
-          })
-          .catch(() => {})
+        if (!(m.region && m.region !== 'jp')) {
+          api
+            .releases(id)
+            .then((r) => {
+              if (alive) setRel(r)
+            })
+            .catch(() => {})
+        }
       } catch {
         /* 继续等 */
       }
@@ -480,7 +488,7 @@ export default function MetaPage() {
   const logoPath = (meta.images?.logo || [])[0]?.path || meta.logo || ''
 
   const renderSubs = (mobile: boolean) => {
-    if (!(meta.subs?.length ?? 0)) return null
+    if (nonJapanese || !(meta.subs?.length ?? 0)) return null
     return (
       <div className={mobile ? 'mt-3 flex flex-col items-center gap-1.5' : 'mt-2.5 flex flex-wrap items-center gap-2'}>
         {(meta.subs || []).map((s) => (
@@ -567,11 +575,10 @@ export default function MetaPage() {
       <div className="relative z-10">
       <button
         onClick={() => nav(-1)}
+        aria-label="返回"
         className="absolute left-4 top-4 z-30 grid h-10 w-10 place-items-center rounded-full bg-black/35 text-fg-2 backdrop-blur transition-colors hover:bg-black/55 md:left-8 md:top-7 md:h-9 md:w-9"
       >
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" className="h-4 w-4">
-          <path d="m15 19-7-7 7-7" />
-        </svg>
+        <Icon name="chevron-left" size={16} />
       </button>
 
       {/* 桌面端固定横图背景：置顶固定，滚动仍可见；底部由主色过渡层平滑接到整页底色 */}
@@ -651,15 +658,15 @@ export default function MetaPage() {
           </div>
         )}
 
-        <button
-          onClick={() => setSheet({ bgm: id })}
-          className="mt-3 inline-flex h-11 w-full max-w-[420px] items-center justify-center gap-2 rounded-full bg-white/85 px-6 text-[14.5px] font-semibold text-black shadow-[0_10px_30px_rgba(0,0,0,0.35)] ring-1 ring-white/20 backdrop-blur-lg transition-transform duration-200 hover:scale-[1.015] hover:bg-white/95 active:scale-[.98]"
-        >
-          <svg viewBox="0 0 24 24" fill="currentColor" className="h-4 w-4" aria-hidden="true">
-            <path d="M8 5.5v13a1 1 0 0 0 1.52.85l10-6.5a1 1 0 0 0 0-1.7l-10-6.5A1 1 0 0 0 8 5.5Z" />
-          </svg>
-          订阅
-        </button>
+        {!nonJapanese && (
+          <button
+            onClick={() => setSheet({ bgm: id })}
+            className="mt-3 inline-flex h-11 w-full max-w-[420px] items-center justify-center gap-2 rounded-full bg-white/85 px-6 text-[14.5px] font-semibold text-black shadow-[0_10px_30px_rgba(0,0,0,0.35)] ring-1 ring-white/20 backdrop-blur-lg transition-transform duration-200 hover:scale-[1.015] hover:bg-white/95 active:scale-[.98]"
+          >
+            <Icon name="play" size={16} />
+            订阅
+          </button>
+        )}
 
         <CollectionBar bgm={id} className="mt-3" />
 
@@ -672,7 +679,7 @@ export default function MetaPage() {
       <div className="sticky top-0 z-20 mt-2">
         <div className="flex justify-center py-2">
           <div className="no-scrollbar flex max-w-[900px] items-center gap-1 overflow-x-auto rounded-full bg-black/20 px-1.5 py-1 ring-1 ring-white/10 backdrop-blur-xl">
-            {TABS.map((t) => (
+            {tabs.map((t) => (
               <button
                 key={t.id}
                 onClick={() => setTab(t.id)}
@@ -688,7 +695,7 @@ export default function MetaPage() {
       </div>
 
       <div className="mx-auto max-w-[1100px] px-5 pt-1 sm:px-8">
-        {tab === 'groups' && <GroupsTab rel={rel} onPick={(group) => setSheet({ bgm: id, group })} />}
+        {!nonJapanese && tab === 'groups' && <GroupsTab rel={rel} onPick={(group) => setSheet({ bgm: id, group })} />}
         {tab === 'characters' && <CharactersTab characters={meta.characters || []} />}
         {tab === 'relations' && <RelationsTab relations={meta.relations || []} />}
       </div>
@@ -736,12 +743,12 @@ export default function MetaPage() {
 
               {/* 桌面端此前没有订阅入口（只有移动端有），这里补上同一个主按钮 */}
               <div className="mt-4 flex flex-wrap items-center gap-2">
-                <button onClick={() => setSheet({ bgm: id })} className="inline-flex h-9 items-center gap-1.5 rounded-full bg-white/80 px-4 text-[13px] font-semibold text-black ring-1 ring-white/20 backdrop-blur-lg transition-colors hover:bg-white/95">
-                  <svg viewBox="0 0 24 24" fill="currentColor" className="h-3.5 w-3.5" aria-hidden="true">
-                    <path d="M8 5.5v13a1 1 0 0 0 1.52.85l10-6.5a1 1 0 0 0 0-1.7l-10-6.5A1 1 0 0 0 8 5.5Z" />
-                  </svg>
-                  订阅
-                </button>
+                {!nonJapanese && (
+                  <button onClick={() => setSheet({ bgm: id })} className="inline-flex h-9 items-center gap-1.5 rounded-full bg-white/80 px-4 text-[13px] font-semibold text-black ring-1 ring-white/20 backdrop-blur-lg transition-colors hover:bg-white/95">
+                    <Icon name="play" size={14} />
+                    订阅
+                  </button>
+                )}
                 <CollectionBar bgm={id} />
               </div>
 
@@ -757,7 +764,7 @@ export default function MetaPage() {
         <div className="sticky top-0 z-20 mt-4">
           <div className="mx-auto flex max-w-[1600px] px-5 py-2 sm:px-8 lg:px-10">
             <div className="no-scrollbar flex gap-1 overflow-x-auto rounded-full bg-black/20 px-1.5 py-1 ring-1 ring-white/10 backdrop-blur-xl">
-              {TABS.map((t) => (
+              {tabs.map((t) => (
                 <button
                   key={t.id}
                   onClick={() => setTab(t.id)}
@@ -773,7 +780,7 @@ export default function MetaPage() {
         </div>
 
         <div className="mx-auto max-w-[1600px] px-5 pt-1 sm:px-8 lg:px-10">
-          {tab === 'groups' && <GroupsTab rel={rel} onPick={(group) => setSheet({ bgm: id, group })} />}
+          {!nonJapanese && tab === 'groups' && <GroupsTab rel={rel} onPick={(group) => setSheet({ bgm: id, group })} />}
           {tab === 'characters' && <CharactersTab characters={meta.characters || []} />}
           {tab === 'relations' && <RelationsTab relations={meta.relations || []} />}
         </div>

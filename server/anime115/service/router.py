@@ -102,6 +102,7 @@ class RuleBody(BaseModel):
     subtitles: list[str] = Field(default_factory=list)
     subtitle_tags: list[str] = Field(default_factory=list)
     subtitle_effect: str = ""
+    include: list[str] = Field(default_factory=list)
     exclude: list[str] = Field(default_factory=list)
     limit_mode: str = "new"
     recent_n: int = 1
@@ -341,6 +342,27 @@ def build_router(engine) -> APIRouter:
     async def covers_ranks_set(body: dict[str, Any]) -> dict[str, Any]:
         try:
             return await engine.set_cover_ranks(body.get("ranks"))
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/covers/selection")
+    async def covers_selection_set(body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await engine.set_cover_selection(body.get("selection"))
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/covers/collection-source")
+    async def covers_collection_source(body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await engine.set_collection_cover_source(body.get("use_tmdb"))
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/covers/search")
+    async def covers_search(q: str) -> dict[str, Any]:
+        try:
+            return await engine.cover_search(q)
         except ServiceError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

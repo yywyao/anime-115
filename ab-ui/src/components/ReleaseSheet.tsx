@@ -6,6 +6,7 @@ import { useToast } from '../App'
 import type { BgmMeta, ReleaseItem, ReleasesResponse, SuggestResponse } from '../types'
 import MarqueeText from './MarqueeText'
 import StateBlock from './StateBlock'
+import Icon from './Icon'
 import { parseReleaseInfo, subtitleLabel, subtitleTokens } from '../releaseUtils'
 
 function fmtSize(n?: number) {
@@ -284,9 +285,7 @@ export default function ReleaseSheet({
             aria-label="关闭"
             className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-fg-3 hover:bg-surface-3 hover:text-white"
           >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" className="h-4 w-4">
-              <path d="M6 6l12 12M18 6 6 18" />
-            </svg>
+            <Icon name="close" size={16} />
           </button>
         </div>
 

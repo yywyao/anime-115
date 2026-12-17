@@ -4,6 +4,7 @@ import { useToast } from '../App'
 import type { GroupRankItem, Rule } from '../types'
 import ConfirmDialog from './ConfirmDialog'
 import StateBlock from './StateBlock'
+import Icon from './Icon'
 
 interface Draft {
   id?: string
@@ -16,11 +17,25 @@ interface Draft {
   subtitles: string[]
   subtitle_tags: string[]
   subtitle_effect: string
+  include: string
   exclude: string
   limit_mode: 'new' | 'recent_n'
   recent_n: number
   auto_subscribe: boolean
 }
+
+const EXCLUDE_PRESETS = [
+  { label: '排除合集', pattern: '\\d+-\\d+' },
+  { label: '排除 720p', pattern: '720' },
+  { label: '排除 B站源', pattern: '[Bb]ilibili|[Bb]-Global' },
+  { label: '排除 Baha', pattern: '[Bb]aha' },
+  { label: '排除繁中', pattern: '繁|CHT' },
+]
+const INCLUDE_PRESETS = [
+  { label: '1080p/1080P', pattern: '1080[Pp]' },
+  { label: '简体中文', pattern: '简|CHS' },
+  { label: 'ASS 字样', pattern: 'ASS' },
+]
 
 const RES_OPTIONS = ['1080p', '720p']
 const SUB_LABELS: Record<string, string> = { CHS: '简中', CHT: '繁中', JP: '日文', EN: '英文' }
@@ -36,6 +51,7 @@ function emptyDraft(): Draft {
     subtitles: [],
     subtitle_tags: [],
     subtitle_effect: '',
+    include: '',
     exclude: '',
     limit_mode: 'new',
     recent_n: 1,
@@ -55,7 +71,8 @@ function toDraft(r: Rule): Draft {
     subtitles: [...(r.subtitles || [])],
     subtitle_tags: [...(r.subtitle_tags || [])],
     subtitle_effect: r.subtitle_effect || '',
-    exclude: (r.exclude || []).join(', '),
+    include: (r.include || []).join('\n'),
+    exclude: (r.exclude || []).join('\n'),
     limit_mode: r.limit_mode,
     recent_n: r.recent_n,
     auto_subscribe: r.auto_subscribe,
@@ -63,10 +80,12 @@ function toDraft(r: Rule): Draft {
 }
 
 function splitList(v: string): string[] {
-  return v
-    .split(/[,，]/)
-    .map((x) => x.trim())
-    .filter(Boolean)
+  const out: string[] = []
+  for (const line of v.split(/\r?\n/)) {
+    const t = line.trim()
+    if (t && !out.includes(t)) out.push(t)
+  }
+  return out
 }
 
 function subLabel(v: string) {
@@ -86,7 +105,8 @@ function summary(r: Rule): string {
     r.resolutions.length ? r.resolutions.join(' / ') : '任意分辨率',
     subParts.length ? subParts.join(' / ') : '',
     r.limit_mode === 'recent_n' ? `补最近 ${r.recent_n} 集` : '只追新',
-    r.exclude.length ? `排除 ${r.exclude.join(' / ')}` : '',
+    r.include?.length ? `包含 ${r.include.slice(0, 2).join(' / ')}${r.include.length > 2 ? ' …' : ''}` : '',
+    r.exclude.length ? `排除 ${r.exclude.slice(0, 2).join(' / ')}${r.exclude.length > 2 ? ' …' : ''}` : '',
   ]
     .filter(Boolean)
     .join(' · ')
@@ -160,6 +180,13 @@ export default function RulesPanel() {
     setDraft({ ...draft, subtitle_effect: draft.subtitle_effect === 'ass' ? '' : 'ass' })
   }
 
+  function addPattern(field: 'include' | 'exclude', pattern: string) {
+    if (!draft) return
+    const cur = splitList(draft[field])
+    if (cur.includes(pattern)) return
+    setDraft({ ...draft, [field]: [...cur, pattern].join('\n') })
+  }
+
   async function save() {
     if (!draft) return
     if (!draft.name.trim()) {
@@ -179,6 +206,7 @@ export default function RulesPanel() {
         subtitles: draft.subtitles,
         subtitle_tags: draft.subtitle_tags,
         subtitle_effect: draft.subtitle_effect,
+        include: splitList(draft.include),
         exclude: splitList(draft.exclude),
         limit_mode: draft.limit_mode,
         recent_n: draft.recent_n,
@@ -273,6 +301,7 @@ export default function RulesPanel() {
                 />
               </div>
 
+              <div className="text-[11.5px] font-semibold text-fg-2">匹配条件</div>
               <div>
                 <span className="label">字幕组优先级（从高到低，按顺序匹配）</span>
                 {draft.groups.length === 0 ? (
@@ -293,7 +322,7 @@ export default function RulesPanel() {
                           onClick={() => moveGroup(i, -1)}
                           aria-label={`把 ${g} 上移`}
                         >
-                          ↑
+                          <Icon name="chevron-up" size={14} />
                         </button>
                         <button
                           className={iconBtn}
@@ -301,14 +330,14 @@ export default function RulesPanel() {
                           onClick={() => moveGroup(i, 1)}
                           aria-label={`把 ${g} 下移`}
                         >
-                          ↓
+                          <Icon name="chevron-down" size={14} />
                         </button>
                         <button
-                          className="grid h-8 w-7 place-items-center rounded-md text-fg-3 transition-colors hover:bg-surface-3 hover:text-red-300"
+                          className="grid h-8 w-7 place-items-center rounded-md text-fg-3 transition-colors hover:bg-red-500/15 hover:text-red-300"
                           onClick={() => removeGroup(i)}
                           aria-label={`移除 ${g}`}
                         >
-                          ×
+                          <Icon name="trash" size={14} />
                         </button>
                       </div>
                     ))}
@@ -333,6 +362,7 @@ export default function RulesPanel() {
                 </div>
               </div>
 
+              <div className="text-[11.5px] font-semibold text-fg-2">字幕筛选</div>
               <div>
                 <span className="label">字幕语言（可多选，命中任一即可）</span>
                 <div className="flex flex-wrap gap-1.5">
@@ -403,19 +433,65 @@ export default function RulesPanel() {
                   )}
                 </div>
               </div>
-              <div>
-                <label className="label" htmlFor="rule-exclude">
-                  排除关键词（逗号分隔）
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="label !mb-0" htmlFor="rule-exclude">
+                  标题正则过滤
                 </label>
-                <input
+                <span className="text-[11px] text-fg-4">一条一行，忽略大小写</span>
+              </div>
+              <div>
+                <label className="mb-1.5 block text-[12px] text-fg-2" htmlFor="rule-include">
+                  包含规则（命中任一即可，留空不限制）
+                </label>
+                <textarea
+                  id="rule-include"
+                  className="input min-h-[68px] resize-y !py-2 font-mono text-[12px] leading-5"
+                  value={draft.include}
+                  onChange={(e) => setDraft({ ...draft, include: e.target.value })}
+                  placeholder="例如：1080[Pp]"
+                />
+                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                  {INCLUDE_PRESETS.map((p) => (
+                    <button
+                      key={p.label}
+                      type="button"
+                      className="filter-chip"
+                      onClick={() => addPattern('include', p.pattern)}
+                    >
+                      + {p.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <label className="mb-1.5 block text-[12px] text-fg-2" htmlFor="rule-exclude">
+                  排除规则（命中任一即过滤）
+                </label>
+                <textarea
                   id="rule-exclude"
-                  className="input"
+                  className="input min-h-[68px] resize-y !py-2 font-mono text-[12px] leading-5"
                   value={draft.exclude}
                   onChange={(e) => setDraft({ ...draft, exclude: e.target.value })}
-                  placeholder="合集, BDRip"
+                  placeholder={'例如：720\n[Bb]aha\n\\d+-\\d+'}
                 />
+                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                  {EXCLUDE_PRESETS.map((p) => (
+                    <button
+                      key={p.label}
+                      type="button"
+                      className="filter-chip"
+                      onClick={() => addPattern('exclude', p.pattern)}
+                    >
+                      + {p.label}
+                    </button>
+                  ))}
+                </div>
               </div>
-              <div className="flex flex-wrap items-center gap-5 pt-1 text-[12.5px] text-fg-2">
+              <div className="text-[11px] leading-4 text-fg-4">
+                支持正则表达式；包含与排除同时存在时，先满足包含再应用排除。
+              </div>
+              <div className="text-[11.5px] font-semibold text-fg-2">执行策略</div>
+              <div className="flex flex-wrap items-center gap-5 text-[12.5px] text-fg-2">
                 <label className="inline-flex cursor-pointer items-center gap-2">
                   <input
                     type="checkbox"
@@ -484,7 +560,9 @@ export default function RulesPanel() {
                       }`}
                     >
                       <span className="min-w-0 flex-1 truncate text-[12px] text-fg-2">{it.group}</span>
-                      <span className="w-4 shrink-0 text-center text-[13px] text-fg-4">{picked ? '✓' : '+'}</span>
+                      <span className="grid h-5 w-5 shrink-0 place-items-center text-fg-3">
+                        <Icon name={picked ? 'check' : 'plus'} size={14} />
+                      </span>
                     </button>
                   )
                 })}
@@ -530,7 +608,7 @@ export default function RulesPanel() {
                 aria-label={`把规则「${r.name}」上移`}
                 onClick={() => move(i, -1)}
               >
-                ↑
+                <Icon name="chevron-up" size={14} />
               </button>
               <button
                 className={iconBtn}
@@ -539,7 +617,7 @@ export default function RulesPanel() {
                 aria-label={`把规则「${r.name}」下移`}
                 onClick={() => move(i, 1)}
               >
-                ↓
+                <Icon name="chevron-down" size={14} />
               </button>
               <button className="row-action" onClick={() => toggle(r)} title={r.enabled ? '停用' : '启用'}>
                 {r.enabled ? '停用' : '启用'}

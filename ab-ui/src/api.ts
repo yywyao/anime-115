@@ -27,6 +27,9 @@ import type {
   TransferResponse,
   UpdateStatus,
   FeedbackReport,
+  CoverPrefs,
+  CoverSelection,
+  CoverSearchItem,
 } from './types'
 
 const API = '/api/v1'
@@ -165,11 +168,20 @@ export const api = {
     })
   },
 
-  coverPrefs(): Promise<{ ok: boolean; prefs: any }> {
+  coverPrefs(): Promise<{ ok: boolean; prefs: CoverPrefs }> {
     return request(`${APP}/covers/prefs`)
   },
-  saveCoverRanks(ranks: any): Promise<{ ok: boolean; prefs: any }> {
+  saveCoverRanks(ranks: any): Promise<{ ok: boolean; prefs: CoverPrefs }> {
     return request(`${APP}/covers/ranks`, { method: 'POST', body: JSON.stringify({ ranks }) })
+  },
+  saveCoverSelection(selection: CoverSelection): Promise<{ ok: boolean; prefs: CoverPrefs }> {
+    return request(`${APP}/covers/selection`, { method: 'POST', body: JSON.stringify({ selection }) })
+  },
+  setCollectionCoverSource(use_tmdb: boolean): Promise<{ ok: boolean; collection_use_tmdb: boolean; prefs: CoverPrefs }> {
+    return request(`${APP}/covers/collection-source`, { method: 'POST', body: JSON.stringify({ use_tmdb }) })
+  },
+  coverSearch(q: string, signal?: AbortSignal): Promise<{ ok: boolean; items: CoverSearchItem[] }> {
+    return request(`${APP}/covers/search?q=${encodeURIComponent(q)}`, { signal })
   },
   coverCandidates(bgm: number): Promise<any> {
     return request(`${APP}/covers/candidates/${bgm}`)

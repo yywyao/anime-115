@@ -107,8 +107,8 @@ export default function CalendarPage() {
 
   return (
     <div className="pb-24">
-      <header className="sticky top-0 z-sticky bg-surface-0/90 px-5 pb-3 pt-[calc(1.5rem+env(safe-area-inset-top))] backdrop-blur-xl sm:px-8 md:pt-6 lg:px-10">
-        <div className="mx-auto w-full max-w-[1600px]">
+      <header className="page-sticky-head">
+        <div className="page-sticky-inner">
           <div className="flex items-start justify-between gap-3">
             <div>
               <h1 className="page-title">放送日历</h1>
@@ -159,7 +159,7 @@ export default function CalendarPage() {
         </div>
       </header>
 
-      <div className="mx-auto max-w-[1600px] px-5 pt-5 sm:px-8 lg:px-10">
+      <div className="page-body">
         {totalCount === 0 ? (
           <StateBlock
             kind="empty"

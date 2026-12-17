@@ -2202,47 +2202,185 @@ class Engine:
         else:
             want = "" if pref == "none" else pref
             order = [want] + [x for x in ("", "ja", "zh") if x != want]
-        idx = max(1, min(3, int(rank or 1))) - 1
+        idx = max(1, min(10, int(rank or 1))) - 1
         for lang in order:
             lst = candidates.get(lang) or []
             if lst:
                 return lst[min(idx, len(lst) - 1)]
         return None
 
-    def _cover_prefs_file(self) -> Path:
-        # 状态根目录由 Web 容器可写（meta 目录归采集器所有，权限隔离）
-        return self.TMDB_PREFS_FILE.parent / "cover-prefs.json"
+    @staticmethod
+    def _stable_pick_index(key: str, count: int) -> int:
+        if count <= 1:
+            return 0
+        digest = hashlib.sha256(key.encode("utf-8")).digest()
+        return int.from_bytes(digest[:8], "big") % count
+
+    def _pick_lang_art_selected(
+        self,
+        candidates: dict[str, list[str]],
+        pref: str,
+        selection: dict[str, Any],
+        *,
+        key: str,
+        cat: str,
+    ) -> str | None:
+        if pref == "none":
+            order = ["", "ja", "zh"]
+        else:
+            want = "" if pref == "none" else pref
+            order = [want] + [x for x in ("", "ja", "zh") if x != want]
+        cell = (selection.get(cat) or {}).get(pref) or self._default_selection_cell()
+        for lang in order:
+            lst = candidates.get(lang) or []
+            if not lst:
+                continue
+            n = len(lst)
+            mode = cell.get("mode") or "fixed"
+            if mode == "top_random":
+                top = max(1, min(10, int(cell.get("top") or 10)))
+                pool = lst[: min(top, n)]
+                return pool[self._stable_pick_index(f"{key}:{cat}:{lang}", len(pool))]
+            if mode == "custom_random":
+                picks = [int(p) for p in (cell.get("picks") or []) if isinstance(p, int) and 1 <= p <= n]
+                if picks:
+                    pool = [lst[p - 1] for p in picks]
+                    return pool[self._stable_pick_index(f"{key}:{cat}:{lang}", len(pool))]
+                return lst[0]
+            rank = max(1, min(10, int(cell.get("rank") or 1)))
+            return lst[min(rank, n) - 1]
+        return None
 
     @staticmethod
-    def _cover_prefs_default() -> dict[str, Any]:
+    def _default_selection_cell() -> dict[str, Any]:
+        return {"mode": "fixed", "rank": 1, "top": 10, "picks": []}
+
+    @classmethod
+    def _default_selection(cls) -> dict[str, dict[str, dict[str, Any]]]:
         return {
-            "ranks": {
-                "poster": {"none": 1, "zh": 1, "ja": 1, "en": 1},
-                "backdrop": {"none": 1, "zh": 1, "ja": 1, "en": 1},
-            },
-            "overrides": {},
-            "schemes": {},
-            "active_scheme": "",
+            cat: {lang: cls._default_selection_cell() for lang in ("none", "zh", "ja", "en")}
+            for cat in ("poster", "backdrop")
         }
 
-    def cover_prefs(self) -> dict[str, Any]:
-        out = self._cover_prefs_default()
-        try:
-            raw = json.loads(self._cover_prefs_file().read_text("utf-8"))
-        except (OSError, ValueError):
-            return out
+    @staticmethod
+    def _selection_ranks(selection: dict[str, Any]) -> dict[str, dict[str, int]]:
+        return {
+            cat: {
+                lang: int(((selection.get(cat) or {}).get(lang) or {}).get("rank") or 1)
+                for lang in ("none", "zh", "ja", "en")
+            }
+            for cat in ("poster", "backdrop")
+        }
+
+    def _normalize_selection_cell(self, raw: Any, *, strict: bool = False) -> dict[str, Any]:
+        default = self._default_selection_cell()
+        if raw is None:
+            return default
         if not isinstance(raw, dict):
-            return out
-        ranks = raw.get("ranks") if isinstance(raw.get("ranks"), dict) else {}
+            if strict:
+                raise ServiceError("封面选择策略不合法")
+            return default
+        mode = raw.get("mode") if isinstance(raw.get("mode"), str) else "fixed"
+        if mode not in ("fixed", "top_random", "custom_random"):
+            if strict:
+                raise ServiceError("封面选择模式不合法")
+            mode = "fixed"
+
+        def _int_field(name: str, default_value: int, lo: int, hi: int, label: str) -> int:
+            value = raw.get(name, default_value)
+            if value is None or value == "":
+                value = default_value
+            if isinstance(value, bool) or not isinstance(value, (int, str)) or (isinstance(value, str) and not value.strip().isdigit()):
+                if strict:
+                    raise ServiceError(f"封面{label}需为 {lo}-{hi} 的整数")
+                return default_value
+            try:
+                num = int(value.strip() if isinstance(value, str) else value)
+            except (TypeError, ValueError):
+                if strict:
+                    raise ServiceError(f"封面{label}需为 {lo}-{hi} 的整数")
+                return default_value
+            if num < lo or num > hi:
+                if strict:
+                    raise ServiceError(f"封面{label}需为 {lo}-{hi} 的整数")
+                return max(lo, min(hi, num))
+            return num
+
+        rank = _int_field("rank", 1, 1, 10, "排名")
+        top = _int_field("top", 10, 1, 10, "随机数量")
+        raw_picks = raw.get("picks", [])
+        picks: list[int] = []
+        if raw_picks is not None:
+            if not isinstance(raw_picks, list):
+                if strict:
+                    raise ServiceError("自选候选需为列表")
+            else:
+                for item in raw_picks:
+                    if isinstance(item, bool) or not isinstance(item, (int, str)) or (isinstance(item, str) and not item.strip().isdigit()):
+                        if strict:
+                            raise ServiceError("自选候选排名需为 1-10 的整数")
+                        continue
+                    try:
+                        num = int(item.strip() if isinstance(item, str) else item)
+                    except (TypeError, ValueError):
+                        if strict:
+                            raise ServiceError("自选候选排名需为 1-10 的整数")
+                        continue
+                    if num < 1 or num > 10:
+                        if strict:
+                            raise ServiceError("自选候选排名需为 1-10 的整数")
+                        continue
+                    if num not in picks:
+                        picks.append(num)
+        picks.sort()
+        if mode == "custom_random" and not picks:
+            if strict:
+                raise ServiceError("自选随机至少选择 1 张候选图")
+            mode = "fixed"
+            rank = 1
+        return {"mode": mode, "rank": rank, "top": top, "picks": picks}
+
+    def _normalize_selection(
+        self,
+        raw_sel: Any,
+        raw_ranks: Any = None,
+        *,
+        strict: bool = False,
+        apply_ranks_override: bool = False,
+    ) -> dict[str, dict[str, dict[str, Any]]]:
+        out = self._default_selection()
+        sel = raw_sel if isinstance(raw_sel, dict) else {}
+        ranks = raw_ranks if isinstance(raw_ranks, dict) else {}
         for cat in ("poster", "backdrop"):
-            src = ranks.get(cat) if isinstance(ranks.get(cat), dict) else {}
+            cat_sel = sel.get(cat) if isinstance(sel.get(cat), dict) else {}
+            cat_ranks = ranks.get(cat) if isinstance(ranks.get(cat), dict) else {}
             for lang in ("none", "zh", "ja", "en"):
-                try:
-                    r = int(src.get(lang, 1))
-                except (TypeError, ValueError):
-                    r = 1
-                out["ranks"][cat][lang] = r if 1 <= r <= 3 else 1
-        overrides = raw.get("overrides") if isinstance(raw.get("overrides"), dict) else {}
+                has_sel = isinstance(cat_sel, dict) and lang in cat_sel
+                cell = self._normalize_selection_cell(cat_sel.get(lang), strict=strict) if has_sel else self._default_selection_cell()
+                if lang in cat_ranks:
+                    rv = cat_ranks.get(lang)
+                    if isinstance(rv, bool) or not isinstance(rv, (int, str)) or (isinstance(rv, str) and not rv.strip().isdigit()):
+                        if strict:
+                            raise ServiceError("候选排名只能是 1-10")
+                        rv_num = None
+                    else:
+                        try:
+                            rv_num = int(rv.strip() if isinstance(rv, str) else rv)
+                        except (TypeError, ValueError):
+                            rv_num = None
+                    if rv_num is None:
+                        pass
+                    elif rv_num < 1 or rv_num > 10:
+                        if strict:
+                            raise ServiceError("候选排名只能是 1-10")
+                        rv_num = max(1, min(10, rv_num))
+                    if rv_num is not None and (not has_sel or (apply_ranks_override and rv_num != cell.get("rank"))):
+                        cell = {"mode": "fixed", "rank": rv_num, "top": int(cell.get("top") or 10), "picks": list(cell.get("picks") or [])}
+                out[cat][lang] = cell
+        return out
+
+    def _normalize_override_map(self, raw: Any) -> dict[str, dict[str, str]]:
+        overrides = raw if isinstance(raw, dict) else {}
         cleaned: dict[str, dict[str, str]] = {}
         for bgm, val in overrides.items():
             if not str(bgm).isdigit() or not isinstance(val, dict):
@@ -2254,17 +2392,75 @@ class Engine:
                     rec[cat] = p
             if rec:
                 cleaned[str(bgm)] = rec
-        out["overrides"] = cleaned
-        schemes = raw.get("schemes") if isinstance(raw.get("schemes"), dict) else {}
-        out["schemes"] = {str(k): v for k, v in schemes.items() if isinstance(v, dict) and len(str(k)) <= 60}
-        out["active_scheme"] = str(raw.get("active_scheme") or "")[:60]
+        return cleaned
+
+    def _cover_prefs_file(self) -> Path:
+        # 状态根目录由 Web 容器可写（meta 目录归采集器所有，权限隔离）
+        return self.TMDB_PREFS_FILE.parent / "cover-prefs.json"
+
+    @classmethod
+    def _cover_prefs_default(cls) -> dict[str, Any]:
+        selection = cls._default_selection()
+        return {
+            "version": 2,
+            "selection": selection,
+            "ranks": cls._selection_ranks(selection),
+            "overrides": {},
+            "schemes": {},
+            "active_scheme": "",
+            "collection_use_tmdb": False,
+        }
+
+    def _normalize_cover_data(
+        self,
+        raw: Any,
+        *,
+        strict: bool = False,
+        apply_ranks_override: bool = False,
+    ) -> dict[str, Any]:
+        out = self._cover_prefs_default()
+        if not isinstance(raw, dict):
+            return out
+        selection = self._normalize_selection(
+            raw.get("selection"), raw.get("ranks"), strict=strict, apply_ranks_override=apply_ranks_override
+        )
+        out["selection"] = selection
+        out["ranks"] = self._selection_ranks(selection)
+        out["overrides"] = self._normalize_override_map(raw.get("overrides"))
+        raw_schemes = raw.get("schemes") if isinstance(raw.get("schemes"), dict) else {}
+        schemes: dict[str, dict[str, Any]] = {}
+        for name, scheme in raw_schemes.items():
+            nm = str(name or "").strip()
+            if not nm or len(nm) > 60 or not isinstance(scheme, dict):
+                continue
+            sc_selection = self._normalize_selection(scheme.get("selection"), scheme.get("ranks"))
+            sc_out: dict[str, Any] = {
+                "selection": sc_selection,
+                "ranks": self._selection_ranks(sc_selection),
+                "overrides": self._normalize_override_map(scheme.get("overrides")),
+            }
+            if isinstance(scheme.get("updated_at"), (int, float)) and not isinstance(scheme.get("updated_at"), bool):
+                sc_out["updated_at"] = int(scheme.get("updated_at"))
+            schemes[nm] = sc_out
+        out["schemes"] = schemes
+        raw_active = raw.get("active_scheme")
+        out["active_scheme"] = str(raw_active)[:60] if isinstance(raw_active, str) and raw_active in schemes else ""
+        out["collection_use_tmdb"] = raw.get("collection_use_tmdb") if isinstance(raw.get("collection_use_tmdb"), bool) else False
         return out
 
+    def cover_prefs(self) -> dict[str, Any]:
+        try:
+            raw = json.loads(self._cover_prefs_file().read_text("utf-8"))
+        except (OSError, ValueError):
+            return self._cover_prefs_default()
+        return self._normalize_cover_data(raw)
+
     def _save_cover_prefs(self, data: dict[str, Any]) -> None:
+        normalized = self._normalize_cover_data(data, apply_ranks_override=True)
         path = self._cover_prefs_file()
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.parent / ".cover-prefs.tmp"
-        tmp.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
+        tmp.write_text(json.dumps(normalized, ensure_ascii=False), "utf-8")
         os.chmod(tmp, 0o644)
         os.replace(tmp, path)
         try:
@@ -2319,13 +2515,14 @@ class Engine:
         *,
         images: dict[str, Any] | None = None,
         bgm_fallback: str = "",
+        cover: dict[str, Any] | None = None,
     ) -> tuple[str, str | None]:
         """统一图片解析：同类型同尺寸回退，不跨 poster/backdrop 裁切。
-        顺序：单作品覆盖 → TMDB（所选语言 → 无字 → 日文 → 中文，按语言排名取候选）→ AniList 同类型 → BGM（仅海报）→ 占位。
+        顺序：单作品覆盖 → TMDB（所选语言 → 无字 → 日文 → 中文，按语言策略取候选）→ AniList 同类型 → BGM（仅海报）→ 占位。
         首次安装无 TMDB Key 且未自定义偏好时默认优先 BGM。
         """
         images = images or {}
-        cover = self.cover_prefs()
+        cover = cover or self.cover_prefs()
         try:
             bgm_key = str(int(item.get("bgm") or 0) or "")
         except (TypeError, ValueError):
@@ -2348,8 +2545,13 @@ class Engine:
         # 首次安装/升级无 TMDB Key 且未自定义偏好：默认优先 BGM 图片
         if cat == "poster" and not self._has_tmdb_key() and not self._prefs_customized() and bgm:
             return str(bgm), "bgm"
-        rank = int(((cover.get("ranks") or {}).get(cat) or {}).get(lang_pref, 1) or 1)
-        p = self._pick_lang_art_rank(candidates, lang_pref, rank)
+        p = self._pick_lang_art_selected(
+            candidates,
+            lang_pref,
+            cover.get("selection") or {},
+            key=bgm_key or "anon",
+            cat=cat,
+        )
         if p:
             return p, "tmdb"
         if anilist:
@@ -2358,12 +2560,18 @@ class Engine:
             return str(bgm), "bgm"
         return "", None
 
-    def _apply_image_prefs(self, item: dict[str, Any], prefs: dict[str, str] | None = None) -> dict[str, Any]:
+    def _apply_image_prefs(
+        self,
+        item: dict[str, Any],
+        prefs: dict[str, str] | None = None,
+        cover: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """按统一图片解析器选择竖图/横图（同尺寸回退，不裁切、不跨类型）。"""
         prefs = prefs or self._tmdb_prefs()
+        cover = cover or self.cover_prefs()
         out = dict(item)
-        poster, pfrom = self._resolve_image(item, "poster", prefs)
-        backdrop, bfrom = self._resolve_image(item, "backdrop", prefs)
+        poster, pfrom = self._resolve_image(item, "poster", prefs, cover=cover)
+        backdrop, bfrom = self._resolve_image(item, "backdrop", prefs, cover=cover)
         out["poster"] = poster
         out["backdrop"] = backdrop
         out["poster_from"] = pfrom
@@ -2455,11 +2663,119 @@ class Engine:
                 if lang not in src:
                     continue
                 v = src.get(lang)
-                if isinstance(v, bool) or not isinstance(v, int) or v < 1 or v > 3:
-                    raise ServiceError("候选排名只能是 1-3")
+                if isinstance(v, bool) or not isinstance(v, int) or v < 1 or v > 10:
+                    raise ServiceError("候选排名只能是 1-10")
+                cell = dict(data["selection"][cat][lang])
+                cell["mode"] = "fixed"
+                cell["rank"] = v
+                data["selection"][cat][lang] = cell
                 data["ranks"][cat][lang] = v
         self._save_cover_prefs(data)
-        return {"ok": True, "prefs": data}
+        return {"ok": True, "prefs": self.cover_prefs()}
+
+    async def set_cover_selection(self, selection: Any) -> dict[str, Any]:
+        if not isinstance(selection, dict):
+            raise ServiceError("封面选择策略配置不合法")
+        data = self.cover_prefs()
+        for cat in ("poster", "backdrop"):
+            src = selection.get(cat)
+            if src is None:
+                continue
+            if not isinstance(src, dict):
+                raise ServiceError("封面选择策略配置不合法")
+            for lang in ("none", "zh", "ja", "en"):
+                if lang not in src:
+                    continue
+                data["selection"][cat][lang] = self._normalize_selection_cell(src.get(lang), strict=True)
+        data["ranks"] = self._selection_ranks(data["selection"])
+        self._save_cover_prefs(data)
+        return {"ok": True, "prefs": self.cover_prefs()}
+
+    async def set_collection_cover_source(self, use_tmdb: Any) -> dict[str, Any]:
+        if not isinstance(use_tmdb, bool):
+            raise ServiceError("开关参数需为布尔值")
+        data = self.cover_prefs()
+        data["collection_use_tmdb"] = use_tmdb
+        self._save_cover_prefs(data)
+        return {"ok": True, "collection_use_tmdb": use_tmdb, "prefs": self.cover_prefs()}
+
+    def collection_posters(self, items: list[tuple[int, str]]) -> dict[int, str]:
+        """按统一图片解析器为收藏列表解析海报；未开启开关时返回空映射。"""
+        cover = self.cover_prefs()
+        if not cover.get("collection_use_tmdb"):
+            return {}
+        prefs = self._tmdb_prefs()
+        try:
+            idx = json.loads((self.META_DIR / "index.json").read_text("utf-8"))
+            idx_items = idx.get("items") if isinstance(idx.get("items"), dict) else {}
+        except (OSError, ValueError):
+            idx_items = {}
+        out: dict[int, str] = {}
+        for bgm, original in items:
+            it = idx_items.get(str(bgm))
+            if not isinstance(it, dict):
+                continue
+            merged = dict(it)
+            if original and not merged.get("poster_bgm"):
+                merged["poster_bgm"] = original
+            poster, _ = self._resolve_image(merged, "poster", prefs, cover=cover)
+            if poster:
+                out[int(bgm)] = poster
+        return out
+
+    async def cover_search(self, q: str) -> dict[str, Any]:
+        keyword = (q or "").strip()
+        if not keyword or len(keyword) > 60:
+            raise ServiceError("请输入 1-60 字的作品名称")
+        try:
+            idx = json.loads((self.META_DIR / "index.json").read_text("utf-8"))
+            idx_items = idx.get("items") if isinstance(idx.get("items"), dict) else {}
+        except (OSError, ValueError):
+            idx_items = {}
+        needle = _norm_name(keyword)
+        results: list[tuple[int, dict[str, Any]]] = []
+        for key, it in idx_items.items():
+            if not isinstance(it, dict):
+                continue
+            names = [it.get("name"), it.get("name_cn")]
+            if isinstance(it.get("aliases"), list):
+                names.extend(it.get("aliases") or [])
+            if isinstance(it.get("tmdb_titles"), list):
+                names.extend(it.get("tmdb_titles") or [])
+            norm_names = [_norm_name(x) for x in names if isinstance(x, str) and x.strip()]
+            if not any(needle in n for n in norm_names if n):
+                continue
+            try:
+                bgm = int(it.get("bgm") or key)
+            except (TypeError, ValueError):
+                continue
+            exact = any(needle == n for n in norm_names)
+            starts = any(n.startswith(needle) for n in norm_names)
+            rank_score = 0 if exact else (1 if starts else 2)
+            try:
+                score = float(it.get("score") or 0)
+            except (TypeError, ValueError):
+                score = 0.0
+            date = str(it.get("date") or "")
+            targets = it.get("tmdb") if isinstance(it.get("tmdb"), list) else []
+            tmdb_refs = []
+            for t in targets:
+                if isinstance(t, dict) and t.get("kind") and t.get("id"):
+                    tmdb_refs.append({"kind": str(t.get("kind")), "id": int(t.get("id")), "season": t.get("season")})
+            row = {
+                "bgm": bgm,
+                "name": it.get("name") or "",
+                "name_cn": it.get("name_cn") or "",
+                "year": date[:4] if date else "",
+                "date": date,
+                "score": score or None,
+                "poster": it.get("poster") or "",
+                "mapped": bool(targets),
+                "tmdb": tmdb_refs,
+            }
+            results.append((rank_score, row))
+        results.sort(key=lambda pair: (pair[0], -(pair[1].get("score") or 0), -pair[1]["bgm"]))
+        return {"ok": True, "items": [row for _, row in results[:20]]}
 
     async def set_cover_override(self, bgm: int, poster: Any = None, backdrop: Any = None) -> dict[str, Any]:
         try:
@@ -2498,13 +2814,14 @@ class Engine:
             raise ServiceError("方案名称需为 1-40 个字")
         data = self.cover_prefs()
         data["schemes"][nm] = {
+            "selection": json.loads(json.dumps(data["selection"])),
             "ranks": json.loads(json.dumps(data["ranks"])),
             "overrides": json.loads(json.dumps(data["overrides"])),
             "updated_at": int(time.time()),
         }
         data["active_scheme"] = nm
         self._save_cover_prefs(data)
-        return {"ok": True, "name": nm, "prefs": data}
+        return {"ok": True, "name": nm, "prefs": self.cover_prefs()}
 
     async def apply_cover_scheme(self, name: str) -> dict[str, Any]:
         nm = (name or "").strip()
@@ -2512,11 +2829,13 @@ class Engine:
         scheme = data["schemes"].get(nm)
         if not isinstance(scheme, dict):
             raise ServiceError("方案不存在")
-        data["ranks"] = json.loads(json.dumps(scheme.get("ranks") or self._cover_prefs_default()["ranks"]))
+        selection = self._normalize_selection(scheme.get("selection"), scheme.get("ranks"))
+        data["selection"] = selection
+        data["ranks"] = self._selection_ranks(selection)
         data["overrides"] = json.loads(json.dumps(scheme.get("overrides") or {}))
         data["active_scheme"] = nm
         self._save_cover_prefs(data)
-        return {"ok": True, "prefs": data}
+        return {"ok": True, "prefs": self.cover_prefs()}
 
     async def delete_cover_scheme(self, name: str) -> dict[str, Any]:
         nm = (name or "").strip()
@@ -2527,12 +2846,12 @@ class Engine:
         if data.get("active_scheme") == nm:
             data["active_scheme"] = ""
         self._save_cover_prefs(data)
-        return {"ok": True, "prefs": data}
+        return {"ok": True, "prefs": self.cover_prefs()}
 
     async def reset_cover_prefs(self) -> dict[str, Any]:
         data = self._cover_prefs_default()
         self._save_cover_prefs(data)
-        return {"ok": True, "prefs": data}
+        return {"ok": True, "prefs": self.cover_prefs()}
 
     async def set_tmdb_key(self, value: str) -> dict[str, Any]:
         key = (value or "").strip()
@@ -2625,10 +2944,11 @@ class Engine:
             for k in ("poster_tl", "backdrop_tl"):
                 if it.get(k):
                     data[k] = it.get(k)
-            for k in ("poster_anilist", "backdrop_anilist", "anilist_id"):
+            for k in ("poster_anilist", "backdrop_anilist", "anilist_id", "region"):
                 if it.get(k):
                     data[k] = it.get(k)
             prefs = self._tmdb_prefs()
+            cover = self.cover_prefs()
             images = data.get("images") if isinstance(data.get("images"), dict) else {}
             merged = dict(it)
             for cat in ("poster", "backdrop"):
@@ -2648,8 +2968,8 @@ class Engine:
             if not merged.get("poster_bgm") and isinstance(data.get("subject"), dict):
                 simg = data["subject"].get("images") if isinstance(data["subject"].get("images"), dict) else {}
                 merged["poster_bgm"] = simg.get("large") or simg.get("medium") or simg.get("common") or ""
-            pp, pfrom = self._resolve_image(merged, "poster", prefs)
-            bb, bfrom = self._resolve_image(merged, "backdrop", prefs)
+            pp, pfrom = self._resolve_image(merged, "poster", prefs, cover=cover)
+            bb, bfrom = self._resolve_image(merged, "backdrop", prefs, cover=cover)
             data["preferred_poster"] = pp
             data["preferred_backdrop"] = bb
             data["preferred_poster_from"] = pfrom
@@ -3044,6 +3364,20 @@ class Engine:
                     out.append(t)
             return out
 
+        def pattern_list(v):
+            if isinstance(v, str):
+                v = v.splitlines()
+            if not isinstance(v, list):
+                return []
+            out: list[str] = []
+            for x in v:
+                t = str(x).strip()
+                if t and len(t) <= 200 and t not in out:
+                    out.append(t)
+                if len(out) >= 50:
+                    break
+            return out
+
         name = str(raw.get("name") or "").strip() or "未命名规则"
         mode = raw.get("limit_mode") if raw.get("limit_mode") in ("new", "recent_n") else "new"
         try:
@@ -3073,7 +3407,8 @@ class Engine:
             "subtitles": [x.upper() for x in str_list(raw.get("subtitles"))],
             "subtitle_tags": [x for x in str_list(raw.get("subtitle_tags")) if x in naming.SUBTITLE_ALL_TAGS],
             "subtitle_effect": "ass" if str(raw.get("subtitle_effect") or "").lower() == "ass" else "",
-            "exclude": str_list(raw.get("exclude")),
+            "include": pattern_list(raw.get("include")),
+            "exclude": pattern_list(raw.get("exclude")),
             "limit_mode": mode,
             "recent_n": recent_n,
             "auto_subscribe": bool(raw.get("auto_subscribe", True)),
@@ -3087,10 +3422,20 @@ class Engine:
         rules.sort(key=lambda r: (int(r.get("priority") or 0), r.get("name") or ""))
         return rules
 
+    @staticmethod
+    def _validate_rule_patterns(rec: dict[str, Any]) -> None:
+        for label, key in (("包含", "include"), ("排除", "exclude")):
+            for pattern in rec.get(key) or []:
+                try:
+                    re.compile(str(pattern), re.IGNORECASE)
+                except re.error as exc:
+                    raise ServiceError(f"{label}正则无效「{pattern}」：{exc.msg}") from exc
+
     async def save_rule(self, body: dict[str, Any]) -> dict[str, Any]:
         rules = await self.get_rules()
         rid = str(body.get("id") or "").strip()
         rec = self._norm_rule(dict(body), len(rules))
+        self._validate_rule_patterns(rec)
         hit = next((i for i, r in enumerate(rules) if r.get("id") == rid), None) if rid else None
         if hit is None:
             base = rec["priority"]
@@ -3128,12 +3473,25 @@ class Engine:
         subs = [str(x).upper() for x in (rule.get("subtitles") or []) if str(x).strip()]
         sub_tags = [str(x) for x in (rule.get("subtitle_tags") or []) if str(x).strip()]
         sub_effect = str(rule.get("subtitle_effect") or "").lower()
-        excl = [str(x).lower() for x in (rule.get("exclude") or []) if str(x).strip()]
+
+        def compiled(values) -> list[re.Pattern[str]]:
+            out: list[re.Pattern[str]] = []
+            for value in values or []:
+                try:
+                    out.append(re.compile(str(value), re.IGNORECASE))
+                except re.error:
+                    continue
+            return out
+
+        includes = compiled(rule.get("include"))
+        excludes = compiled(rule.get("exclude"))
         low_res = [r.lower() for r in resolutions]
 
         def ok(it: dict[str, Any]) -> bool:
             title = str(it.get("title") or "")
-            if excl and any(k in title.lower() for k in excl):
+            if includes and not any(rx.search(title) for rx in includes):
+                return False
+            if excludes and any(rx.search(title) for rx in excludes):
                 return False
             if resolutions and str(it.get("resolution") or "").lower() not in low_res:
                 return False
@@ -3179,7 +3537,7 @@ class Engine:
         供自动追番构造蜜柑搜索 RSS 订阅。"""
         out: dict[str, Any] = {"bgm": bgm, "rule": None, "group": None, "resolution": None,
                                "limit_mode": "new", "recent_n": 1, "auto_subscribe": False, "subtitles": [],
-                               "subtitle_tags": [], "subtitle_effect": "", "fallback": False, "reason": ""}
+                               "subtitle_tags": [], "subtitle_effect": "", "include": [], "exclude": [], "fallback": False, "reason": ""}
         if not isinstance(bgm, int) or bgm <= 0:
             out["reason"] = "invalid_bgm"
             return out
@@ -3216,6 +3574,8 @@ class Engine:
                     "subtitles": rule.get("subtitles") or [],
                     "subtitle_tags": rule.get("subtitle_tags") or [],
                     "subtitle_effect": rule.get("subtitle_effect") or "",
+                    "include": rule.get("include") or [],
+                    "exclude": rule.get("exclude") or [],
                 })
                 return out
         # 回退：按启用规则（已按 priority 排序）的首选字幕组 / 分辨率
@@ -3232,6 +3592,8 @@ class Engine:
             "subtitles": rule.get("subtitles") or [],
             "subtitle_tags": rule.get("subtitle_tags") or [],
             "subtitle_effect": rule.get("subtitle_effect") or "",
+            "include": rule.get("include") or [],
+            "exclude": rule.get("exclude") or [],
             "fallback": True,
             "reason": "暂无匹配片源，已按规则首选字幕组/分辨率生成搜索订阅",
         })
@@ -3318,6 +3680,7 @@ class Engine:
         week_map: dict[int, list[dict[str, Any]]] = {w: [] for w in range(1, 8)}
         week_seen: set[int] = set()
         prefs = self._tmdb_prefs()
+        cover = self.cover_prefs()
         for raw_it in (raw.get("items") or {}).values():
             if not (
                 isinstance(raw_it, dict)
@@ -3326,7 +3689,7 @@ class Engine:
                 and (raw_it.get("poster") or raw_it.get("backdrop"))
             ):
                 continue
-            it = self._apply_image_prefs(raw_it, prefs)
+            it = self._apply_image_prefs(raw_it, prefs, cover=cover)
             if it.get("has_res") is True:
                 items.append(it)
             if not _is_jp_anime(it):

@@ -137,7 +137,7 @@ export default function SystemUpdateCard() {
           {st.release_notes ? (
             <details className="mt-2 text-[11.5px] text-fg-3">
               <summary className="cursor-pointer select-none hover:text-fg-1">更新说明</summary>
-              <pre className="mt-2 max-h-40 overflow-y-auto whitespace-pre-wrap rounded-lg bg-surface-2/60 p-2 font-sans leading-5">
+              <pre className="mt-2 max-h-40 overflow-y-auto whitespace-pre-wrap rounded-lg bg-surface-2 p-2 font-sans leading-5">
                 {st.release_notes}
               </pre>
             </details>

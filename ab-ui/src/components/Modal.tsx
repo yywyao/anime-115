@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { createPortal } from 'react-dom'
+import Icon from './Icon'
 
 const FOCUSABLE =
   'a[href],button:not([disabled]),input:not([disabled]),textarea:not([disabled]),select:not([disabled]),[tabindex]:not([tabindex="-1"])'
@@ -89,9 +90,7 @@ export default function Modal({
               className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-fg-3 transition hover:bg-surface-4 hover:text-fg-1"
               aria-label="关闭"
             >
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" className="h-[18px] w-[18px]">
-                <path d="M18 6 6 18M6 6l12 12" />
-              </svg>
+              <Icon name="close" size={18} />
             </button>
           </div>
         )}

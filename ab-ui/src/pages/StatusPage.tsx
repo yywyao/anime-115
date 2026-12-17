@@ -92,7 +92,7 @@ function fmtBytes(n?: number) {
 
 function MetricCard({ label, value, sub, tone = 'text-fg-1' }: { label: string; value: string; sub?: string; tone?: string }) {
   return (
-    <div className="rounded-2xl border border-white/8 bg-surface-2 px-4 py-3.5">
+    <div className="rounded-xl bg-surface-2 px-4 py-3.5">
       <div className="text-[11.5px] text-fg-4">{label}</div>
       <div className={`mt-1.5 truncate text-[21px] font-semibold tabular-nums ${tone}`}>{value}</div>
       {sub ? <div className="mt-1 truncate text-[11px] text-fg-4">{sub}</div> : null}
@@ -179,14 +179,14 @@ export default function StatusPage() {
           <button
             type="button"
             onClick={() => setAuto((v) => !v)}
-            className={`rounded-lg px-3 py-1.5 text-[12px] transition-colors ${auto ? 'bg-brand-500/15 text-brand-300' : 'bg-surface-2 text-fg-3'}`}
+            className={`btn-ghost btn-sm ${auto ? '!bg-brand-500/15 !text-brand-300' : ''}`}
           >
             {auto ? '自动刷新中' : '自动刷新已暂停'}
           </button>
           <button
             type="button"
             onClick={load}
-            className="rounded-lg bg-surface-3 px-3 py-1.5 text-[12px] text-fg-2 transition-colors hover:text-white"
+            className="btn-ghost btn-sm"
           >
             刷新
           </button>
@@ -213,7 +213,7 @@ export default function StatusPage() {
         <MetricCard label="磁盘占用" value={`${sys.disk?.used_percent ?? 0}%`} sub={`剩余 ${fmtBytes(sys.disk?.free_bytes)}`} />
       </div>
 
-      <section className="mt-5 rounded-2xl border border-white/8 bg-surface-1 p-4 sm:p-5">
+      <section className="mt-5 rounded-xl bg-surface-1 p-4 sm:p-5">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-[14.5px] font-semibold text-fg-1">数据源与缓存</h2>
           <span className="text-[11px] text-fg-4">UA：{data?.network?.ua || '—'}</span>
@@ -280,7 +280,7 @@ export default function StatusPage() {
       </section>
 
       <div className="mt-5 grid gap-5 lg:grid-cols-2">
-        <section className="rounded-2xl border border-white/8 bg-surface-1 p-4 sm:p-5">
+        <section className="rounded-xl bg-surface-1 p-4 sm:p-5">
           <h2 className="mb-3 text-[14.5px] font-semibold text-fg-1">转存任务队列</h2>
           <div className="flex flex-wrap gap-2">
             {Object.entries(counts).filter(([k]) => !['pending_queue', 'failed_queue'].includes(k)).map(([k, v]) => (
@@ -302,7 +302,7 @@ export default function StatusPage() {
           </div>
         </section>
 
-        <section className="rounded-2xl border border-white/8 bg-surface-1 p-4 sm:p-5">
+        <section className="rounded-xl bg-surface-1 p-4 sm:p-5">
           <h2 className="mb-3 text-[14.5px] font-semibold text-fg-1">采集器与本地缓存</h2>
           <div className="grid grid-cols-2 gap-2 text-[12px]">
             <div className="rounded-xl bg-surface-2 px-3 py-2.5">

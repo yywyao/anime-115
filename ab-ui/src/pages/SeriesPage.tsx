@@ -6,6 +6,7 @@ import type { PluginStatus, QueueEntry, Subscription, SubscriptionEpisodes } fro
 import Modal from '../components/Modal'
 import ConfirmDialog from '../components/ConfirmDialog'
 import StateBlock from '../components/StateBlock'
+import Icon from '../components/Icon'
 
 function relTime(iso?: string | null) {
   if (!iso) return '—'
@@ -136,17 +137,7 @@ export default function SeriesPage() {
             onClick={() => nav(-1)}
             className="mb-5 inline-flex items-center gap-1.5 text-[13px] text-fg-3 transition-colors hover:text-fg-1"
           >
-            <svg
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.9"
-              strokeLinecap="round"
-              className="h-4 w-4"
-              aria-hidden="true"
-            >
-              <path d="m15 18-6-6 6-6" />
-            </svg>
+            <Icon name="chevron-left" size={16} />
             返回
           </button>
 

@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test'
 
 test.describe('界面改进回归', () => {
   test('设置页 TMDB 图片语言选择保存并恢复默认', async ({ page }) => {
-    await page.goto('/#/settings', { waitUntil: 'domcontentloaded' })
+    await page.goto('/#/settings?tab=images', { waitUntil: 'domcontentloaded' })
     await page.waitForLoadState('networkidle').catch(() => {})
     await expect(page.locator('#set-tmdb-poster-lang')).toBeVisible()
     await expect(page.locator('#set-tmdb-backdrop-lang')).toBeVisible()

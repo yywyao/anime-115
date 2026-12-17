@@ -87,13 +87,21 @@ test.describe('9 页冒烟 + 响应式 + 视觉基线', () => {
 test('设置页无 App ID / App Secret / 回调地址输入，头像走站内代理', async ({ page }) => {
   await page.goto('/#/settings', { waitUntil: 'domcontentloaded' })
   await page.waitForLoadState('networkidle').catch(() => {})
-  await page.waitForTimeout(1000)
-  const body = await page.locator('main').innerText()
-  expect(body).not.toContain('App Secret')
-  expect(body).not.toContain('复制回调地址')
-  expect(await page.locator('#bgm-cid, #bgm-secret, #bgm-redirect').count()).toBe(0)
+  await page.waitForTimeout(800)
+  for (const tab of ['账号与存储', '图片与元数据', '订阅与通知', '系统与安全']) {
+    await page.getByRole('tab', { name: tab }).click()
+    await page.waitForTimeout(400)
+    const body = await page.locator('main').innerText()
+    expect(body).not.toContain('App Secret')
+    expect(body).not.toContain('复制回调地址')
+    expect(await page.locator('#bgm-cid, #bgm-secret, #bgm-redirect').count()).toBe(0)
+  }
+  await page.getByRole('tab', { name: '系统与安全' }).click()
+  await page.waitForTimeout(300)
   expect(await page.locator('#set-pwd-old, #set-pwd-new, #set-pwd-confirm').count()).toBe(3)
   await expect(page.getByRole('button', { name: '修改密码', exact: true })).toBeVisible()
+  await page.getByRole('tab', { name: '订阅与通知' }).click()
+  await page.waitForTimeout(300)
   await expect(page.getByRole('button', { name: '发送测试消息', exact: true })).toBeVisible()
   const direct = await page.evaluate(() => Array.from(document.images).filter((i) => {
     try {
@@ -111,25 +119,33 @@ test('设置页无 App ID / App Secret / 回调地址输入，头像走站内代
   }
 })
 
-test('移动端 390：Bangumi 绑定信息不逐字换行/按钮不溢出，触控目标 <32px 至多 1 个', async ({ page }, testInfo) => {
+test('移动端 390：设置各分类触控目标不小于 32px，Bangumi 绑定按钮不溢出', async ({ page }, testInfo) => {
   test.skip(!testInfo.project.name.includes('390'), '仅 390 宽度执行')
-  await page.goto('/#/settings', { waitUntil: 'domcontentloaded' })
+  await page.goto('/#/settings?tab=account', { waitUntil: 'domcontentloaded' })
   await page.waitForLoadState('networkidle').catch(() => {})
-  await page.waitForTimeout(1200)
-  const small = await page.evaluate(() => {
-    const els = Array.from(document.querySelectorAll('main button, main a, main select, main input, main [role="tab"], main [role="radio"]'))
-    const out: { tag: string; text: string; w: number; h: number }[] = []
-    for (const el of els) {
-      const r = el.getBoundingClientRect()
-      if (r.width === 0 || r.height === 0) continue
-      if (r.height < 32 || r.width < 32) {
-        out.push({ tag: el.tagName.toLowerCase(), text: (el.textContent || '').trim().slice(0, 12), w: Math.round(r.width), h: Math.round(r.height) })
+  await page.waitForTimeout(1000)
+  const small: { tag: string; text: string; w: number; h: number; tab: string }[] = []
+  for (const tab of ['账号与存储', '图片与元数据', '订阅与通知', '系统与安全']) {
+    await page.getByRole('tab', { name: tab }).click()
+    await page.waitForTimeout(700)
+    const found = await page.evaluate(() => {
+      const els = Array.from(document.querySelectorAll('main button, main a, main select, main input, main [role="tab"], main [role="radio"]'))
+      const out: { tag: string; text: string; w: number; h: number }[] = []
+      for (const el of els) {
+        const r = el.getBoundingClientRect()
+        if (r.width === 0 || r.height === 0) continue
+        if (r.height < 32 || r.width < 32) {
+          out.push({ tag: el.tagName.toLowerCase(), text: (el.textContent || '').trim().slice(0, 12), w: Math.round(r.width), h: Math.round(r.height) })
+        }
       }
-    }
-    return out
-  })
-  expect(small.length, `小于 32px 的触控目标：${JSON.stringify(small)}`).toBeLessThanOrEqual(1)
+      return out
+    })
+    for (const x of found) small.push({ ...x, tab })
+  }
+  expect(small.length, `小于 32px 的触控目标：${JSON.stringify(small.slice(0, 10))}`).toBeLessThanOrEqual(1)
 
+  await page.getByRole('tab', { name: '订阅与通知' }).click()
+  await page.waitForTimeout(500)
   // 绑定信息行在 390 下按钮换到下一行，按钮高度 >= 32，不出现逐字竖排
   const btns = page.locator('a:has-text("重新绑定"), button:has-text("解除绑定")')
   for (let i = 0; i < (await btns.count()); i++) {

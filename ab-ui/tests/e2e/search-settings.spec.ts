@@ -23,7 +23,7 @@ test.describe('搜索与设置页功能回归', () => {
   })
 
   test('设置页显示系统更新与反馈卡片，反馈预览自动脱敏', async ({ page }) => {
-    await page.goto('/#/settings', { waitUntil: 'domcontentloaded' })
+    await page.goto('/#/settings?tab=system', { waitUntil: 'domcontentloaded' })
     await page.waitForLoadState('networkidle').catch(() => {})
     await expect(page.getByRole('heading', { name: '系统更新' })).toBeVisible({ timeout: 15000 })
     await expect(page.getByRole('heading', { name: '帮助与反馈' })).toBeVisible()

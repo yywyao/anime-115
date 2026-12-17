@@ -4,6 +4,7 @@ import { artSrc } from '../api'
 import type { DiscoverItem } from '../types'
 import CollectionBar from './CollectionBar'
 import RatingBadges from './RatingBadges'
+import Icon from './Icon'
 
 const SEASONS = ['冬', '春', '夏', '秋']
 
@@ -160,10 +161,7 @@ function BgmCard({ item, overlay, onOpen }: BgmCardProps) {
               <RatingBadges ratings={item.ratings} score={item.score} center className="mt-1.5" />
               {dateLabel && (
                 <div className="mt-1 flex items-center justify-center gap-1.5 text-[11.5px] text-fg-3">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-3 w-3">
-                    <rect x="3" y="5" width="18" height="16" rx="2" />
-                    <path d="M8 3v4M16 3v4M3 10h18" />
-                  </svg>
+                  <Icon name="calendar" size={12} />
                   <span>{dateLabel}</span>
                 </div>
               )}

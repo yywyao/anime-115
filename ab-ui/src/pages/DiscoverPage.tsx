@@ -9,6 +9,7 @@ import BgmCard from '../components/BgmCard'
 import Rail from '../components/Rail'
 import StateBlock from '../components/StateBlock'
 import { RowSkeleton, Skeleton } from '../components/Skeleton'
+import Icon from '../components/Icon'
 
 const CARD_W = 'w-[148px] sm:w-[168px] md:w-[188px] lg:w-[212px] xl:w-[232px]'
 
@@ -138,18 +139,7 @@ export default function DiscoverPage() {
                       className="-my-2 inline-flex min-h-[44px] shrink-0 items-center gap-1 px-1 text-[12.5px] text-fg-3 transition-colors hover:text-fg-1"
                     >
                       放送日历
-                      <svg
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="1.8"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        className="h-3.5 w-3.5"
-                        aria-hidden="true"
-                      >
-                        <path d="m9 6 6 6-6 6" />
-                      </svg>
+                      <Icon name="chevron-right" size={14} />
                     </Link>
                   ) : undefined
                 }
