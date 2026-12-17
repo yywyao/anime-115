@@ -4,12 +4,27 @@
 name: anime115
 
 services:
+  # 一次性权限初始化：容器内以 root 创建并修正共享目录归属，保证 Web(uid 1000) 与采集器(uid 1000) 都可写。
+  # 全新安装时 bind mount 的 ./data/state 可能由 Docker 以 root 创建，没有这一步 Web 写 cache/http.sqlite 会失败。
+  init-state:
+    build: ../server
+    image: anime115-web:4.3.0
+    user: "0:0"
+    entrypoint: ["sh", "-c", "mkdir -p /data/state/app /data/state/cache /data/state/posters /data/state/update /data/state/collector-requests /data/state/feedback /data/collector && chown -R 1000:1000 /data/state /data/collector"]
+    restart: "no"
+    volumes:
+      - ${ANIME115_STATE_HOST_DIR:-./data/state}:/data/state
+      - ${ANIME115_COLLECTOR_HOST_DIR:-./data/collector}:/data/collector
+
   web:
     build: ../server
-    image: anime115-web:4.2.0
+    image: anime115-web:4.3.0
     container_name: anime115-web
     restart: unless-stopped
     mem_limit: 512m
+    depends_on:
+      init-state:
+        condition: service_completed_successfully
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       ANIME115_STATE_DIR: /data/state
@@ -31,7 +46,7 @@ services:
 
   collector:
     build: ../collector
-    image: anime115-collector:4.2.0
+    image: anime115-collector:4.3.0
     restart: unless-stopped
     mem_limit: 256m
     environment:
@@ -45,6 +60,9 @@ services:
       - ${ANIME115_STATE_HOST_DIR:-./data/state}:/data/state
       - ${ANIME115_COLLECTOR_HOST_DIR:-./data/collector}:/data/collector
     depends_on:
-      - web
+      init-state:
+        condition: service_completed_successfully
+      web:
+        condition: service_started
     logging:
       options: {max-size: "5m", max-file: "2"}

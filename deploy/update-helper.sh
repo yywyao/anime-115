@@ -13,6 +13,8 @@ if [ -z "${ANIME115_APP_DIR:-}" ] && [ -f "$ENV_FILE" ]; then
   set +a
 fi
 REPO="${ANIME115_UPDATE_REPO:-yywyao/anime-115}"
+API_BASE="${ANIME115_GITHUB_API_BASE:-https://api.github.com}"
+API_BASE="${API_BASE%/}"
 UPDATE_DIR="${ANIME115_UPDATE_STATE_DIR:-/data/state/update}"
 HEALTH_URL="${ANIME115_HEALTH_URL:-http://127.0.0.1:7897/healthz}"
 mkdir -p "$UPDATE_DIR"
@@ -184,21 +186,27 @@ except Exception: print("0")
 PY
 )"
   if [ "$auto" != "1" ]; then log "自动更新关闭，跳过"; return 0; fi
-  # 防止重复频繁触发（20 小时内只检查一次）
-  local last_file="$UPDATE_DIR/last-auto-check" now last
+  # 防止重复频繁触发：成功后 20 小时内不重复检查；失败后 1 小时再重试
+  local last_file="$UPDATE_DIR/last-auto-check" fail_file="$UPDATE_DIR/last-auto-fail" now last
   now="$(date +%s)"
+  if [ -f "$fail_file" ]; then
+    last="$(cat "$fail_file" 2>/dev/null || echo 0)"
+    if [ $((now - last)) -lt 3600 ]; then log "上次自动检查失败不足 1 小时，稍后重试"; return 0; fi
+  fi
   if [ -f "$last_file" ]; then
     last="$(cat "$last_file" 2>/dev/null || echo 0)"
-    if [ $((now - last)) -lt 72000 ]; then log "距上次自动检查不足 20 小时，跳过"; return 0; fi
+    if [ $((now - last)) -lt 72000 ]; then log "距上次成功自动检查不足 20 小时，跳过"; return 0; fi
   fi
-  printf '%s\n' "$now" > "$last_file"
 
   local cur latest
   cur="$(health_version)"
-  latest="$(python3 - "$REPO" <<'PY' || true
-import json, re, sys, urllib.request
-repo = sys.argv[1]
+  latest="$(python3 - "$REPO" "$API_BASE" <<'PY' || true
+import json, os, re, sys, urllib.request
+repo, api_base = sys.argv[1], sys.argv[2].rstrip("/")
+token = (os.environ.get("ANIME115_UPDATE_TOKEN") or os.environ.get("ANIME115_GITHUB_TOKEN") or "").strip()
 headers = {"Accept": "application/vnd.github+json", "User-Agent": "anime115-updater/1.0"}
+if token:
+    headers["Authorization"] = "Bearer " + token
 def get(url):
     req = urllib.request.Request(url, headers=headers)
     return json.load(urllib.request.urlopen(req, timeout=8))
@@ -206,13 +214,13 @@ def ver(v):
     m = re.search(r"(\d+)\.(\d+)\.(\d+)", str(v or ""))
     return tuple(map(int, m.groups())) if m else None
 try:
-    d = get(f"https://api.github.com/repos/{repo}/releases/latest")
+    d = get(f"{api_base}/repos/{repo}/releases/latest")
     v = str(d.get("tag_name") or "").lstrip("vV")
     if ver(v): print(v); raise SystemExit
 except Exception:
     pass
 try:
-    tags = get(f"https://api.github.com/repos/{repo}/tags?per_page=40")
+    tags = get(f"{api_base}/repos/{repo}/tags?per_page=40")
     vs = [str(x.get("name") or "").lstrip("vV") for x in tags if isinstance(x, dict)]
     vs = [v for v in vs if ver(v)]
     if vs:
@@ -221,7 +229,13 @@ except Exception:
     pass
 PY
 )"
-  if [ -z "$latest" ]; then log "自动检查版本失败，跳过"; return 0; fi
+  if [ -z "$latest" ]; then
+    printf '%s\n' "$now" > "$fail_file"
+    log "自动检查版本失败（GitHub 不可达或限流），1 小时后重试，跳过"
+    return 0
+  fi
+  printf '%s\n' "$now" > "$last_file"
+  rm -f "$fail_file"
   local newer
   newer="$(python3 - "$cur" "$latest" <<'PY'
 import re, sys
