@@ -251,7 +251,6 @@ export default function MetaPage() {
   const [preparing, setPreparing] = useState(false)
   const [tab, setTab] = useState<TabId>('groups')
   const [sheet, setSheet] = useState<{ bgm: number; group?: string } | null>(null)
-  const [expand, setExpand] = useState(false)
   const [subsBusy, setSubsBusy] = useState('')
   const [subEdit, setSubEdit] = useState<{ id: string; limit: number; season: number } | null>(null)
   const [subDrop, setSubDrop] = useState<MetaSub | null>(null)
@@ -344,7 +343,6 @@ export default function MetaPage() {
     setError('')
     setPreparing(false)
     setTab('groups')
-    setExpand(false)
     setSheet(null)
     api.pushScope(id).catch(() => {})
     api
@@ -416,18 +414,26 @@ export default function MetaPage() {
     const bgmCover = (simg.large || simg.medium || simg.common || '') as string
     const plist = meta?.images?.poster || []
     const ptl = meta?.poster_tl || (plist.find((x) => x.lang === '') || {}).path || ''
-    const phit = plist.find((x) => x.lang === '') || plist.find((x) => x.lang === 'zh') || plist[0]
+    const phit = plist.find((x) => x.lang === '') || null
     const tmdbPoster = phit ? phit.path : ''
     const blist = meta?.images?.backdrop || []
     const btl = meta?.backdrop_tl || (blist.find((x) => x.lang === '') || {}).path || ''
-    const bhit = btl ? { path: btl } : blist[0]
+    const bhit = blist.find((x) => x.lang === '') || null
     const preferredPoster = meta?.preferred_poster || ''
     const preferredBackdrop = meta?.preferred_backdrop || ''
+    const posterLang = meta?.poster_lang || 'none'
+    const backdropLang = meta?.backdrop_lang || 'none'
+    const anilistPoster = meta?.poster_anilist || ''
+    const anilistBackdrop = meta?.backdrop_anilist || ''
+    const strictPoster = posterLang === 'none'
+    const strictBackdrop = backdropLang === 'none'
     return {
-      poster: preferredPoster || bgmCover || tmdbPoster,
-      backdrop: preferredBackdrop || (bhit ? bhit.path : ''),
-      // 移动端顶部优先无字竖图，没有时优先无字横图，再回退带字图
-      mobilePoster: ptl || btl || tmdbPoster || bgmCover || (bhit ? bhit.path : ''),
+      // 严格无语言：只接受 TMDB 无字图，缺失时回退 AniList 或占位，不偷偷换带字封面
+      poster: preferredPoster || (strictPoster ? anilistPoster : (bgmCover || tmdbPoster || anilistPoster)),
+      backdrop: preferredBackdrop || (strictBackdrop ? anilistBackdrop : (bhit?.path || anilistBackdrop)),
+      mobilePoster: strictPoster
+        ? (ptl || btl || anilistPoster || '')
+        : (ptl || btl || tmdbPoster || bgmCover || anilistPoster || (bhit ? bhit.path : '')),
     }
   }, [meta])
 
@@ -487,7 +493,7 @@ export default function MetaPage() {
   const score = Number(s?.rating?.score) || 0
   const eps = s.eps || s.total_episodes || 0
   const genres: string[] = pickGenres(meta.genres)
-  const summary: string = (s.summary || '').trim()
+  const summary: string = (meta.summary_zh || meta.summary || s.summary || '').trim()
   const wd = meta.air_weekday
   const logoPath = (meta.images?.logo || [])[0]?.path || meta.logo || ''
 
@@ -560,17 +566,14 @@ export default function MetaPage() {
   const renderSummary = (cls: string) =>
     summary ? (
       <div className={cls}>
-        <p className={`whitespace-pre-line text-[12.5px] leading-6 text-fg-2 md:text-[13px] ${expand ? '' : 'line-clamp-4'}`}>
-          {summary}
-        </p>
-        {summary.length > 140 && (
-          <button
-            onClick={() => setExpand((v) => !v)}
-            className="mt-1 text-[12px] text-fg-3 transition-colors hover:text-white"
-          >
-            {expand ? '收起' : '展开'}
-          </button>
-        )}
+        <div
+          tabIndex={0}
+          role="region"
+          aria-label="作品简介，可滚动查看全文"
+          className="summary-scroll max-h-[6rem] overflow-y-auto overscroll-contain rounded-md pr-2 text-[12.5px] leading-6 text-fg-2 focus:outline-none focus-visible:ring-1 focus-visible:ring-white/30 md:max-h-[6.5rem] md:text-[13px]"
+        >
+          <p className="whitespace-pre-line">{summary}</p>
+        </div>
       </div>
     ) : null
 

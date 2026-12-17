@@ -329,6 +329,13 @@ export interface BgmMeta {
   preferred_poster?: string | null
   preferred_backdrop?: string | null
   backdrop_tl?: string | null
+  poster_anilist?: string | null
+  backdrop_anilist?: string | null
+  poster_lang?: string
+  backdrop_lang?: string
+  summary?: string
+  summary_zh?: string
+  summary_source?: string
   has_res?: boolean
 }
 

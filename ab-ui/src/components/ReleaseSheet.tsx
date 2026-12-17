@@ -199,17 +199,34 @@ export default function ReleaseSheet({
     return [...rows].sort((a, b) => Number(isRec(b)) - Number(isRec(a)))
   }, [base, effEpisode, suggest])
 
-  const backdrop = (meta?.images?.backdrop || []).find((x) => x.lang === '') || meta?.images?.backdrop?.[0]
-  const poster = (meta?.images?.poster || []).find((x) => x.lang === '') || meta?.images?.poster?.[0]
+  const strictPoster = (meta?.poster_lang || 'none') === 'none'
+  const strictBackdrop = (meta?.backdrop_lang || 'none') === 'none'
+  const preferredPoster = meta?.preferred_poster || ''
+  const preferredBackdrop = meta?.preferred_backdrop || ''
+  const backdrop = preferredBackdrop
+    ? { path: preferredBackdrop }
+    : strictBackdrop
+      ? null
+      : (meta?.images?.backdrop || []).find((x) => x.lang === '') || meta?.images?.backdrop?.[0]
+  const poster = preferredPoster
+    ? { path: preferredPoster }
+    : strictPoster
+      ? null
+      : (meta?.images?.poster || []).find((x) => x.lang === '') || meta?.images?.poster?.[0]
 
   const keyOf = (g?: string | null, r?: string | null) => `${(g || '').trim().toLowerCase()}|${(r || '').trim().toLowerCase()}`
   const cover = useMemo(() => {
+    if (strictPoster) {
+      if (meta?.poster_anilist) return meta.poster_anilist
+      const p = (meta?.images?.poster || []).find((x) => x.lang === '')
+      return p?.path ? `https://image.tmdb.org/t/p/w342${p.path}` : undefined
+    }
     const simg: any = meta?.subject?.images || {}
     const bg = simg.large || simg.medium || simg.common || ''
     if (bg) return bg as string
     const p = (meta?.images?.poster || []).find((x) => x.lang === '') || meta?.images?.poster?.[0]
     return p?.path ? `https://image.tmdb.org/t/p/w342${p.path}` : undefined
-  }, [meta])
+  }, [meta, strictPoster])
   const subscribed = useMemo(() => {
     const set = new Set<string>()
     for (const s of meta?.subs || []) {

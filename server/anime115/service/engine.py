@@ -2176,24 +2176,33 @@ class Engine:
         if not isinstance(mapping, dict):
             return None
         want = "" if pref == "none" else pref
-        order: list[str] = []
-        for lang in (want, "", "zh", "ja", "en"):
-            if lang not in order:
-                order.append(lang)
+        # 明确选择「无语言」时只接受 TMDB 无字图，绝不自动换成中日英带字封面
+        order: list[str] = [want] if pref == "none" else [want, "", "zh", "ja", "en"]
+        seen: set[str] = set()
         for lang in order:
+            if lang in seen:
+                continue
+            seen.add(lang)
             val = mapping.get(lang)
             if isinstance(val, str) and val:
                 return val
         return None
 
     def _apply_image_prefs(self, item: dict[str, Any], prefs: dict[str, str] | None = None) -> dict[str, Any]:
-        """按 TMDB 图片语言偏好选择竖图/横图；没有对应语言时回退无语言→zh→ja→en，再回退 AniList/BGM 兜底。"""
+        """按 TMDB 图片语言偏好选择竖图/横图；无语言为严格模式，仅使用无字图，缺失时回退 AniList/占位。"""
         prefs = prefs or self._tmdb_prefs()
         out = dict(item)
         p = self._pick_lang_art(item.get("poster_langs"), prefs["poster_lang"])
         if p:
             out["poster"] = p
             out["poster_from"] = "tmdb"
+        elif prefs["poster_lang"] == "none":
+            if item.get("poster_anilist"):
+                out["poster"] = item["poster_anilist"]
+                out["poster_from"] = "anilist"
+            else:
+                out["poster"] = ""
+                out["poster_from"] = None
         elif not item.get("poster") and item.get("poster_anilist"):
             out["poster"] = item["poster_anilist"]
             out["poster_from"] = "anilist"
@@ -2201,6 +2210,13 @@ class Engine:
         if b:
             out["backdrop"] = b
             out["backdrop_from"] = "tmdb"
+        elif prefs["backdrop_lang"] == "none":
+            if item.get("backdrop_anilist"):
+                out["backdrop"] = item["backdrop_anilist"]
+                out["backdrop_from"] = "anilist"
+            else:
+                out["backdrop"] = ""
+                out["backdrop_from"] = None
         elif not item.get("backdrop") and item.get("backdrop_anilist"):
             out["backdrop"] = item["backdrop_anilist"]
             out["backdrop_from"] = "anilist"
@@ -2323,8 +2339,13 @@ class Engine:
             for key, cat, chosen in (("preferred_poster", "poster", bp), ("preferred_backdrop", "backdrop", bb)):
                 if chosen:
                     data[key] = chosen
+                elif prefs[cat + "_lang"] == "none":
+                    # 严格无语言：只允许无字 TMDB 图；不再回退带字图或 Bangumi 封面
+                    lst = images.get(cat) if isinstance(images.get(cat), list) else []
+                    hit = next((x.get("path") for x in lst if isinstance(x, dict) and (x.get("lang") or "") == "" and x.get("path")), "")
+                    data[key] = hit or ""
                 else:
-                    want = "" if prefs[cat + "_lang"] == "none" else prefs[cat + "_lang"]
+                    want = prefs[cat + "_lang"]
                     lst = images.get(cat) if isinstance(images.get(cat), list) else []
                     hit = next((x.get("path") for x in lst if isinstance(x, dict) and (x.get("lang") or "") == want and x.get("path")), "")
                     data[key] = hit or it.get(key) or it.get(cat) or ""
@@ -2332,8 +2353,15 @@ class Engine:
                 data["has_res"] = it.get("has_res")
             if not isinstance(data.get("ratings"), dict) and isinstance(it.get("ratings"), dict):
                 data["ratings"] = it.get("ratings")
+            data["poster_lang"] = prefs["poster_lang"]
+            data["backdrop_lang"] = prefs["backdrop_lang"]
         except (OSError, ValueError):
             pass
+        zh_summary = str(data.get("summary_zh") or "").strip()
+        if zh_summary:
+            data["summary"] = zh_summary
+            if isinstance(data.get("subject"), dict):
+                data["subject"] = {**data["subject"], "summary_zh": zh_summary}
         rels = data.get("relations")
         if isinstance(rels, list):
             out_rels = []

@@ -115,6 +115,16 @@ CREATE TABLE IF NOT EXISTS anilist_media (
 CREATE TABLE IF NOT EXISTS sync_progress (
   key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS tmdb_overview (
+  kind TEXT, tmdb_id INTEGER, lang TEXT DEFAULT 'zh-CN', overview TEXT, fetched_at INTEGER,
+  PRIMARY KEY(kind, tmdb_id, lang)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS summary_checks (
+  bgm INTEGER PRIMARY KEY, checked_at INTEGER, result TEXT
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS summary_cache (
+  bgm INTEGER PRIMARY KEY, summary_zh TEXT, source TEXT, updated_at INTEGER
+) WITHOUT ROWID;
 """
 
 netlib.configure(
@@ -969,11 +979,23 @@ def export_one(db: sqlite3.Connection, bgm: int) -> None:
     if logos:
         images["logo"] = logos
     amedia = _anilist_media_row(db, bgm)
+    suffix, headers = tmdb_auth()
+    summary_zh, summary_source = resolve_summary_zh(db, subject, targets, suffix, headers)
+    try:
+        with db:
+            db.execute(
+                "INSERT OR REPLACE INTO summary_cache(bgm,summary_zh,source,updated_at) VALUES(?,?,?,?)",
+                (bgm, summary_zh, summary_source, int(time.time())),
+            )
+    except sqlite3.OperationalError:
+        pass
     payload = {
         "bgm": bgm,
         "updated_at": int(time.time()),
         "name": subject.get("name"),
         "name_cn": subject.get("name_cn"),
+        "summary_zh": summary_zh,
+        "summary_source": summary_source,
         "subject": subject,
         "characters": chars,
         "persons": persons,
@@ -992,6 +1014,151 @@ def export_one(db: sqlite3.Connection, bgm: int) -> None:
     tmp.write_text(json.dumps(payload, ensure_ascii=False), "utf-8")
     os.chmod(tmp, 0o644)
     os.replace(tmp, path)
+
+
+_KANA_RE = re.compile(r"[\u3040-\u30ff\u31f0-\u31ff]")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _looks_chinese(text: str) -> bool:
+    """判断文本是否已经是中文简介：有足够中文字符且没有日文假名。"""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    cjk = len(_CJK_RE.findall(raw))
+    kana = len(_KANA_RE.findall(raw))
+    if cjk < 4:
+        return False
+    return kana <= max(1, int(cjk * 0.03))
+
+
+def _norm_summary(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def tmdb_overview_zh(db: sqlite3.Connection, targets: list[dict], suffix: str, headers: dict) -> str:
+    """从 TMDB zh-CN 详情读取中文简介；结果（含无中文结果）缓存 30 天，失败由网络层退避。"""
+    now = int(time.time())
+    for t in targets or []:
+        kind = str(t.get("kind") or "")
+        try:
+            tid = int(t.get("id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if kind not in ("tv", "movie") or tid <= 0:
+            continue
+        cached = None
+        try:
+            row = db.execute(
+                "SELECT overview, fetched_at FROM tmdb_overview WHERE kind=? AND tmdb_id=? AND lang='zh-CN'",
+                (kind, tid),
+            ).fetchone()
+            if row and now - int(row[1] or 0) < 30 * 86400:
+                cached = row[0] or ""
+        except sqlite3.OperationalError:
+            cached = None
+        if cached is None:
+            if not (suffix or headers):
+                continue
+            try:
+                obj = json.loads(fetch("%s%s/%d?language=zh-CN%s" % (TMDB, kind, tid, suffix), headers))
+                raw = str(obj.get("overview") or "").strip() if isinstance(obj, dict) else ""
+                cached = raw if _looks_chinese(raw) else ""
+                with db:
+                    db.execute(
+                        "INSERT OR REPLACE INTO tmdb_overview(kind,tmdb_id,lang,overview,fetched_at) VALUES(?,?,?,?,?)",
+                        (kind, tid, "zh-CN", cached, now),
+                    )
+            except Exception:  # noqa: BLE001
+                continue
+        if cached and _looks_chinese(cached):
+            return _norm_summary(cached)
+    return ""
+
+
+def resolve_summary_zh(db: sqlite3.Connection, subject: dict, targets: list[dict], suffix: str, headers: dict) -> tuple[str, str]:
+    """返回 (中文简介, 来源)；没有中文来源时中文简介为空字符串，由前端回退原文。"""
+    raw = _norm_summary(subject.get("summary") or "")
+    if _looks_chinese(raw):
+        return raw, "bangumi"
+    zh = tmdb_overview_zh(db, targets, suffix, headers)
+    if zh:
+        return zh, "tmdb"
+    return "", "original"
+
+
+def _summary_needs_zh(subject: dict) -> bool:
+    raw = _norm_summary(subject.get("summary") or "")
+    return bool(raw) and not _looks_chinese(raw)
+
+
+def backfill_summaries(db: sqlite3.Connection, suffix: str, headers: dict, *, limit: int = 60,
+                       deadline: float | None = None) -> int:
+    """为旧 metadata 分批补齐中文简介：优先 scope.json（用户最近访问）与在播番，再按 meta 修改时间倒序。"""
+    if not (suffix or headers):
+        return 0
+    now = int(time.time())
+    ordered: list[int] = []
+    seen: set[int] = set()
+
+    def add(v) -> None:
+        try:
+            v = int(v)
+        except (TypeError, ValueError):
+            return
+        if v > 0 and v not in seen and (META_DIR / ("%d.json" % v)).is_file():
+            seen.add(v)
+            ordered.append(v)
+
+    try:
+        raw_scope = json.loads(SCOPE_FILE.read_text("utf-8"))
+        if isinstance(raw_scope, dict):
+            raw_scope = raw_scope.get("bgm") or raw_scope.get("items") or []
+        for v in raw_scope if isinstance(raw_scope, list) else []:
+            add(v)
+    except (OSError, ValueError):
+        pass
+    try:
+        airing_ids = [int(r[0]) for r in db.execute("SELECT bgm FROM airing ORDER BY weekday, bgm").fetchall()]
+    except sqlite3.OperationalError:
+        airing_ids = []
+    for v in airing_ids:
+        add(v)
+    try:
+        files = sorted(META_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        files = []
+    for p in files[:300]:
+        if p.stem.isdigit():
+            add(int(p.stem))
+    changed = 0
+    checked = 0
+    for bgm in ordered:
+        if changed >= limit or checked >= 160 or (deadline is not None and time.monotonic() > deadline):
+            break
+        try:
+            row = db.execute("SELECT checked_at FROM summary_checks WHERE bgm=?", (bgm,)).fetchone()
+            if row and now - int(row[0] or 0) < 30 * 86400:
+                continue
+            meta_path = META_DIR / ("%d.json" % bgm)
+            payload = json.loads(meta_path.read_text("utf-8"))
+            subject = payload.get("subject") or {}
+            if payload.get("summary_zh") or not _summary_needs_zh(subject):
+                continue
+            checked += 1
+            targets = tmdb_targets(db, bgm)
+            zh = tmdb_overview_zh(db, targets, suffix, headers) if targets else ""
+            with db:
+                db.execute(
+                    "INSERT OR REPLACE INTO summary_checks(bgm,checked_at,result) VALUES(?,?,?)",
+                    (bgm, now, "zh" if zh else "none"),
+                )
+            if zh:
+                export_one(db, bgm)
+                changed += 1
+        except (OSError, ValueError, sqlite3.Error):
+            continue
+    return changed
 
 
 def _pick_art(db: sqlite3.Connection, targets: list[dict]) -> tuple[str | None, str | None, str | None, str | None]:
@@ -1060,6 +1227,13 @@ def export_index(db: sqlite3.Connection) -> None:
         items = {}
     airing = {int(b): int(w) for b, w in db.execute("SELECT bgm, weekday FROM airing").fetchall()}
     now = int(time.time())
+    try:
+        summary_map = {
+            int(r[0]): (r[1] or "")
+            for r in db.execute("SELECT bgm, summary_zh FROM summary_cache").fetchall()
+        }
+    except sqlite3.OperationalError:
+        summary_map = {}
     for (bgm,) in db.execute("SELECT bgm FROM scope ORDER BY bgm").fetchall():
         if not (META_DIR / ("%d.json" % bgm)).is_file():
             continue
@@ -1074,13 +1248,16 @@ def export_index(db: sqlite3.Connection) -> None:
             for cat in ("poster", "backdrop"):
                 try:
                     rows = db.execute(
-                        "SELECT lang, path FROM paths WHERE scope=? AND category=? AND path IS NOT NULL",
+                        "SELECT lang, path, w, h, COALESCE(vote,0), COALESCE(votes,0) "
+                        "FROM paths WHERE scope=? AND category=? AND path IS NOT NULL",
                         (scope, cat),
                     ).fetchall()
                 except sqlite3.OperationalError:
                     rows = []
-                for lang, path in rows:
-                    lang = lang or ""
+                # 每种语言按无字优先/方向/票数/尺寸精选最佳图，避免 SQL 任意行序
+                for row in sorted(rows, key=lambda r: _art_key(cat, r)):
+                    lang = row[0] or ""
+                    path = row[1]
                     if path and lang not in lang_maps[cat]:
                         lang_maps[cat][lang] = path
         simg = subject.get("images") or {}
@@ -1096,7 +1273,9 @@ def export_index(db: sqlite3.Connection) -> None:
         except (TypeError, ValueError):
             score = None
         tags = [t.get("name") for t in (subject.get("tags") or [])[:6] if t.get("name")]
-        summary = re.sub(r"\s+", " ", subject.get("summary") or "").strip()[:220]
+        summary_orig = re.sub(r"\s+", " ", subject.get("summary") or "").strip()
+        summary_zh = summary_map.get(bgm) or ""
+        summary = (summary_zh or summary_orig)[:220]
         eps = subject.get("eps") or subject.get("total_episodes") or None
         try:
             eps = int(eps) if eps else None
@@ -1113,6 +1292,7 @@ def export_index(db: sqlite3.Connection) -> None:
             "tags": tags,
             "genres": genres_for(db, subject, targets),
             "summary": summary,
+            "summary_zh": summary_zh[:220],
             "poster": poster or bgm_cover or al_cover,
             "poster_from": "tmdb" if poster else ("bgm" if bgm_cover else ("anilist" if al_cover else None)),
             "poster_bgm": bgm_cover,
@@ -1636,6 +1816,12 @@ def run(seconds: int, wait_lock: int = 0) -> None:
             except Exception as exc:  # noqa: BLE001
                 fail(bgm, exc)
 
+        try:
+            changed_summaries = backfill_summaries(db, suffix, headers, limit=60, deadline=stop)
+            if changed_summaries:
+                print("summary backfill %d" % changed_summaries, flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print("summary backfill failed: %s" % type(exc).__name__, flush=True)
         export_index(db)
         try:
             build_group_rank(db)

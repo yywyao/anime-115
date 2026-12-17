@@ -401,7 +401,7 @@ export default function SettingsPage() {
                 value={posterLang}
                 onChange={(e) => setPosterLang(e.target.value)}
               >
-                <option value="none">无语言（默认）</option>
+                <option value="none">无语言（仅无字图）</option>
                 <option value="zh">中文</option>
                 <option value="ja">日本語</option>
                 <option value="en">English</option>
@@ -417,7 +417,7 @@ export default function SettingsPage() {
                 value={backdropLang}
                 onChange={(e) => setBackdropLang(e.target.value)}
               >
-                <option value="none">无语言（默认）</option>
+                <option value="none">无语言（仅无字图）</option>
                 <option value="zh">中文</option>
                 <option value="ja">日本語</option>
                 <option value="en">English</option>
@@ -428,7 +428,7 @@ export default function SettingsPage() {
             </button>
           </div>
           <p className="mt-2 text-[11.5px] leading-5 text-fg-3">
-            竖封面用于卡片与海报，横图用于详情页顶部与悬浮预览；横向图同样带有语言标签，可按喜好选择，找不到对应语言时自动回退无语言或其它可用图片。
+            竖封面用于卡片与海报，横图用于详情页顶部与悬浮预览；选择「无语言」时严格只使用无字图，找不到时回退 AniList 横竖图或占位图，不会自动换成中日英带字封面；选择中文/日语/English 时优先对应语言图，不存在时回退无语言图。
           </p>
         </div>
       </section>

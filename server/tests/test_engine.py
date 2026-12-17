@@ -335,6 +335,32 @@ def test_image_prefs_and_region_filter(monkeypatch, tmp_path):
     assert payload["airing_total"] == 1
 
 
+def test_image_prefs_none_is_strict(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+    eng.TMDB_PREFS_FILE = tmp_path / "tmdb-prefs.json"
+    eng.TMDB_PREFS_FILE.write_text('{"poster_lang":"none","backdrop_lang":"none"}', "utf-8")
+    assert eng._pick_lang_art({"zh": "/pzh.jpg", "ja": "/pja.jpg", "en": "/pen.jpg"}, "none") is None
+    assert eng._pick_lang_art({"": "/p0.jpg", "zh": "/pzh.jpg"}, "none") == "/p0.jpg"
+    assert eng._pick_lang_art({"zh": "/pzh.jpg"}, "zh") == "/pzh.jpg"
+    assert eng._pick_lang_art({"": "/p0.jpg"}, "en") == "/p0.jpg"
+    prefs = eng._tmdb_prefs()
+    item = {
+        "poster_langs": {"zh": "/pzh.jpg", "ja": "/pja.jpg"},
+        "backdrop_langs": {"en": "/ben.jpg"},
+        "poster": "/fallback-text.jpg",
+        "poster_anilist": "/anilist-cover.jpg",
+        "backdrop": "/fallback-b.jpg",
+        "backdrop_anilist": "/anilist-banner.jpg",
+    }
+    out = eng._apply_image_prefs(item, prefs)
+    assert out["poster"] == "/anilist-cover.jpg" and out["poster_from"] == "anilist"
+    assert out["backdrop"] == "/anilist-banner.jpg" and out["backdrop_from"] == "anilist"
+    no_anilist = {"poster_langs": {"zh": "/pzh.jpg"}, "backdrop_langs": {}, "poster": "/fallback.jpg", "backdrop": "/b.jpg"}
+    out2 = eng._apply_image_prefs(no_anilist, prefs)
+    assert out2["poster"] == "" and out2["poster_from"] is None
+    assert out2["backdrop"] == "" and out2["backdrop_from"] is None
+
+
 def test_discover_cache_ver5_hit(monkeypatch, tmp_path):
     eng = make_engine(tmp_path, monkeypatch)
     eng.DISCOVER_CACHE = tmp_path / "cache" / "discover.json"
