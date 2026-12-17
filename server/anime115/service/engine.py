@@ -2895,6 +2895,28 @@ class Engine:
     META_DIR = paths.META_DIR
     RELEASES_DIR = paths.RELEASES_DIR
     SCOPE_FILE = paths.SCOPE_FILE
+    ONDEMAND_DIR = paths.ONDEMAND_DIR
+
+    def _request_ondemand(self, bgm: int) -> None:
+        """元数据尚未导出时写入按需采集请求；同 bgm 文件名天然去重。"""
+        try:
+            if self._meta_path(bgm).is_file():
+                return
+            self.ONDEMAND_DIR.mkdir(parents=True, exist_ok=True)
+            try:
+                if (self.ONDEMAND_DIR.stat().st_mode & 0o777) != 0o777:
+                    os.chmod(self.ONDEMAND_DIR, 0o777)
+            except OSError:
+                pass
+            target = self.ONDEMAND_DIR / ("%d.json" % bgm)
+            if target.is_file():
+                return
+            tmp = self.ONDEMAND_DIR / (".%d.%d.tmp" % (bgm, os.getpid()))
+            tmp.write_text(json.dumps({"bgm": bgm, "ts": int(time.time())}, ensure_ascii=False), "utf-8")
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, target)
+        except OSError:
+            pass
 
     def _meta_path(self, bgm: int) -> Path:
         return self.META_DIR / ("%d.json" % bgm)
@@ -3024,6 +3046,7 @@ class Engine:
         payload = json.dumps({"bgm": items}, ensure_ascii=False)
         try:
             if self.SCOPE_FILE.is_file() and self.SCOPE_FILE.read_text("utf-8") == payload:
+                self._request_ondemand(bgm)
                 return {"ok": True, "scope": items}
         except OSError:
             pass
@@ -3032,6 +3055,7 @@ class Engine:
         tmp.write_text(payload, "utf-8")
         os.chmod(tmp, 0o644)
         os.replace(tmp, self.SCOPE_FILE)
+        self._request_ondemand(bgm)
         return {"ok": True, "scope": items}
 
     async def remove_scope(self, bgm: int) -> dict[str, Any]:
@@ -3599,6 +3623,26 @@ class Engine:
         })
         return out
 
+    @staticmethod
+    def _enrich_release_item(it: dict[str, Any]) -> None:
+        title = str(it.get("title") or "")
+        if not isinstance(it.get("subtitle_tags"), list):
+            it["subtitle_tags"] = naming.classify_subtitles(title)
+        info = naming.parse_release(title)
+        ep, ep_end = it.get("episode"), it.get("episode_end")
+        if isinstance(ep, int) and isinstance(ep_end, int) and ep_end > ep:
+            it["is_batch"] = True
+        else:
+            it["is_batch"] = bool(info.is_batch)
+        if info.episode is not None and ep is None:
+            it["episode"] = info.episode
+        if info.episode_end and (
+            (info.episode is None) or (info.episode_end > info.episode)
+        ):
+            cur = it.get("episode_end")
+            if not isinstance(cur, int) or cur <= int(it.get("episode") or 0):
+                it["episode_end"] = info.episode_end
+
     async def releases(self, bgm: int) -> dict[str, Any]:
         meta = await self.bgm_meta(bgm)
         cached = self.RELEASES_DIR / ("%d.json" % bgm)
@@ -3607,8 +3651,8 @@ class Engine:
                 data = json.loads(cached.read_text("utf-8"))
                 items = data.get("items") or []
                 for it in items:
-                    if isinstance(it, dict) and not isinstance(it.get("subtitle_tags"), list):
-                        it["subtitle_tags"] = naming.classify_subtitles(it.get("title") or "")
+                    if isinstance(it, dict):
+                        self._enrich_release_item(it)
                 return {
                     "items": items,
                     "groups": sorted({x.get("group") for x in items if x.get("group")}),
@@ -3639,6 +3683,8 @@ class Engine:
                         "pub": it.get("pub") or "",
                         "group": group,
                         "episode": info.episode,
+                        "episode_end": info.episode_end,
+                        "is_batch": bool(info.is_batch),
                         "resolution": info.resolution,
                         "subtitle": ",".join(info.subs),
                         "subtitle_tags": naming.classify_subtitles(it.get("title") or ""),

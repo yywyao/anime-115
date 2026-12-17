@@ -392,6 +392,8 @@ export interface ReleaseItem {
   pub: string
   group: string
   episode?: number | null
+  episode_end?: number | null
+  is_batch?: boolean
   resolution?: string
   subtitle?: string
   season?: number | null

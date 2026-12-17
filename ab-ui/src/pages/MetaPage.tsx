@@ -15,6 +15,7 @@ import TitleLogo from '../components/TitleLogo'
 import StateBlock from '../components/StateBlock'
 import Icon from '../components/Icon'
 import { pickGenres } from '../metaFormat'
+import { releaseSpan } from '../releaseUtils'
 
 type TabId = 'groups' | 'characters' | 'relations'
 
@@ -44,6 +45,7 @@ interface GroupRow {
   maxEp: number | null
   latest: number
   subs: string[]
+  batches: string[]
 }
 
 function GroupsTab({ rel, onPick }: { rel: ReleasesResponse | null; onPick: (group: string) => void }) {
@@ -55,15 +57,17 @@ function GroupsTab({ rel, onPick }: { rel: ReleasesResponse | null; onPick: (gro
       if (!name) continue
       let row = map.get(name)
       if (!row) {
-        row = { name, count: 0, eps: new Set<number>(), res: [], maxEp: null, latest: 0, subs: [] }
+        row = { name, count: 0, eps: new Set<number>(), res: [], maxEp: null, latest: 0, subs: [], batches: [] }
         map.set(name, row)
       }
       row.count += 1
       if (it.resolution && !row.res.includes(it.resolution)) row.res.push(it.resolution)
-      if (typeof it.episode === 'number') {
-        row.eps.add(it.episode)
-        if (row.maxEp === null || it.episode > row.maxEp) row.maxEp = it.episode
+      const sp = releaseSpan(it)
+      for (const ep of sp.episodes) {
+        row.eps.add(ep)
+        if (row.maxEp === null || ep > row.maxEp) row.maxEp = ep
       }
+      if (sp.isBatch && sp.label && !row.batches.includes(sp.label)) row.batches.push(sp.label)
       const t = Date.parse(it.pub || '')
       if (!Number.isNaN(t) && t > row.latest) row.latest = t
       for (const s of (it.subtitle || '').split(',').map((x) => x.trim()).filter(Boolean)) {
@@ -116,6 +120,12 @@ function GroupsTab({ rel, onPick }: { rel: ReleasesResponse | null; onPick: (gro
           <div className="min-w-0 flex-1">
             <div className="truncate text-[14px] font-medium text-fg-1">{row.name}</div>
             <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-fg-3">
+              {row.batches.length > 0 && (
+                <span className="rounded bg-brand-500/20 px-1.5 py-0.5 text-[10px] font-medium text-brand-200">
+                  {row.batches[0]}
+                  {row.batches.length > 1 ? ` +${row.batches.length - 1}` : ''}
+                </span>
+              )}
               {row.res.length > 0 && <span>{row.res.join(' / ')}</span>}
               {row.eps.size > 0 && <span>{row.eps.size} 集</span>}
               {row.maxEp !== null && <span>更新至 E{row.maxEp}</span>}
@@ -377,25 +387,18 @@ export default function MetaPage() {
     }
   }, [id])
 
-  // 准备态：每 2 秒轮询，最长 90 秒
+  // 准备态：先快后慢轮询（0.6s 起，逐步退到 2s），最长 90 秒
   useEffect(() => {
     if (!preparing || !id) return
     let alive = true
-    let n = 0
-    const iv = window.setInterval(async () => {
-      n += 1
-      if (n > 45) {
-        window.clearInterval(iv)
-        if (alive) {
-          setPreparing(false)
-          setError('加载超时，请稍后再试')
-        }
-        return
-      }
+    let timer = 0
+    let delay = 600
+    const started = Date.now()
+    const tick = async () => {
+      if (!alive) return
       try {
         const m = await api.bgmMeta(id)
         if (!alive) return
-        window.clearInterval(iv)
         setMeta(m)
         setPreparing(false)
         if (!(m.region && m.region !== 'jp')) {
@@ -406,13 +409,24 @@ export default function MetaPage() {
             })
             .catch(() => {})
         }
+        return
       } catch {
         /* 继续等 */
       }
-    }, 2000)
+      if (Date.now() - started >= 90000) {
+        if (alive) {
+          setPreparing(false)
+          setError('加载超时，请稍后再试')
+        }
+        return
+      }
+      delay = Math.min(2000, Math.round(delay * 1.35))
+      timer = window.setTimeout(tick, delay)
+    }
+    timer = window.setTimeout(tick, delay)
     return () => {
       alive = false
-      window.clearInterval(iv)
+      window.clearTimeout(timer)
     }
   }, [preparing, id])
 
@@ -643,12 +657,8 @@ export default function MetaPage() {
       <div className="mx-auto max-w-[860px] px-5 pt-2 text-center sm:px-8">
         <MetaLine date={s.date} eps={eps} weekday={wd} center />
 
-        <div className="mt-2 flex justify-center">
-          <RatingBadges ratings={meta.ratings} score={score} center />
-        </div>
-
         {genres.length > 0 && (
-          <div className="mt-1.5 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-[12px] text-fg-3">
+          <div className="mt-2 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-[12px] text-fg-3">
             {genres.map((t, i) => (
               <span key={t} className="inline-flex items-center gap-2">
                 {i > 0 && <span className="text-fg-4">·</span>}

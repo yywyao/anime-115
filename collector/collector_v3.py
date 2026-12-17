@@ -33,6 +33,7 @@ RELEASES_DIR = STATE / "releases"
 RSS_DIR = STATE / "rss"
 CACHE_DIR = STATE / "cache"
 LOCK = Path(os.environ.get("ANIME115_COLLECTOR_LOCK", str(_COLLECTOR_DIR / "lock-v3")))
+ONDEMAND_DIR = STATE / "collector-requests"
 LEGACY_DB = Path(os.environ["ANIME115_LEGACY_DB"]) if os.environ.get("ANIME115_LEGACY_DB") else None
 LEGACY_META_DIR = Path(os.environ["ANIME115_LEGACY_META_DIR"]) if os.environ.get("ANIME115_LEGACY_META_DIR") else None
 SEED_FILE = Path(os.environ.get("ANIME115_MAPPING_SEED", str(Path(__file__).resolve().parent / "seed" / "mapping.json.gz")))
@@ -193,6 +194,12 @@ def tmdb_auth() -> tuple[str, dict]:
     if re.fullmatch(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", key):
         return "", {"Authorization": "Bearer " + key}
     return "", {}
+
+
+def _tmdb_url_with_auth(url: str, suffix: str) -> str:
+    if not suffix:
+        return url
+    return url + ("&" if "?" in url else "?") + suffix.lstrip("?")
 
 
 def db_ro() -> sqlite3.Connection:
@@ -434,12 +441,22 @@ def _art_key(cat: str, r) -> tuple:
 def _tmdb_images_url(t: dict, suffix: str) -> str:
     base = "%s%s/%d" % (TMDB, t["kind"], t["id"])
     if t["kind"] == "tv" and t.get("season") is not None and int(t["season"]) >= 1:
-        return "%s/season/%d/images?include_image_language=null,zh,ja,en%s" % (base, int(t["season"]), suffix)
-    return "%s/images?include_image_language=null,zh,ja,en%s" % (base, suffix)
+        return _tmdb_url_with_auth(
+            "%s/season/%d/images?include_image_language=null,zh,ja,en" % (base, int(t["season"])), suffix
+        )
+    return _tmdb_url_with_auth("%s/images?include_image_language=null,zh,ja,en" % base, suffix)
 
 
 def _tmdb_series_images_url(t: dict, suffix: str) -> str:
-    return "%s%s/%d/images?include_image_language=null,zh,ja,en%s" % (TMDB, t["kind"], t["id"], suffix)
+    return _tmdb_url_with_auth(
+        "%s%s/%d/images?include_image_language=null,zh,ja,en" % (TMDB, t["kind"], t["id"]), suffix
+    )
+
+
+def _tmdb_season_details_url(t: dict, suffix: str) -> str:
+    return _tmdb_url_with_auth(
+        "%stv/%d/season/%d?language=zh-CN" % (TMDB, int(t["id"]), int(t["season"])), suffix
+    )
 
 
 def _collect_tmdb_imgs(obj: dict, cats: tuple, scope: str, keep: list) -> None:
@@ -466,8 +483,8 @@ def _collect_tmdb_imgs(obj: dict, cats: tuple, scope: str, keep: list) -> None:
 
 
 def tmdb_images(db: sqlite3.Connection, bgm: int, targets: list[dict], suffix: str, headers: dict) -> list[dict]:
-    """tv 有 season>=1 时：竖图走季接口（避免串季），横图走整剧接口并严格按票数排序。
-    季接口 404（TMDB 还没建这一季）时清掉该 scope 旧图，封面由 BGM 封面兜底。"""
+    """tv 有 season>=1 时：竖图与横图都优先走该季接口，避免同剧不同季度共用横图。
+    季接口成功时替换该季旧 poster/backdrop；季接口无横图才用整剧横图兜底；失败时保留旧图。"""
     _ensure_path_vote_columns(db)
     rows: list[dict] = []
     for t in targets:
@@ -488,19 +505,95 @@ def tmdb_images(db: sqlite3.Connection, bgm: int, targets: list[dict], suffix: s
                     )
 
         if season_tv:
+            season_rows: list[tuple] = []
             try:
                 obj = json.loads(fetch(_tmdb_images_url(t, suffix), headers))
             except Exception as exc:  # noqa: BLE001
-                print("art %s %s failed: %s" % (t["kind"], t["id"], type(exc).__name__), flush=True)
-                if isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
-                    merge(wipe_scope=True)
+                print("art %s %s season failed: %s" % (t["kind"], t["id"], type(exc).__name__), flush=True)
+                # 季接口不可用时保留旧图；若还没有任何图片，尝试整剧图作为兜底
+                try:
+                    obj2 = json.loads(fetch(_tmdb_series_images_url(t, suffix), headers))
+                    fallback_rows: list[tuple] = []
+                    _collect_tmdb_imgs(obj2, ("backdrop", "logo"), scope, fallback_rows)
+                    have_bd = db.execute(
+                        "SELECT 1 FROM paths WHERE scope=? AND category='backdrop' AND path IS NOT NULL LIMIT 1", (scope,)
+                    ).fetchone()
+                    keep.extend(r for r in fallback_rows if r[1] == "logo" or not have_bd)
+                    merge()
+                except Exception:
+                    pass
                 continue
-            _collect_tmdb_imgs(obj, ("poster",), scope, keep)
+
+            _collect_tmdb_imgs(obj, ("poster", "backdrop"), scope, season_rows)
+            # TMDB 季图片接口只返回 posters；横图改用该季分集 still（16:9 剧照），保证不同季度横图不同。
             try:
-                obj2 = json.loads(fetch(_tmdb_series_images_url(t, suffix), headers))
-                _collect_tmdb_imgs(obj2, ("backdrop", "logo"), scope, keep)
+                sd = json.loads(fetch(_tmdb_season_details_url(t, suffix), headers))
+                stills = []
+                for ep in sd.get("episodes") or []:
+                    sp = ep.get("still_path")
+                    if not isinstance(sp, str) or not re.fullmatch(r"/[A-Za-z0-9_-]{1,160}\.(?:jpe?g|png|webp)", sp, re.I):
+                        continue
+                    try:
+                        vc = int(ep.get("vote_count") or 0)
+                        va = float(ep.get("vote_average") or 0)
+                    except (TypeError, ValueError):
+                        vc, va = 0, 0.0
+                    stills.append((vc, va, sp))
+                stills.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                seen_stills: set[str] = set()
+                for vc, va, sp in stills:
+                    if sp in seen_stills:
+                        continue
+                    seen_stills.add(sp)
+                    season_rows.append((scope, "backdrop", "", sp, 1920, 1080, va, vc))
+                    if len(seen_stills) >= 30:
+                        break
             except Exception as exc:  # noqa: BLE001
-                print("art %s %s backdrops failed: %s" % (t["kind"], t["id"], type(exc).__name__), flush=True)
+                print("art %s %s season details failed: %s" % (t["kind"], t["id"], type(exc).__name__), flush=True)
+            has_season_backdrop = any(r[1] == "backdrop" for r in season_rows)
+            try:
+                has_logo = bool(
+                    db.execute(
+                        "SELECT 1 FROM paths WHERE scope=? AND category='logo' AND path IS NOT NULL LIMIT 1", (scope,)
+                    ).fetchone()
+                )
+            except sqlite3.OperationalError:
+                has_logo = False
+            series_logos: list[tuple] = []
+            series_backdrops: list[tuple] = []
+            if not has_season_backdrop or not has_logo:
+                try:
+                    obj2 = json.loads(fetch(_tmdb_series_images_url(t, suffix), headers))
+                    _collect_tmdb_imgs(obj2, ("logo",), scope, series_logos)
+                    _collect_tmdb_imgs(obj2, ("backdrop",), scope, series_backdrops)
+                except Exception as exc:  # noqa: BLE001
+                    print("art %s %s series logos failed: %s" % (t["kind"], t["id"], type(exc).__name__), flush=True)
+
+            poster_rows = [r for r in season_rows if r[1] == "poster"]
+            backdrop_rows = [r for r in season_rows if r[1] == "backdrop"] or series_backdrops
+            with db:
+                if poster_rows:
+                    db.execute("DELETE FROM paths WHERE scope=? AND category='poster'", (scope,))
+                    db.executemany(
+                        "INSERT OR REPLACE INTO paths(scope,category,lang,path,w,h,vote,votes) VALUES(?,?,?,?,?,?,?,?)",
+                        poster_rows,
+                    )
+                if backdrop_rows:
+                    db.execute("DELETE FROM paths WHERE scope=? AND category='backdrop'", (scope,))
+                    db.executemany(
+                        "INSERT OR REPLACE INTO paths(scope,category,lang,path,w,h,vote,votes) VALUES(?,?,?,?,?,?,?,?)",
+                        backdrop_rows,
+                    )
+                if series_logos:
+                    db.execute("DELETE FROM paths WHERE scope=? AND category='logo'", (scope,))
+                    db.executemany(
+                        "INSERT OR REPLACE INTO paths(scope,category,lang,path,w,h,vote,votes) VALUES(?,?,?,?,?,?,?,?)",
+                        series_logos,
+                    )
+            kept_n = len(poster_rows) + len(backdrop_rows) + len(series_logos)
+            rows.append({"kind": t["kind"], "id": t["id"], "season": t["season"], "images": kept_n})
+            time.sleep(0.02)
+            continue
         else:
             try:
                 obj = json.loads(fetch(_tmdb_images_url(t, suffix), headers))
@@ -512,7 +605,7 @@ def tmdb_images(db: sqlite3.Connection, bgm: int, targets: list[dict], suffix: s
         # 仅成功请求才合并写入；缺失语言保留导入的旧路径，不清空既有图片
         merge()
         rows.append({"kind": t["kind"], "id": t["id"], "season": t["season"], "images": len(keep)})
-        time.sleep(0.12)
+        time.sleep(0.02)
     return rows
 
 
@@ -681,7 +774,7 @@ def collect_ratings(db: sqlite3.Connection, bgm: int, suffix: str, headers: dict
     if (suffix or headers) and (tmdb is None or force):
         try:
             for t in tmdb_targets(db, bgm):
-                url = "%s%s/%s%s" % (TMDB, t["kind"], t["id"], suffix or "")
+                url = _tmdb_url_with_auth("%s%s/%s" % (TMDB, t["kind"], t["id"]), suffix or "")
                 data = json.loads(fetch(url, headers=headers, timeout=20))
                 v = _round1(data.get("vote_average"))
                 if v:
@@ -696,7 +789,8 @@ def collect_ratings(db: sqlite3.Connection, bgm: int, suffix: str, headers: dict
         year = int((subj.get("date") or "0")[:4])
     except ValueError:
         year = 0
-    if (anilist is None or force) and title:
+    amedia_before = _anilist_media_row(db, bgm)
+    if (anilist is None or force or not amedia_before.get("anilist_id")) and title:
         variants = [title]
         for pat in (
             r"(第\s*\d+\s*[期季]|Season\s*\d+|S\d{1,2}|\s+(?:II|III|IV|V|2|3|4))\s*$",
@@ -915,7 +1009,7 @@ def tmdb_genre_names(db: sqlite3.Connection, targets: list[dict], suffix: str, h
                 names = []
         else:
             try:
-                obj = json.loads(fetch("%s%s/%d?language=zh-CN%s" % (TMDB, kind, tid, suffix), headers))
+                obj = json.loads(fetch(_tmdb_url_with_auth("%s%s/%d?language=zh-CN" % (TMDB, kind, tid), suffix), headers))
                 names = [
                     str(g.get("name") or "").strip()
                     for g in (obj.get("genres") or [])
@@ -957,6 +1051,34 @@ def genres_for(db: sqlite3.Connection, subject: dict, targets: list[dict]) -> li
 _ALLOW_SUMMARY_FETCH = True
 
 
+def _primary_art_targets(targets: list[dict], subject: dict | None = None) -> list[dict]:
+    """一部作品映射到多个 TMDB 季/电影时，封面只取主季，避免把不同季度候选混在一起。"""
+    targets = [t for t in (targets or []) if t.get("kind") in ("tv", "movie")]
+    if len(targets) <= 1:
+        return targets
+    wanted = None
+    if isinstance(subject, dict):
+        for text in (subject.get("name_cn"), subject.get("name")):
+            wanted = _season_from_text(str(text or ""))
+            if wanted:
+                break
+    tv = [t for t in targets if t["kind"] == "tv"]
+    if wanted:
+        for t in tv:
+            if t.get("season") is not None and int(t["season"]) == wanted:
+                return [t]
+    tv_pos = sorted(
+        (t for t in tv if t.get("season") is not None and int(t["season"]) >= 1),
+        key=lambda t: int(t["season"]),
+    )
+    if tv_pos:
+        return [tv_pos[0]]
+    if tv:
+        return [sorted(tv, key=lambda t: int(t.get("season") if t.get("season") is not None else 0))[0]]
+    movies = [t for t in targets if t["kind"] == "movie"]
+    return movies[:1]
+
+
 def export_one(db: sqlite3.Connection, bgm: int, *, fetch_summary: bool | None = None) -> None:
     META_DIR.mkdir(parents=True, exist_ok=True)
     subject = load_meta_payload(db, bgm, "subject") or {}
@@ -964,9 +1086,10 @@ def export_one(db: sqlite3.Connection, bgm: int, *, fetch_summary: bool | None =
     persons = load_meta_payload(db, bgm, "persons") or []
     rels = load_meta_payload(db, bgm, "relations") or []
     targets = tmdb_targets(db, bgm)
+    art_targets = _primary_art_targets(targets, subject)
     _ensure_path_vote_columns(db)
     images: dict[str, list[dict]] = {}
-    for t in targets:
+    for t in art_targets:
         scope = "%s/%d" % (t["kind"], t["id"])
         if t["season"] is not None and t["season"] >= 0:
             scope += "/season/%d" % t["season"]
@@ -987,7 +1110,7 @@ def export_one(db: sqlite3.Connection, bgm: int, *, fetch_summary: bool | None =
                         for r in rows
                     ]
                 )
-    logos = _pick_logos(db, targets)
+    logos = _pick_logos(db, art_targets)
     if logos:
         images["logo"] = logos
     cover_choices: dict[str, dict[str, list[dict]]] = {"poster": {}, "backdrop": {}}
@@ -1087,7 +1210,7 @@ def tmdb_overview_zh(db: sqlite3.Connection, targets: list[dict], suffix: str, h
             if not (suffix or headers):
                 continue
             try:
-                obj = json.loads(fetch("%s%s/%d?language=zh-CN%s" % (TMDB, kind, tid, suffix), headers))
+                obj = json.loads(fetch(_tmdb_url_with_auth("%s%s/%d?language=zh-CN" % (TMDB, kind, tid), suffix), headers))
                 raw = str(obj.get("overview") or "").strip() if isinstance(obj, dict) else ""
                 cached = raw if _looks_chinese(raw) else ""
                 with db:
@@ -1520,10 +1643,11 @@ def export_index(db: sqlite3.Connection) -> None:
             continue
         subject = load_meta_payload(db, bgm, "subject") or {}
         targets = tmdb_targets(db, bgm)
-        poster, backdrop, poster_tl, backdrop_tl = _pick_art(db, targets)
+        art_targets = _primary_art_targets(targets, subject)
+        poster, backdrop, poster_tl, backdrop_tl = _pick_art(db, art_targets)
         lang_maps: dict[str, dict[str, str]] = {"poster": {}, "backdrop": {}}
         lang_choices: dict[str, dict[str, list[str]]] = {"poster": {}, "backdrop": {}}
-        for t in targets:
+        for t in art_targets:
             scope = "%s/%d" % (t["kind"], t["id"])
             if t.get("season") is not None and int(t["season"]) >= 0:
                 scope += "/season/%d" % t["season"]
@@ -1599,7 +1723,7 @@ def export_index(db: sqlite3.Connection) -> None:
             "tmdb": targets,
             "mikan": mikan_ids(db, bgm),
             "has_res": bool(mikan_ids(db, bgm)),
-            "logo": (_pick_logos(db, targets) or [{}])[0].get("path"),
+            "logo": (_pick_logos(db, art_targets) or [{}])[0].get("path"),
             "updated_at": now,
         }
     payload = {"generated_at": now, "items": items}
@@ -1820,6 +1944,113 @@ def _title_variants(subject: dict, amedia: dict) -> list[str]:
     return (out + extra)[:6]
 
 
+_SEASON_CN = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+
+
+def _season_from_text(text: str) -> int | None:
+    t = str(text or "")
+    m = re.search(r"第\s*([一二三四五六七八九十]{1,2}|\d{1,2})\s*[季期部]", t)
+    if m:
+        g = m.group(1)
+        return int(g) if g.isdigit() else _SEASON_CN.get(g)
+    m = re.search(r"(?i)(\d{1,2})(?:nd|rd|th)\s*season", t)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(?i)season\s*(\d{1,2})(?!\d)", t)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(?i)(?:^|[\s\[\]【】])S(\d{1,2})(?:v\d)?(?:[\s\]】]|$)", t)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def _tv_seasons(tv_id: int, suffix: str, headers: dict) -> list[dict]:
+    try:
+        url = _tmdb_url_with_auth("%stv/%d?language=zh-CN" % (TMDB, tv_id), suffix)
+        obj = json.loads(fetch(url, headers=headers, timeout=20))
+    except Exception:  # noqa: BLE001
+        return []
+    out = []
+    for s in obj.get("seasons") or []:
+        try:
+            n = int(s.get("season_number"))
+        except (TypeError, ValueError):
+            continue
+        if n >= 1:
+            out.append({"season": n, "air_date": str(s.get("air_date") or "")})
+    return out
+
+
+def _resolve_tv_season(tv_id: int, subject: dict, titles: list[str], suffix: str, headers: dict) -> int:
+    wanted = None
+    for t in [subject.get("name_cn"), subject.get("name"), *titles]:
+        wanted = _season_from_text(str(t or ""))
+        if wanted:
+            break
+    seasons = _tv_seasons(tv_id, suffix, headers) if (suffix or headers) else []
+    nums = {s["season"] for s in seasons}
+    if wanted and wanted >= 1 and (not nums or wanted in nums):
+        return wanted
+    date = str(subject.get("date") or "")[:10]
+    if date and seasons:
+        dated = sorted((s for s in seasons if s["air_date"]), key=lambda s: s["air_date"][:10])
+        eligible = [s for s in dated if s["air_date"][:10] <= date]
+        if eligible:
+            return eligible[-1]["season"]
+        if dated:
+            return dated[0]["season"]
+    return 1
+
+
+def reconcile_tv_season(db: sqlite3.Connection, bgm: int, subject: dict, suffix: str, headers: dict) -> bool:
+    """标题明确写了第 N 季但映射仍为第 1 季时，校验 TMDB 季列表后修正映射，避免跨季共图。"""
+    if not subject or not (suffix or headers):
+        return False
+    tv_targets = [t for t in tmdb_targets(db, bgm) if t["kind"] == "tv"]
+    if not tv_targets:
+        return False
+    texts = [subject.get("name_cn"), subject.get("name")]
+    try:
+        am = _anilist_media_row(db, bgm)
+        texts += [am.get("title_romaji"), am.get("title_native"), am.get("title_english")]
+    except Exception:  # noqa: BLE001
+        pass
+    wanted = None
+    for t in texts:
+        wanted = _season_from_text(str(t or ""))
+        if wanted:
+            break
+    if not wanted or wanted < 2:
+        return False
+    tid = tv_targets[0]["id"]
+    if any(t["season"] == wanted for t in tv_targets):
+        return False
+    seasons = _tv_seasons(tid, suffix, headers)
+    if seasons and wanted not in {s["season"] for s in seasons}:
+        return False
+    try:
+        with db:
+            lock = db.execute(
+                "SELECT 1 FROM map_locks WHERE provider='tmdb-work' AND source=? AND kind!='block' LIMIT 1", (bgm,)
+            ).fetchone()
+            if lock:
+                db.execute(
+                    "UPDATE map_locks SET season=? WHERE provider='tmdb-work' AND source=? AND kind!='block' AND kind='tv'",
+                    (wanted, bgm),
+                )
+            else:
+                db.execute("DELETE FROM subjects WHERE bgm=? AND kind='tv' AND tmdb=?", (bgm, tid))
+                db.execute(
+                    "INSERT OR IGNORE INTO subjects(bgm,kind,tmdb,season) VALUES(?,?,?,?)",
+                    (bgm, "tv", tid, wanted),
+                )
+    except sqlite3.Error:
+        return False
+    print("season reconcile %s -> season %s" % (bgm, wanted), flush=True)
+    return True
+
+
 def auto_resolve_mapping(db: sqlite3.Connection, bgm: int, subject: dict, suffix: str, headers: dict) -> None:
     """seed 外的新番：用 BGM + AniList 标题变体解析 Mikan 与 TMDB 映射，不覆盖人工锁定。"""
     if not subject:
@@ -1828,6 +2059,7 @@ def auto_resolve_mapping(db: sqlite3.Connection, bgm: int, subject: dict, suffix
     titles = _title_variants(subject, amedia)
     if not titles:
         return
+    reconcile_tv_season(db, bgm, subject, suffix, headers)
     if not mikan_ids(db, bgm):
         for q in titles[:4]:
             try:
@@ -1847,8 +2079,8 @@ def auto_resolve_mapping(db: sqlite3.Connection, bgm: int, subject: dict, suffix
                 return
             for q in titles[:3]:
                 for kind in ("tv", "movie"):
-                    url = "%ssearch/%s?query=%s&language=zh-CN%s" % (
-                        TMDB, kind, quote(q), auth_suffix
+                    url = _tmdb_url_with_auth(
+                        "%ssearch/%s?query=%s&language=zh-CN" % (TMDB, kind, quote(q)), auth_suffix
                     )
                     obj = json.loads(fetch(url, headers={**auth_headers, **(headers or {})}, timeout=20))
                     pick = None
@@ -1859,13 +2091,16 @@ def auto_resolve_mapping(db: sqlite3.Connection, bgm: int, subject: dict, suffix
                             pick = item
                             break
                     if pick and pick.get("id"):
-                        season = 1 if kind == "tv" else -1
+                        if kind == "tv":
+                            season = _resolve_tv_season(int(pick["id"]), subject, titles, auth_suffix, auth_headers)
+                        else:
+                            season = -1
                         with db:
                             db.execute(
                                 "INSERT OR IGNORE INTO subjects(bgm,kind,tmdb,season) VALUES(?,?,?,?)",
                                 (bgm, kind, int(pick["id"]), season),
                             )
-                        print("auto tmdb %s -> %s/%s" % (bgm, kind, pick["id"]), flush=True)
+                        print("auto tmdb %s -> %s/%s season %s" % (bgm, kind, pick["id"], season), flush=True)
                         return
                 time.sleep(0.05)
         except Exception:
@@ -1873,9 +2108,27 @@ def auto_resolve_mapping(db: sqlite3.Connection, bgm: int, subject: dict, suffix
 
 
 def initial_collect(db: sqlite3.Connection, bgm: int, suffix: str, headers: dict) -> None:
-    """首次入库：BGM 元数据 + AniList 评分/图片 + 自动映射 + (有 Key) TMDB 图 + 蜜柑 RSS。"""
+    """首次入库：先快速导出基础元数据，再补充评分、映射、TMDB 图与蜜柑 RSS。"""
     now = int(time.time())
+    if quick_initial(db, bgm, now):
+        export_one(db, bgm, fetch_summary=False)
+    enrich_initial(db, bgm, suffix, headers, now)
+
+
+def quick_initial(db: sqlite3.Connection, bgm: int, now: int | None = None) -> bool:
+    """快速阶段：只抓 Bangumi 主体/角色/关联/制作人员并导出一版可用 meta。"""
+    now = now or int(time.time())
     _fetch_meta(db, bgm, 0, now)
+    if not meta_row(db, bgm, "subject"):
+        return False
+    export_one(db, bgm, fetch_summary=False)
+    _mark_progress("quick_last_bgm", str(bgm))
+    return True
+
+
+def enrich_initial(db: sqlite3.Connection, bgm: int, suffix: str, headers: dict, now: int | None = None) -> None:
+    """补充阶段：评分、自动映射、TMDB 分季图、蜜柑 RSS，再导出完整 meta。"""
+    now = now or int(time.time())
     subject = load_meta_payload(db, bgm, "subject") or {}
     try:
         collect_ratings(db, bgm, suffix, headers, now)
@@ -1883,6 +2136,10 @@ def initial_collect(db: sqlite3.Connection, bgm: int, suffix: str, headers: dict
         print("ratings %s failed: %s" % (bgm, type(exc).__name__), flush=True)
     try:
         auto_resolve_mapping(db, bgm, subject, suffix, headers)
+    except Exception:
+        pass
+    try:
+        reconcile_tv_season(db, bgm, subject, suffix, headers)
     except Exception:
         pass
     targets = tmdb_targets(db, bgm)
@@ -2015,6 +2272,7 @@ def _parse_mikan(data: bytes, bgm: int) -> list[dict]:
                 "group": group,
                 "episode": info.episode,
                 "episode_end": info.episode_end,
+                "is_batch": bool(info.is_batch),
                 "resolution": info.resolution,
                 "subtitle": ",".join(info.subs),
                 "subtitle_tags": naming.classify_subtitles(title),
@@ -2142,20 +2400,152 @@ def rebuild(db: sqlite3.Connection, suffix: str, headers: dict, *, limit: int = 
     return status
 
 
-def run(seconds: int, wait_lock: int = 0) -> None:
-    with LOCK.open("a") as lock:
+def _release_lock(lock) -> None:
+    try:
         import fcntl
 
-        deadline = time.monotonic() + max(0, wait_lock)
-        while True:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    print("collector v3 already running")
-                    return
-                time.sleep(2)
+        fcntl.flock(lock, fcntl.LOCK_UN)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        lock.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _acquire_lock(wait_lock: int = 0):
+    """获取采集器进程锁；返回文件句柄，失败返回 None。"""
+    try:
+        import fcntl
+    except ImportError:  # Windows 本地测试环境无 fcntl
+        return LOCK.open("a")
+    fh = LOCK.open("a")
+    deadline = time.monotonic() + max(0, wait_lock)
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                fh.close()
+                return None
+            time.sleep(2)
+
+
+def _has_ondemand() -> bool:
+    try:
+        return ONDEMAND_DIR.is_dir() and any(ONDEMAND_DIR.glob("*.json"))
+    except OSError:
+        return False
+
+
+def process_requests(limit: int = 8, ignore_lock: bool = False) -> int:
+    """处理详情页写入的按需请求（目录内每部番一个文件，天然去重）。"""
+    if not ONDEMAND_DIR.is_dir():
+        return 0
+    files = []
+    for p in ONDEMAND_DIR.glob("*.json"):
+        try:
+            files.append((p.stat().st_mtime, p))
+        except OSError:
+            continue
+    if not files:
+        return 0
+    files.sort(key=lambda x: x[0])
+    lock = None if ignore_lock else _acquire_lock(0)
+    if not ignore_lock and lock is None:
+        return 0
+    handled = 0
+    try:
+        db = db_rw()
+        try:
+            bootstrap_mapping(db)
+            ensure_legacy_import(db)
+            load_scope(db)
+            suffix, headers = tmdb_auth()
+            exported = {int(p.stem) for p in META_DIR.glob("*.json") if p.stem.isdigit()} if META_DIR.exists() else set()
+            for _mtime, req in files[:limit]:
+                try:
+                    raw = json.loads(req.read_text("utf-8"))
+                    bgm = int(raw.get("bgm") if isinstance(raw, dict) else raw)
+                except (OSError, ValueError, TypeError):
+                    bgm = int(req.stem) if req.stem.isdigit() else 0
+                if bgm <= 0:
+                    try:
+                        req.unlink()
+                    except OSError:
+                        pass
+                    continue
+                if bgm in exported or (META_DIR / ("%d.json" % bgm)).is_file():
+                    try:
+                        req.unlink()
+                    except OSError:
+                        pass
+                    continue
+                t0 = time.monotonic()
+                try:
+                    ok_quick = quick_initial(db, bgm)
+                    if ok_quick:
+                        exported.add(bgm)
+                        print("ondemand quick %s %.2fs" % (bgm, time.monotonic() - t0), flush=True)
+                        enrich_initial(db, bgm, suffix, headers)
+                        export_index(db)
+                        handled += 1
+                    try:
+                        req.unlink()
+                    except OSError:
+                        pass
+                except Exception as exc:  # noqa: BLE001
+                    if isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc).lower():
+                        print("ondemand %s busy, retry later" % bgm, flush=True)
+                        continue
+                    print("ondemand %s failed: %s" % (bgm, type(exc).__name__), flush=True)
+                    try:
+                        req.replace(req.with_suffix(".failed"))
+                    except OSError:
+                        pass
+        finally:
+            db.close()
+    finally:
+        if lock is not None:
+            _release_lock(lock)
+    return handled
+
+
+def serve(seconds: int = 240, interval: int = 600) -> None:
+    """常驻模式：主线程每秒检查按需请求；定时全量采集放到后台线程，互不阻塞。"""
+    print("collector v3 serve start: interval=%ss seconds=%ss" % (interval, seconds), flush=True)
+    next_full = 0.0
+    full_thread = None
+    while True:
+        try:
+            n = process_requests(ignore_lock=True)
+            if n:
+                continue
+            if (
+                time.monotonic() >= next_full
+                and (full_thread is None or not full_thread.is_alive())
+                and not _has_ondemand()
+            ):
+                full_thread = threading.Thread(target=run, args=(seconds, 0), daemon=True, name="collector-full")
+                full_thread.start()
+                next_full = time.monotonic() + max(60, interval)
+            elif time.monotonic() >= next_full:
+                next_full = time.monotonic() + 15
+            time.sleep(1)
+        except KeyboardInterrupt:
+            break
+        except Exception as exc:  # noqa: BLE001
+            print("serve loop error: %s" % type(exc).__name__, flush=True)
+            time.sleep(1)
+
+
+def run(seconds: int, wait_lock: int = 0) -> None:
+    lock = _acquire_lock(wait_lock)
+    if lock is None:
+        print("collector v3 already running")
+        return
+    try:
         db = db_rw()
         bootstrap_mapping(db)
         ensure_legacy_import(db)
@@ -2191,11 +2581,11 @@ def run(seconds: int, wait_lock: int = 0) -> None:
 
         # 1) 在播番：放送日 72 小时窗口内退避轮询，拿到新集即停；窗口外每周兜底一次；元数据/图按周刷
         for bgm in ids:
+            if time.monotonic() > refresh_stop or _has_ondemand():
+                break
             wd = airing.get(bgm)
             if not wd or bgm not in exported:
                 continue
-            if time.monotonic() > refresh_stop:
-                break
             try:
                 watch = _watch(db, bgm)
                 if watch is None:
@@ -2251,7 +2641,7 @@ def run(seconds: int, wait_lock: int = 0) -> None:
             -b,
         ))
         for bgm in rest:
-            if time.monotonic() > stop:
+            if time.monotonic() > stop or _has_ondemand():
                 break
             try:
                 initial_collect(db, bgm, suffix, headers)
@@ -2262,14 +2652,15 @@ def run(seconds: int, wait_lock: int = 0) -> None:
             except Exception as exc:  # noqa: BLE001
                 fail(bgm, exc)
 
+        bg_stop = time.monotonic() if _has_ondemand() else stop
         try:
-            art_done = art_backfill(db, suffix, headers, limit=20, deadline=stop)
+            art_done = art_backfill(db, suffix, headers, limit=20, deadline=bg_stop)
             if art_done:
                 print("art backfill %d" % art_done, flush=True)
         except Exception as exc:  # noqa: BLE001
             print("art backfill failed: %s" % type(exc).__name__, flush=True)
         try:
-            changed_summaries = backfill_summaries(db, suffix, headers, limit=60, deadline=stop)
+            changed_summaries = backfill_summaries(db, suffix, headers, limit=60, deadline=bg_stop)
             if changed_summaries:
                 print("summary backfill %d" % changed_summaries, flush=True)
         except Exception as exc:  # noqa: BLE001
@@ -2314,6 +2705,8 @@ def run(seconds: int, wait_lock: int = 0) -> None:
         os.replace(tmp, META_DIR / "collector-status.json")
         _mark_progress("last_run", str(status["finished_at"]))
         netlib.write_snapshot()
+    finally:
+        _release_lock(lock)
 
 
 def status() -> None:
@@ -2337,11 +2730,14 @@ def status() -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["run", "once", "status", "export", "reindex", "reart", "ratings", "seed", "calendar", "logos", "grouprank", "rebuild", "catchup"])
+    ap.add_argument("cmd", choices=["run", "serve", "once", "status", "export", "reindex", "reart", "ratings", "seed", "calendar", "logos", "grouprank", "rebuild", "catchup"])
     ap.add_argument("--seconds", type=int, default=300)
+    ap.add_argument("--interval", type=int, default=600)
     ap.add_argument("--wait-lock", type=int, default=0)
     ap.add_argument("--bgm", type=int)
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--seasons-only", action="store_true")
+    ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--summaries", type=int, default=0)
     args = ap.parse_args()
@@ -2398,17 +2794,68 @@ def main() -> None:
         suffix, headers = tmdb_auth()
         _ensure_path_vote_columns(db)
         exported = sorted(int(p.stem) for p in META_DIR.glob("*.json") if p.stem.isdigit()) if META_DIR.exists() else []
+        if args.bgm:
+            exported = [args.bgm]
+        if args.seasons_only:
+            exported = [
+                b for b in exported
+                if any(t["kind"] == "tv" and t.get("season") is not None and int(t["season"]) >= 1 for t in tmdb_targets(db, b))
+            ]
+        if args.limit:
+            exported = exported[: args.limit]
         n = 0
-        for bgm in exported:
-            targets = tmdb_targets(db, bgm)
-            if not targets:
-                continue
-            try:
-                tmdb_images(db, bgm, targets, suffix, headers)
-                export_one(db, bgm)
-                n += 1
-            except Exception as exc:  # noqa: BLE001
-                print("reart %s failed: %s" % (bgm, type(exc).__name__), flush=True)
+        workers = max(1, min(int(args.workers or 1), 6))
+        if workers > 1:
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+
+            def one(b: int) -> bool:
+                conn = db_rw()
+                try:
+                    subject = load_meta_payload(conn, b, "subject") or {}
+                    try:
+                        reconcile_tv_season(conn, b, subject, suffix, headers)
+                    except Exception:
+                        pass
+                    targets = tmdb_targets(conn, b)
+                    if not targets:
+                        return False
+                    tmdb_images(conn, b, targets, suffix, headers)
+                    export_one(conn, b, fetch_summary=False)
+                    return True
+                except Exception as exc:  # noqa: BLE001
+                    print("reart %s failed: %s" % (b, type(exc).__name__), flush=True)
+                    return False
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = [ex.submit(one, b) for b in exported]
+                for fut in as_completed(futs):
+                    if fut.result():
+                        n += 1
+                        if n % 100 == 0:
+                            print("reart %d / %d" % (n, len(exported)), flush=True)
+        else:
+            for bgm in exported:
+                try:
+                    subject = load_meta_payload(db, bgm, "subject") or {}
+                    try:
+                        reconcile_tv_season(db, bgm, subject, suffix, headers)
+                    except Exception:
+                        pass
+                    targets = tmdb_targets(db, bgm)
+                    if not targets:
+                        continue
+                    tmdb_images(db, bgm, targets, suffix, headers)
+                    export_one(db, bgm)
+                    n += 1
+                    if n % 100 == 0:
+                        print("reart %d / %d" % (n, len(exported)), flush=True)
+                except Exception as exc:  # noqa: BLE001
+                    print("reart %s failed: %s" % (bgm, type(exc).__name__), flush=True)
         export_index(db)
         print("reart done", n, "of", len(exported))
         return
@@ -2464,6 +2911,9 @@ def main() -> None:
         suffix, headers = tmdb_auth()
         initial_collect(db, args.bgm, suffix, headers)
         export_index(db)
+        return
+    if args.cmd == "serve":
+        serve(args.seconds, args.interval)
         return
     run(args.seconds, args.wait_lock)
 

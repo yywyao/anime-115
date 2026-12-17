@@ -7,7 +7,7 @@ import type { BgmMeta, ReleaseItem, ReleasesResponse, SuggestResponse } from '..
 import MarqueeText from './MarqueeText'
 import StateBlock from './StateBlock'
 import Icon from './Icon'
-import { parseReleaseInfo, subtitleLabel, subtitleTokens } from '../releaseUtils'
+import { parseReleaseInfo, releaseSpan, subtitleLabel, subtitleTokens } from '../releaseUtils'
 
 function fmtSize(n?: number) {
   if (!n) return '—'
@@ -119,22 +119,31 @@ export default function ReleaseSheet({
   }, [group, res, sub])
 
   const groupRank = useMemo(() => {
-    const map = new Map<string, { eps: Set<number>; n: number; latest: number }>()
+    const map = new Map<string, { eps: Set<number>; n: number; latest: number; hasBatch: boolean }>()
     for (const it of items) {
       const g = (it.group || '').trim()
       if (!g) continue
       let row = map.get(g)
       if (!row) {
-        row = { eps: new Set(), n: 0, latest: 0 }
+        row = { eps: new Set(), n: 0, latest: 0, hasBatch: false }
         map.set(g, row)
       }
       row.n += 1
-      if (typeof it.episode === 'number') row.eps.add(it.episode)
+      const sp = releaseSpan(it)
+      for (const ep of sp.episodes) row.eps.add(ep)
+      if (sp.isBatch) row.hasBatch = true
       const t = Date.parse(it.pub || '')
       if (!Number.isNaN(t) && t > row.latest) row.latest = t
     }
     return map
   }, [items])
+
+  const groupOptionLabel = (g: string) => {
+    const r = groupRank.get(g)
+    if (!r) return g
+    if (!r.eps.size) return r.hasBatch ? `${g}（合集）` : g
+    return `${g}（${r.eps.size} 集${r.hasBatch ? ' · 含合集' : ''}）`
+  }
 
   // 字幕组按集数多的靠前
   const groups = useMemo(() => {
@@ -184,7 +193,7 @@ export default function ReleaseSheet({
   const episodes = useMemo(() => {
     const nums: number[] = []
     for (const x of base) {
-      if (typeof x.episode === 'number') nums.push(x.episode)
+      for (const n of releaseSpan(x).episodes) nums.push(n)
     }
     return Array.from(new Set<number>(nums)).sort((a, b) => b - a)
   }, [base])
@@ -192,7 +201,7 @@ export default function ReleaseSheet({
   const effEpisode: number | '' = episode !== '' && episodes.includes(episode) ? episode : ''
 
   const shown = useMemo(() => {
-    const rows = base.filter((x) => effEpisode === '' || x.episode === effEpisode)
+    const rows = base.filter((x) => effEpisode === '' || releaseSpan(x).episodes.includes(effEpisode))
     if (!suggest?.rule || !suggest.group) return rows
     const isRec = (r: ReleaseItem) =>
       (r.group || '').trim() === suggest.group && (!suggest.resolution || (r.resolution || '').trim() === suggest.resolution)
@@ -328,7 +337,7 @@ export default function ReleaseSheet({
                   <option value="">全部字幕组</option>
                   {groups.map((g) => (
                     <option key={g} value={g}>
-                      {g}（{groupRank.get(g)?.eps.size || 0} 集）
+                      {groupOptionLabel(g)}
                     </option>
                   ))}
                 </select>
@@ -383,7 +392,7 @@ export default function ReleaseSheet({
                   <option value="">全部字幕组</option>
                   {groups.map((g) => (
                     <option key={g} value={g}>
-                      {g}
+                      {groupOptionLabel(g)}
                     </option>
                   ))}
                 </select>
@@ -451,6 +460,7 @@ export default function ReleaseSheet({
                 const isSub = done.has(rk) || subscribed.has(rk)
                 const subText = subtitleLabel(row.subtitle)
                 const info = parseReleaseInfo(row.title)
+                const span = releaseSpan(row)
                 const isRec =
                   !!suggest?.rule &&
                   !!suggest.group &&
@@ -476,6 +486,11 @@ export default function ReleaseSheet({
                             {subText}
                           </span>
                         )}
+                        {span.isBatch && (
+                          <span className="shrink-0 rounded bg-brand-500/20 px-1.5 py-0.5 text-[10px] font-medium text-brand-200">
+                            {span.label}
+                          </span>
+                        )}
                         {isRec && (
                           <span className="shrink-0 rounded bg-brand-500/20 px-1.5 py-0.5 text-[10px] font-medium text-brand-200">
                             推荐
@@ -494,7 +509,7 @@ export default function ReleaseSheet({
                         {info.codec && <span className="rounded bg-surface-2 px-1.5 py-0.5">{info.codec}</span>}
                         <span className="tabular-nums">{fmtSize(row.size)}</span>
                         {rel(row.pub) && <span>· {rel(row.pub)}</span>}
-                        {row.episode ? <span>· E{row.episode}</span> : null}
+                        {span.label && <span>· {span.label}</span>}
                       </div>
                     </div>
                     <button

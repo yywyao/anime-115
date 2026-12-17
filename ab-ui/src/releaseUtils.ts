@@ -1,4 +1,5 @@
 /** 字幕 token 中文映射 + 标题里的片源/封装/编码解析 */
+import type { ReleaseItem } from './types'
 
 function tokensOf(raw?: string | null): string[] {
   return String(raw || '')
@@ -83,4 +84,70 @@ export function parseReleaseInfo(title?: string | null): ParsedReleaseInfo {
     else codec = 'AVC'
   }
   return { source, format, codec }
+}
+
+export interface ReleaseSpan {
+  start: number | null
+  end: number | null
+  isBatch: boolean
+  label: string
+  episodes: number[]
+}
+
+const BATCH_WORD_RE =
+  /合集|全集|全\s*\d*\s*[话話]|(?<![A-Za-z])batch(?![A-Za-z])|(?<![A-Za-z])complete(?![A-Za-z])|(?<![A-Za-z])fin(?![A-Za-z])/i
+
+/** 统一解析单集 / 合集区间：后端字段优先，旧缓存标题兜底；合集展开为覆盖的集号 */
+export function releaseSpan(
+  it: Pick<ReleaseItem, 'episode' | 'episode_end' | 'is_batch' | 'title'>,
+): ReleaseSpan {
+  const title = String(it.title || '')
+  const keyword = BATCH_WORD_RE.test(title)
+  let start = typeof it.episode === 'number' && it.episode > 0 ? it.episode : null
+  let end = typeof it.episode_end === 'number' && it.episode_end > 0 ? it.episode_end : null
+
+  // 合集可能从 13/25 等大集号开始，只用标题里的显式区间，不臆造 1–N
+  if (start === null || end === null) {
+    const mRange = title.match(
+      /(?:S\d{1,2}[\s._-]*E(?:P)?|第\s*|[\[【]|\s)(\d{1,4})\s*[-~–—]\s*(?:E)?(\d{1,4})(?!\d)/i,
+    )
+    if (mRange) {
+      const a = Number(mRange[1])
+      const b = Number(mRange[2])
+      if (a >= 1 && b > a && b <= 5000) {
+        if (start === null) start = a
+        if (end === null) end = b
+      }
+    }
+  }
+  if (keyword && start === null) {
+    const mr = title.match(/(?<!\d)(\d{1,4})\s*[-~–—]\s*(\d{1,4})(?!\d)/)
+    if (mr) {
+      const a = Number(mr[1])
+      const b = Number(mr[2])
+      if (a >= 1 && b > a && b <= 5000) {
+        start = a
+        end = b
+      }
+    }
+  }
+
+  if (end !== null && start !== null && end <= start) end = null
+  const isBatch = Boolean(it.is_batch) || keyword || (start !== null && end !== null && end > start)
+  const episodes: number[] = []
+  if (start !== null) {
+    if (end !== null && end - start <= 500) {
+      for (let n = start; n <= end; n += 1) episodes.push(n)
+    } else {
+      episodes.push(start)
+    }
+  }
+  const label = isBatch
+    ? start !== null && end !== null
+      ? `合集 ${String(start).padStart(2, '0')}–${String(end).padStart(2, '0')}`
+      : '合集'
+    : start !== null
+      ? `E${String(start).padStart(2, '0')}`
+      : ''
+  return { start, end, isBatch, label, episodes }
 }

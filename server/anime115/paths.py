@@ -42,6 +42,7 @@ TMDB_PREFS_FILE = STATE_DIR / "tmdb-prefs.json"
 META_DIR = STATE_DIR / "meta"
 RELEASES_DIR = STATE_DIR / "releases"
 SCOPE_FILE = STATE_DIR / "scope.json"
+ONDEMAND_DIR = STATE_DIR / "collector-requests"
 COLLECTOR_STATUS = META_DIR / "collector-status.json"
 
 # 内置更新：Web 与宿主机更新助手通过该目录交换请求/状态

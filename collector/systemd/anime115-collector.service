@@ -4,7 +4,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=oneshot
+Type=simple
 User=anime-collector
 Group=anime-collector
 WorkingDirectory=/data/collector
@@ -13,7 +13,9 @@ Environment=ANIME115_COLLECTOR_DIR=/data/collector
 Environment=ANIME115_COLLECTOR_DB=/data/collector/index.sqlite
 Environment=TMDB_KEY_FILE=/data/state/tmdb
 Environment=ANIME115_MAPPING_SEED=/opt/anime115-collector/seed/mapping.json.gz
-ExecStart=/usr/bin/python3 -B /opt/anime115-collector/collector_v3.py run --seconds 240
+ExecStart=/usr/bin/python3 -B /opt/anime115-collector/collector_v3.py serve --seconds 240 --interval 600
+Restart=always
+RestartSec=5
 UMask=0027
 NoNewPrivileges=yes
 PrivateTmp=yes
@@ -21,3 +23,6 @@ PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/data/collector /data/state
+
+[Install]
+WantedBy=multi-user.target

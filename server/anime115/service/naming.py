@@ -130,6 +130,13 @@ _BRACKET_EP = re.compile(
 
 _SEASON_ONLY = re.compile(r"(?i)(?:^|[\s\[\]【】])(?:S|Season\s*)(\d{1,2})(?:[\s\]】]|$)")
 
+_ALL_CN = re.compile(r"全\s*(\d{1,4})\s*[话話集]")
+_BATCH_RE = re.compile(
+    r"(合集|全集|全[话話]|(?<![A-Za-z])BATCH(?![A-Za-z])|(?<![A-Za-z])COMPLETE(?![A-Za-z])|"
+    r"(?<![A-Za-z])FIN(?![A-Za-z])|(?<![A-Za-z])TV\s*[.\-_ ]*\d{1,4}\s*[-~–—]\s*\d{1,4}(?!\d))",
+    re.I,
+)
+
 _TECH_WORDS = (
     "webrip", "web-dl", "webdl", "bluray", "bdrip", "bd", "hdtv", "hevc", "avc",
     "aac", "flac", "10bit", "8bit", "x264", "x265", "h264", "h265", "mp4", "mkv",
@@ -146,6 +153,7 @@ class ReleaseInfo:
     season: int | None = None
     episode: int | None = None
     episode_end: int | None = None
+    is_batch: bool = False
     resolution: str = ""
     subs: list[str] = field(default_factory=list)
     stem: str = ""
@@ -236,6 +244,21 @@ def parse_release(name: str) -> ReleaseInfo:
                     consumed.append((bm.start(), bm.end()))
                     break
 
+    if info.episode is not None and info.episode_end is not None and info.episode_end > info.episode:
+        info.is_batch = True
+    m_all = _ALL_CN.search(body)
+    if m_all:
+        # 只标记合集，不假定从第 1 集开始（跨季合集可能从 13/25 等大集号开始）
+        info.is_batch = True
+    if _BATCH_RE.search(stem):
+        info.is_batch = True
+        if info.episode is None:
+            # [13-24合集] 等括号内区间不会被普通集号正则命中，补一次范围提取
+            mr = re.search(r"(?<!\d)(\d{1,4})\s*[-~–—]\s*(\d{1,4})(?!\d)", stem)
+            if mr:
+                a, b = int(mr.group(1)), int(mr.group(2))
+                if 1 <= a < b <= 5000:
+                    info.episode, info.episode_end = a, b
     if info.season is None:
         info.season = season_from_title(stem)
     if info.season is None:

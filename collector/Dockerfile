@@ -4,4 +4,4 @@ WORKDIR /app
 COPY collector_v3.py naming.py net.py ./
 COPY seed ./seed
 RUN mkdir -p /data/state /data/collector
-CMD ["sh", "-c", "while true; do python3 /app/collector_v3.py run --seconds 240; sleep 600; done"]
+CMD ["python3", "-B", "/app/collector_v3.py", "serve", "--seconds", "240", "--interval", "600"]
