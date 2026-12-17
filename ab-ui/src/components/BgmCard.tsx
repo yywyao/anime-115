@@ -1,0 +1,177 @@
+import { memo, useEffect, useRef, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
+import { artSrc } from '../api'
+import type { DiscoverItem } from '../types'
+import CollectionBar from './CollectionBar'
+import RatingBadges from './RatingBadges'
+
+const SEASONS = ['冬', '春', '夏', '秋']
+
+export function seasonOf(date?: string | null) {
+  if (!date || date.length < 7) return ''
+  const m = Number(date.slice(5, 7))
+  if (!m) return ''
+  return SEASONS[Math.floor((m - 1) / 3)] || ''
+}
+
+export function yearOf(date?: string | null) {
+  return date && date.length >= 4 ? date.slice(0, 4) : ''
+}
+
+interface BgmCardProps {
+  item: DiscoverItem
+  overlay?: string | null
+  onOpen?: (item: DiscoverItem) => void
+}
+
+/** 竖卡 + 桌面悬浮弹层（复刻 Seanime MediaEntryCard）；整张卡 / 整个弹层都可点进详情 */
+function BgmCard({ item, overlay, onOpen }: BgmCardProps) {
+  const nav = useNavigate()
+  const [armed, setArmed] = useState(false)
+  const [loaded, setLoaded] = useState(false)
+  const timer = useRef<number | undefined>(undefined)
+
+  useEffect(
+    () => () => {
+      if (timer.current) window.clearTimeout(timer.current)
+    },
+    [],
+  )
+
+  const title = item.name_cn || item.name || '…'
+  const alt = item.name_cn && item.name && item.name_cn !== item.name ? item.name : ''
+  const year = yearOf(item.date)
+  const season = seasonOf(item.date)
+  const poster = artSrc(item.poster, 342)
+  const posterSrcSet = item.poster
+    ? [342, 500, 780].map((w) => `${artSrc(item.poster, w)} ${w}w`).join(', ')
+    : undefined
+  const backdrop = artSrc(item.backdrop || item.poster, 780)
+
+  function open() {
+    if (onOpen) onOpen(item)
+    else nav(`/meta/${item.bgm}`)
+  }
+
+  function enter() {
+    if (timer.current) {
+      window.clearTimeout(timer.current)
+      timer.current = undefined
+    }
+    setArmed(true)
+  }
+
+  function leave() {
+    if (timer.current) window.clearTimeout(timer.current)
+    timer.current = window.setTimeout(() => setArmed(false), 35)
+  }
+
+  return (
+    <div className="group/card relative z-0 h-full hover:z-30" onMouseEnter={enter} onMouseLeave={leave}>
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={open}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') open()
+        }}
+        aria-label={`${title}${year ? `（${year}）` : ''}`}
+        className="block w-full cursor-pointer rounded-[10px] text-left outline-none focus-visible:ring-2 focus-visible:ring-brand-400/70"
+      >
+        <div className="relative aspect-[6/8] w-full overflow-hidden rounded-[10px] bg-surface-2">
+          {!loaded && <div className="shimmer absolute inset-0" />}
+          {poster ? (
+            <img
+              src={poster}
+              srcSet={posterSrcSet}
+              sizes="(min-width: 1280px) 232px, (min-width: 1024px) 212px, (min-width: 768px) 188px, (min-width: 640px) 168px, 148px"
+              alt=""
+              loading="lazy"
+              decoding="async"
+              draggable={false}
+              onLoad={() => setLoaded(true)}
+              className={`absolute inset-0 h-full w-full object-cover transition-[transform,opacity] duration-[400ms] ease-out group-hover/card:scale-110 ${
+                loaded ? 'opacity-100' : 'opacity-0 scale-[0.95]'
+              }`}
+            />
+          ) : (
+            <div className="absolute inset-0 grid place-items-center bg-gradient-to-br from-brand-900/40 via-[#151515] to-[#0d0d0d] text-2xl font-medium text-brand-300/35">
+              {title.slice(0, 1)}
+            </div>
+          )}
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 h-1/2 bg-gradient-to-t from-black/70 to-transparent" />
+          {item.air_weekday ? (
+            <span className="absolute left-2 top-2 rounded-md bg-black/55 px-1.5 py-0.5 text-[10.5px] font-medium leading-3 text-fg-2 backdrop-blur-sm">
+              放送中
+            </span>
+          ) : null}
+          {item.score ? (
+            <span className="absolute bottom-2 right-2 rounded-md bg-black/60 px-1.5 py-0.5 text-[11px] font-semibold leading-3 text-fg-1 backdrop-blur-sm">
+              ★ {item.score.toFixed(1)}
+            </span>
+          ) : null}
+        </div>
+        <div className="pt-2">
+          <div className="line-clamp-2 min-h-[2.75em] text-pretty text-[14px] font-medium leading-snug text-white transition-colors group-hover/card:text-brand-100 lg:text-[15px]">
+            {title}
+          </div>
+          <div className="mt-1 whitespace-nowrap text-[12px] tabular-nums text-fg-3">
+            {[year, season ? `${season}番` : '', item.eps ? `${item.eps} 集` : ''].filter(Boolean).join(' · ') || '\u00a0'}
+          </div>
+        </div>
+      </div>
+
+      {/* 桌面悬浮弹层：非操作区可点进详情，底部收藏快捷区单独响应 */}
+      <div
+        onClick={open}
+        className="pointer-events-none absolute -left-[1.5%] -top-[5%] z-20 hidden h-[110%] w-[103%] cursor-pointer flex-col rounded-[0.7rem] border border-line-1 bg-[#0c0c0e]/95 p-2.5 opacity-0 shadow-popup backdrop-blur-sm transition-opacity duration-150 ease-in-out group-hover/card:pointer-events-auto group-hover/card:opacity-100 lg:flex"
+      >
+        {armed && (
+          <div className="flex h-full w-full flex-col">
+            <div className="relative mb-2 aspect-[2/1] w-full overflow-hidden rounded-md bg-surface-2">
+              {backdrop && (
+                <img src={backdrop} alt="" loading="lazy" decoding="async" draggable={false} className="h-full w-full object-cover" />
+              )}
+              <div className="absolute inset-x-0 bottom-0 h-2/3 bg-gradient-to-t from-[#0c0c0e] to-transparent" />
+              {item.air_weekday ? (
+                <span className="pulse-dot absolute right-2 top-2 h-2 w-2 rounded-full bg-brand-400" />
+              ) : null}
+              {overlay ? (
+                <span className="absolute left-1.5 top-1.5 rounded bg-black/65 px-1.5 py-0.5 text-[10.5px] leading-3 text-fg-2">
+                  {overlay}
+                </span>
+              ) : item.eps ? (
+                <span className="absolute left-1.5 top-1.5 rounded bg-black/60 px-1.5 py-0.5 text-[10.5px] leading-3 text-fg-2">
+                  共 {item.eps} 集
+                </span>
+              ) : null}
+            </div>
+            <div className="px-1 text-center">
+              <div className="line-clamp-2 text-pretty text-[14px] font-medium leading-tight text-white">{title}</div>
+              {alt && <div className="mt-0.5 line-clamp-1 text-[11px] text-fg-3">{alt}</div>}
+              <RatingBadges ratings={item.ratings} score={item.score} center className="mt-1.5" />
+              <div className="mt-1 flex items-center justify-center gap-1.5 text-[11.5px] text-fg-3">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-3 w-3">
+                  <rect x="3" y="5" width="18" height="16" rx="2" />
+                  <path d="M8 3v4M16 3v4M3 10h18" />
+                </svg>
+                <span>{[year, season ? `${season}番` : ''].filter(Boolean).join(' ')}</span>
+              </div>
+              {item.tags && item.tags.length > 0 && (
+                <div className="mt-0.5 line-clamp-1 text-[11px] text-fg-4">{item.tags.slice(0, 3).join(' · ')}</div>
+              )}
+            </div>
+            <div
+              className="mt-auto border-t border-white/[0.06] pt-2"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <CollectionBar bgm={item.bgm} variant="compact" className="w-full" />
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+export default memo(BgmCard)

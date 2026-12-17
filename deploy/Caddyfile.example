@@ -1,0 +1,21 @@
+# anime115 Caddy 反向代理示例
+# 将 {$ANIME115_DOMAIN} 替换为实际域名（可在 Caddy 环境变量中设置 ANIME115_DOMAIN）
+{$ANIME115_DOMAIN} {
+	log {
+		output file /var/log/caddy/anime115-access.log {
+			roll_size 10mb
+			roll_keep 5
+		}
+		format json
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		Content-Security-Policy "default-src 'self'; script-src 'self' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://cloudflareinsights.com; media-src 'self' blob:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'"
+		-Server
+	}
+	reverse_proxy 127.0.0.1:7897
+}

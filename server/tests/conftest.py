@@ -1,0 +1,7 @@
+import sys
+from pathlib import Path
+
+# 让 `pytest` 在 server/ 或仓库根目录执行都能 import anime115
+SERVER_DIR = Path(__file__).resolve().parents[1]
+if str(SERVER_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVER_DIR))

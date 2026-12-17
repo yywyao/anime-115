@@ -1,0 +1,50 @@
+# anime115 发布部署模板
+# 使用前：cp .env.example .env && chmod 600 .env，并按需修改路径/域名/凭据。
+# 变量从当前目录 .env 自动读取，仅通过 environment 显式传入容器。
+name: anime115
+
+services:
+  web:
+    build: ../server
+    image: anime115-web:2.6.0
+    container_name: anime115-web
+    restart: unless-stopped
+    mem_limit: 512m
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      ANIME115_STATE_DIR: /data/state
+      ANIME115_WEB_DIR: /data/web
+      ANIME115_SERVICES_FILE: /data/secrets/services.json
+      ANIME115_ACCOUNT_DIR: /data/state/app
+      ANIME115_BANGUMI_CLIENT_ID: ${ANIME115_BANGUMI_CLIENT_ID:-}
+      ANIME115_BANGUMI_CLIENT_SECRET: ${ANIME115_BANGUMI_CLIENT_SECRET:-}
+      ANIME115_BANGUMI_REDIRECT_URI: ${ANIME115_BANGUMI_REDIRECT_URI:-}
+      ANIME115_RSS_HOSTS: ${ANIME115_RSS_HOSTS:-}
+    ports:
+      - "127.0.0.1:7897:7897"
+    volumes:
+      - ${ANIME115_STATE_HOST_DIR:-./data/state}:/data/state
+      - ${ANIME115_WEB_HOST_DIR:-./web}:/data/web:ro
+      - ${ANIME115_SECRETS_HOST_DIR:-./data/secrets}/services.json:/data/secrets/services.json:ro
+    logging:
+      options: {max-size: "5m", max-file: "2"}
+
+  collector:
+    build: ../collector
+    image: anime115-collector:2.6.0
+    restart: unless-stopped
+    mem_limit: 256m
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      ANIME115_STATE_DIR: /data/state
+      ANIME115_COLLECTOR_DIR: /data/collector
+      ANIME115_COLLECTOR_DB: /data/collector/index.sqlite
+      TMDB_KEY_FILE: /data/state/tmdb
+      ANIME115_MAPPING_SEED: /app/seed/mapping.json.gz
+    volumes:
+      - ${ANIME115_STATE_HOST_DIR:-./data/state}:/data/state
+      - ${ANIME115_COLLECTOR_HOST_DIR:-./data/collector}:/data/collector
+    depends_on:
+      - web
+    logging:
+      options: {max-size: "5m", max-file: "2"}

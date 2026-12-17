@@ -1,0 +1,347 @@
+import asyncio
+import json
+import logging
+import time
+
+import pytest
+
+from anime115 import urlguard
+from anime115.runtime import Ctx, Settings
+from anime115.store import FileKV
+from anime115.service import engine as engine_mod
+from anime115.service.engine import Engine
+
+
+def make_engine(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_mod, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(engine_mod, "POSTER_CACHE", tmp_path / "posters")
+    kv = FileKV(tmp_path / "kv.json")
+    ctx = Ctx(kv, Settings(transfer_limit=2), logging.getLogger("test.engine"))
+    eng = Engine(ctx)
+    eng.META_DIR = tmp_path / "meta"
+    eng.RELEASES_DIR = tmp_path / "releases"
+    eng.SCOPE_FILE = tmp_path / "scope.json"
+    eng.TMDB_FILE = tmp_path / "tmdb_key"
+    eng.GROUP_RANK_FILE = tmp_path / "group_rank.json"
+    return eng
+
+
+def test_bgm_pause_skips_ended_and_resume_clears(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+
+    async def run():
+        await eng.kv.set(
+            "subscriptions",
+            [
+                {"id": "a", "bgm": 7, "enabled": True, "ended": False, "series": "A"},
+                {"id": "b", "bgm": 7, "enabled": False, "ended": True, "closed_by": "bangumi", "series": "B"},
+            ],
+        )
+        r = await eng.bgm_set_subscription_state(7, "pause")
+        assert r["count"] == 1 and r["ids"] == ["a"]
+        subs = await eng.kv.get("subscriptions")
+        a = next(s for s in subs if s["id"] == "a")
+        b = next(s for s in subs if s["id"] == "b")
+        assert a["enabled"] is False and a["paused_by"] == "bangumi"
+        assert "paused_by" not in b  # 已结束订阅不叠 pause 标记
+        assert "ended" in b and b["ended"] is True
+        assert "closed_by" in b and b["closed_by"] == "bangumi"
+
+        r2 = await eng.bgm_set_subscription_state(7, "resume")
+        assert r2["count"] == 2
+        subs = await eng.kv.get("subscriptions")
+        for s in subs:
+            assert s["enabled"] is True and s.get("ended") is False
+            for k in ("ended_at", "paused_by", "paused_at", "closed_by", "closed_at", "dropped"):
+                assert k not in s
+
+    asyncio.run(run())
+
+
+def test_concurrent_subscribe_does_not_block_each_other(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+    monkeypatch.setattr(engine_mod.urlguard, "validate_url", lambda url, resolve=True: "mikanani.me")
+
+    async def fake_submit(**kwargs):
+        if "慢" in kwargs["title"]:
+            await asyncio.sleep(1.0)
+        else:
+            await asyncio.sleep(0.02)
+        return {"ok": True, "series": kwargs["title"], "folder": "anime/" + kwargs["title"], "results": [{"ok": True, "title": "e1", "tid": "t1"}]}
+
+    monkeypatch.setattr(eng, "submit", fake_submit)
+
+    async def run():
+        t0 = time.monotonic()
+        slow = asyncio.create_task(eng.subscribe(rss_url="https://mikanani.me/RSS/1.xml", title="慢番"))
+        await asyncio.sleep(0.03)
+        t_fast = time.monotonic()
+        fast = await eng.subscribe(rss_url="https://mikanani.me/RSS/2.xml", title="快番")
+        fast_cost = time.monotonic() - t_fast
+        slow_res = await slow
+        total = time.monotonic() - t0
+        assert fast["ok"] is True and slow_res["ok"] is True
+        assert fast_cost < 0.5, f"快订阅被慢订阅阻塞了 {fast_cost:.2f}s"
+        assert total >= 1.0
+        subs = await eng.kv.get("subscriptions")
+        assert {s["series"] for s in subs} == {"慢番", "快番"}
+        for s in subs:
+            assert s["total"] == 1
+        assert fast["subscription"]["total"] == 1
+        assert slow_res["subscription"]["total"] == 1
+
+    asyncio.run(run())
+
+
+def test_check_subscription_does_not_hold_subs_lock_during_network(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+
+    async def run():
+        await eng.kv.set(
+            "subscriptions",
+            [{"id": "s1", "series": "S", "rss_url": "https://mikanani.me/RSS/1.xml", "enabled": True, "limit": 2, "total": 0}],
+        )
+        gate = asyncio.Event()
+        entered = asyncio.Event()
+
+        async def fake_fetch(url):
+            entered.set()
+            await gate.wait()
+            return []
+
+        monkeypatch.setattr(eng, "fetch_rss", fake_fetch)
+        task = asyncio.create_task(eng.check_subscription("s1"))
+        await entered.wait()
+        # 网络进行中，订阅锁必须可立即获取
+        await asyncio.wait_for(eng._subs_lock.acquire(), timeout=0.2)
+        eng._subs_lock.release()
+        # 期间另一个订阅写入不会被覆盖
+        subs = await eng.kv.get("subscriptions")
+        subs.append({"id": "s2", "series": "S2", "rss_url": "https://mikanani.me/RSS/2.xml", "enabled": True})
+        await eng.kv.set("subscriptions", subs)
+        gate.set()
+        res = await task
+        assert res["ok"] is True and res["checked"] == 1
+        after = await eng.kv.get("subscriptions")
+        assert {s["id"] for s in after} == {"s1", "s2"}
+        assert next(s for s in after if s["id"] == "s1")["last_check"]
+
+    asyncio.run(run())
+
+
+def test_analyze_rss_reuses_disk_cache(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+    monkeypatch.setattr(engine_mod.urlguard, "validate_url", lambda url, resolve=True: "mikanani.me")
+    import hashlib
+
+    url = "https://mikanani.me/RSS/cached.xml"
+    cache = tmp_path / "cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    content = b"""<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0"><channel><title>[TestGroup] \xe8\x91\xac\xe9\x80\x81\xe7\x9a\x84\xe8\x8a\x99\xe8\x8e\x89\xe8\x8e\xb2 \xe7\xac\xac\xe4\xb8\x80\xe5\xad\xa3</title>
+<item><title>[TestGroup] \xe8\x91\xac\xe9\x80\x81\xe7\x9a\x84\xe8\x8a\x99\xe8\x8e\x89\xe8\x8e\xb2 \xe7\xac\xac\xe4\xb8\x80\xe5\xad\xa3 - 01 [1080p]</title></item>
+</channel></rss>"""
+    (cache / f"rss-{hashlib.sha1(url.encode()).hexdigest()}.xml").write_bytes(content)
+
+    async def run():
+        t0 = time.monotonic()
+        data = await eng.analyze_rss(url)
+        cost = time.monotonic() - t0
+        assert data["ready"] is True and data["cached"] is True
+        assert data["season"] == 1
+        assert data["group_name"] == "TestGroup"
+        assert cost < 0.3, f"缓存解析耗时 {cost:.3f}s"
+
+    asyncio.run(run())
+
+
+def test_analyze_rss_async_pending_then_ready(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+    monkeypatch.setattr(engine_mod.urlguard, "validate_url", lambda url, resolve=True: "mikanani.me")
+    url = "https://mikanani.me/RSS/slow.xml"
+
+    async def slow_download(u, path):
+        await asyncio.sleep(1.5)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("<rss><channel><title>Slow Show</title></channel></rss>", "utf-8")
+
+    monkeypatch.setattr(eng, "_download_rss", slow_download)
+
+    async def run():
+        t0 = time.monotonic()
+        first = await eng.analyze_rss(url)
+        cost = time.monotonic() - t0
+        assert first["pending"] is True and first["ready"] is False
+        assert cost < 1.5, f"慢上游未异步返回：{cost:.2f}s"
+        await asyncio.sleep(1.0)
+        second = await eng.analyze_rss(url)
+        assert second["ready"] is True and second["official_title"] == "Slow Show"
+
+    asyncio.run(run())
+
+
+def test_analyze_rss_rejects_non_whitelist(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+    monkeypatch.setattr(engine_mod.urlguard, "validate_url", lambda url, resolve=True: (_ for _ in ()).throw(urlguard.UrlNotAllowed("不支持的 RSS 来源")))
+
+    async def run():
+        with pytest.raises(Exception) as ei:
+            await eng.analyze_rss("http://127.0.0.1/rss")
+        assert "不支持" in str(ei.value)
+
+    asyncio.run(run())
+
+
+def test_subscribe_rejects_bad_rss_url(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+
+    async def run():
+        with pytest.raises(Exception) as ei:
+            await eng.subscribe(rss_url="http://10.0.0.1/x.xml", title="X")
+        assert "支持" in str(ei.value) or "不支持" in str(ei.value)
+
+    asyncio.run(run())
+
+
+def test_bangumi_follow_fallback_search_rss(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+    meta_dir = tmp_path / "meta"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    (meta_dir / "900.json").write_text('{"name_cn": "新番测试", "name": "New Show"}', "utf-8")
+    (meta_dir / "index.json").write_text('{"items": {"900": {"air_weekday": 1}}}', "utf-8")
+
+    async def fake_rules():
+        return [{"id": "r1", "name": "默认", "enabled": True, "priority": 1, "groups": ["首选组"], "resolutions": ["1080p"], "limit_mode": "new", "recent_n": 1, "auto_subscribe": True}]
+
+    monkeypatch.setattr(eng, "get_rules", fake_rules)
+
+    async def fake_releases(bgm):
+        return {"items": []}
+
+    monkeypatch.setattr(eng, "releases", fake_releases)
+
+    captured = {}
+
+    async def fake_subscribe(**kwargs):
+        captured.update(kwargs)
+        return {
+            "ok": False,
+            "created": True,
+            "ended": False,
+            "subscription": {"id": "sid1", "bgm": 900, "total": 0},
+            "transfer": {"ok": False, "message": "RSS 里没有可转存的资源"},
+        }
+
+    monkeypatch.setattr(eng, "subscribe", fake_subscribe)
+    monkeypatch.setattr(eng, "push_scope", lambda bgm: asyncio.sleep(0))
+
+    async def run():
+        r = await eng.bangumi_follow(900)
+        assert r["ok"] is True and r["action"] == "subscribed"
+        assert captured["rss_url"].startswith("https://mikanani.me/RSS/Search?searchstr=")
+        assert "%E9%A6%96%E9%80%89%E7%BB%84" in captured["rss_url"]  # 首选组被编码进搜索词
+        assert captured["group"] == "首选组" and captured["resolution"] == "1080p"
+        assert "搜索订阅" in r["message"]
+
+        # 没有启用规则时给出可操作的提示
+        async def no_rules():
+            return []
+
+        monkeypatch.setattr(eng, "get_rules", no_rules)
+        r2 = await eng.bangumi_follow(900)
+        assert r2["ok"] is False and r2["action"] == "no_rule" and "订阅规则" in r2["message"]
+
+    asyncio.run(run())
+
+
+def test_discover_week_groups_airing_items(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+    meta_dir = tmp_path / "meta"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    items = {
+        # 无蜜柑资源的新番也必须进入放送日历（但不进原有 rail / total）
+        "101": {"bgm": 101, "name_cn": "日历新番", "poster": "/p101.jpg", "air_weekday": 2, "score": 8.0, "has_res": False},
+        "102": {"bgm": 102, "name_cn": "周一低分", "poster": "/p102.jpg", "air_weekday": 1, "score": 7.5, "has_res": True},
+        "103": {"bgm": 103, "name_cn": "周一高分", "poster": "/p103.jpg", "air_weekday": 1, "score": 8.5, "has_res": True},
+        "104": {"bgm": 104, "name_cn": "周日横图", "backdrop": "/b104.jpg", "air_weekday": 7, "score": 6.0, "has_res": True},
+        "105": {"bgm": 105, "name_cn": "已完结", "poster": "/p105.jpg", "air_weekday": 0, "has_res": True},
+        "106": {"bgm": 106, "name_cn": "无图", "air_weekday": 3, "score": 9.0, "has_res": True},
+        "107": {"bgm": 107, "name_cn": "无星期", "poster": "/p107.jpg", "has_res": True},
+    }
+    for i in range(25):
+        bgm = 200 + i
+        items[str(bgm)] = {
+            "bgm": bgm,
+            "name_cn": f"周四{i}",
+            "poster": f"/p{bgm}.jpg",
+            "air_weekday": 4,
+            "score": i,
+            "has_res": True,
+        }
+    (meta_dir / "index.json").write_text(
+        json.dumps({"items": items}, ensure_ascii=False), "utf-8"
+    )
+
+    payload = eng._discover_build()
+    assert payload["ver"] == 5
+    assert [d["weekday"] for d in payload["week"]] == [1, 2, 3, 4, 5, 6, 7]
+    by_day = {d["weekday"]: d["items"] for d in payload["week"]}
+    assert [it["bgm"] for it in by_day[1]] == [103, 102]
+    assert [it["bgm"] for it in by_day[2]] == [101]
+    assert by_day[3] == []
+    assert len(by_day[4]) == 25  # 日历不套用 rail 的 24 条上限
+    assert [it["bgm"] for it in by_day[7]] == [104]
+    assert payload["airing_total"] == 29
+    assert all(it.get("air_weekday") == day for day, rows in by_day.items() for it in rows)
+    assert 106 not in [it["bgm"] for rows in by_day.values() for it in rows]
+    # 原有发现页口径不变：无资源新番不进 total/today，仅进放送日历
+    assert payload["total"] == 30
+    assert all(it["bgm"] != 101 for it in payload["today"])
+
+    eng.DISCOVER_CACHE = tmp_path / "cache" / "discover.json"
+    eng.DISCOVER_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    eng.DISCOVER_CACHE.write_text('{"ver": 3, "hero": []}', "utf-8")
+
+    async def check_cache():
+        cached_old = await eng.discover()
+        assert cached_old["ver"] == 5 and len(cached_old["week"]) == 7
+
+    asyncio.run(check_cache())
+
+
+def test_image_prefs_and_region_filter(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+    meta_dir = tmp_path / "meta"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    eng.TMDB_PREFS_FILE = tmp_path / "tmdb-prefs.json"
+    eng.TMDB_PREFS_FILE.write_text('{"poster_lang":"zh","backdrop_lang":"en"}', "utf-8")
+    items = {
+        "1": {
+            "bgm": 1, "name_cn": "日本番", "poster": "/nocover.jpg", "backdrop": "/b0.jpg",
+            "poster_langs": {"": "/p0.jpg", "zh": "/pzh.jpg", "en": "/pen.jpg"},
+            "backdrop_langs": {"": "/b0.jpg", "en": "/ben.jpg"},
+            "air_weekday": 1, "score": 8.0, "has_res": True, "region": "jp",
+        },
+        "2": {
+            "bgm": 2, "name_cn": "国产动画", "poster": "/p2.jpg", "air_weekday": 1,
+            "score": 9.0, "has_res": True, "region": "cn",
+        },
+    }
+    (meta_dir / "index.json").write_text(json.dumps({"items": items}, ensure_ascii=False), "utf-8")
+    payload = eng._discover_build()
+    assert payload["week"][0]["items"][0]["bgm"] == 1
+    assert payload["week"][0]["items"][0]["poster"] == "/pzh.jpg"
+    assert payload["week"][0]["items"][0]["backdrop"] == "/ben.jpg"
+    assert payload["airing_total"] == 1
+
+
+def test_discover_cache_ver5_hit(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+    eng.DISCOVER_CACHE = tmp_path / "cache" / "discover.json"
+    eng.DISCOVER_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    eng.DISCOVER_CACHE.write_text('{"ver": 5, "hero": [], "week": []}', "utf-8")
+    calls = []
+    orig = eng._discover_build
+    monkeypatch.setattr(eng, "_discover_build", lambda: calls.append(1) or orig())
+    out = asyncio.run(eng.discover())
+    assert out["ver"] == 5 and not calls

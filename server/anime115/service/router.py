@@ -1,0 +1,441 @@
+"""业务 REST 路由：挂载在 /api/v1/anime115（旧前缀 /api/v1/plugins/anime115 作兼容别名），
+整组要求有效登录会话（由 server.py 的 include_router dependencies 统一施加）。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Response
+from pydantic import BaseModel, Field
+
+from .clients import ServiceError
+
+
+def describe(exc: Exception) -> str:
+    text = str(exc).strip()
+    return text or f"{type(exc).__name__}"
+
+
+class CookieBody(BaseModel):
+    cookie: str = Field(description="115 浏览器 Cookie")
+    root_path: str | None = Field(default=None, description="番剧根目录，可多级，如 anime")
+
+
+class TransferBody(BaseModel):
+    rss_url: str | None = None
+    torrent_url: str | None = None
+    title: str
+    season: int | None = None
+    limit: int | None = None
+    source_title: str | None = None
+
+
+class TaskRetryBody(BaseModel):
+    tid: str
+
+
+class SubscribeBody(BaseModel):
+    rss_url: str
+    title: str
+    season: int | None = None
+    limit: int | None = None
+    poster: str | None = None
+    group: str | None = None
+    resolution: str | None = None
+    bgm: int | None = None
+
+
+class NotifyConfigBody(BaseModel):
+    enabled: bool = True
+    token: str = ""
+    chat_id: str = ""
+    clear: bool = False
+
+
+class SeasonCheckBody(BaseModel):
+    push: bool = True
+
+
+class SubscriptionPosterBody(BaseModel):
+    id: str
+    poster: str
+
+
+class SubscriptionBody(BaseModel):
+    id: str
+    enabled: bool = True
+
+
+class SubscriptionUpdateBody(BaseModel):
+    id: str
+    limit: int | None = None
+    season: int | None = None
+    enabled: bool | None = None
+
+
+class SubscriptionCheckBody(BaseModel):
+    id: str | None = None
+
+
+class PanelBody(BaseModel):
+    name: str = Field(description="alist 或 openlist（二选一，切换后另一个会被停掉）")
+
+
+class HintBody(BaseModel):
+    enabled: bool = Field(description="false = 以后不再提醒切换面板导致的暂停")
+
+
+class ScopeBody(BaseModel):
+    bgm: int
+
+
+class RuleBody(BaseModel):
+    id: str | None = None
+    name: str
+    enabled: bool = True
+    priority: int | None = None
+    airing_only: bool = False
+    groups: list[str] = Field(default_factory=list)
+    resolutions: list[str] = Field(default_factory=list)
+    subtitles: list[str] = Field(default_factory=list)
+    subtitle_tags: list[str] = Field(default_factory=list)
+    subtitle_effect: str = ""
+    exclude: list[str] = Field(default_factory=list)
+    limit_mode: str = "new"
+    recent_n: int = 1
+    auto_subscribe: bool = True
+
+
+class RuleIdBody(BaseModel):
+    id: str
+
+
+class ReorderBody(BaseModel):
+    ids: list[str] = Field(default_factory=list)
+
+
+class SuggestBody(BaseModel):
+    bgm: int
+
+
+class TmdbBody(BaseModel):
+    key: str
+
+
+def build_router(engine) -> APIRouter:
+    router = APIRouter()
+
+    @router.get("/status")
+    async def status() -> dict[str, Any]:
+        return await engine.status()
+
+    @router.post("/cookie")
+    async def save_cookie(body: CookieBody) -> dict[str, Any]:
+        try:
+            return await engine.provision(body.cookie, body.root_path)
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"配置失败：{describe(exc)}") from exc
+
+    @router.post("/cookie/clear")
+    async def clear_cookie() -> dict[str, Any]:
+        try:
+            return await engine.clear_cookie()
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"清除失败：{describe(exc)}") from exc
+
+    @router.post("/panel")
+    async def switch_panel(body: PanelBody) -> dict[str, Any]:
+        name = body.name.strip().lower()
+        if name not in ("alist", "openlist"):
+            raise HTTPException(status_code=400, detail="面板只能是 alist 或 openlist")
+        try:
+            await engine.set_panel(name)
+            engine.panel_cache = name
+            return {"ok": True, "panel": name,
+                    "message": f"已切换到 {'AList' if name == 'alist' else 'OpenList'}，另一个已停用"}
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"切换失败：{describe(exc)}") from exc
+
+    @router.post("/hint")
+    async def set_hint(body: HintBody) -> dict[str, Any]:
+        await engine.kv.set("pause_hint", bool(body.enabled))
+        return {"ok": True, "enabled": bool(body.enabled)}
+
+    @router.post("/reprovision")
+    async def reprovision() -> dict[str, Any]:
+        try:
+            return await engine.reprovision()
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"配置失败：{describe(exc)}") from exc
+
+    @router.post("/reorganize")
+    async def reorganize(tid: str | None = None, force: bool = False) -> dict[str, Any]:
+        try:
+            return await engine.reorganize(tid, force)
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=describe(exc)) from exc
+
+    @router.post("/queue/drop")
+    async def queue_drop(tid: str) -> dict[str, Any]:
+        return await engine.drop_task(tid)
+
+    @router.get("/browse")
+    async def browse(cid: str = "0") -> dict[str, Any]:
+        try:
+            return await engine.browse(cid)
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/transfer")
+    async def transfer(body: TransferBody) -> dict[str, Any]:
+        try:
+            return await engine.submit(
+                rss_url=body.rss_url,
+                torrent_url=body.torrent_url,
+                title=body.title,
+                season=body.season,
+                limit=body.limit,
+                source_title=body.source_title,
+            )
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"转存失败：{exc}") from exc
+
+    @router.post("/rss/analysis")
+    async def rss_analysis(body: dict[str, Any]) -> dict[str, Any]:
+        url = str(body.get("url") or "").strip()
+        if not url:
+            raise HTTPException(status_code=400, detail="缺少 RSS 地址")
+        try:
+            return await engine.analyze_rss(url)
+        except ServiceError as exc:
+            msg = describe(exc)
+            status = 504 if "超时" in msg else 400
+            raise HTTPException(status_code=status, detail=msg) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"解析 RSS 失败：{type(exc).__name__}") from exc
+
+    @router.get("/subscriptions")
+    async def subscriptions() -> dict[str, Any]:
+        return {"items": await engine.subscriptions()}
+
+    @router.post("/subscribe")
+    async def subscribe(body: SubscribeBody) -> dict[str, Any]:
+        try:
+            return await engine.subscribe(
+                rss_url=body.rss_url,
+                title=body.title,
+                season=body.season,
+                limit=body.limit,
+                poster=body.poster,
+                group=body.group,
+                resolution=body.resolution,
+                bgm=body.bgm,
+            )
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"订阅失败：{describe(exc)}") from exc
+
+    @router.post("/subscriptions/toggle")
+    async def subscriptions_toggle(body: SubscriptionBody) -> dict[str, Any]:
+        try:
+            return await engine.toggle_subscription(body.id, body.enabled)
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/subscriptions/remove")
+    async def subscriptions_remove(body: SubscriptionBody) -> dict[str, Any]:
+        return await engine.remove_subscription(body.id)
+
+    @router.get("/subscriptions/{sid}/episodes")
+    async def subscriptions_episodes(sid: str) -> dict[str, Any]:
+        try:
+            return await engine.subscription_episodes(sid)
+        except ServiceError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/subscriptions/update")
+    async def subscriptions_update(body: SubscriptionUpdateBody) -> dict[str, Any]:
+        try:
+            return await engine.update_subscription(
+                body.id,
+                limit=body.limit,
+                season=body.season,
+                enabled=body.enabled,
+            )
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/subscriptions/check")
+    async def subscriptions_check(body: SubscriptionCheckBody) -> dict[str, Any]:
+        try:
+            return await engine.check_subscription(body.id)
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/tmdb")
+    async def tmdb_status() -> dict[str, Any]:
+        return await engine.tmdb_status()
+
+    @router.post("/tmdb")
+    async def tmdb_set(body: TmdbBody) -> dict[str, Any]:
+        try:
+            return await engine.set_tmdb_key(body.key)
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"保存失败：{describe(exc)}") from exc
+
+    @router.get("/tmdb/prefs")
+    async def tmdb_prefs_get() -> dict[str, Any]:
+        return {"ok": True, "prefs": engine._tmdb_prefs()}
+
+    @router.post("/tmdb/prefs")
+    async def tmdb_prefs_set(body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await engine.set_tmdb_prefs(body.get("poster_lang"), body.get("backdrop_lang"))
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/collector")
+    async def collector() -> dict[str, Any]:
+        return await engine.collector_status()
+
+    @router.get("/discover")
+    async def discover() -> dict[str, Any]:
+        return await engine.discover()
+
+    @router.get("/rules")
+    async def rules() -> dict[str, Any]:
+        return {"items": await engine.get_rules()}
+
+    @router.post("/rules")
+    async def save_rule(body: RuleBody) -> dict[str, Any]:
+        return await engine.save_rule(body.model_dump())
+
+    @router.post("/rules/delete")
+    async def delete_rule(body: RuleIdBody) -> dict[str, Any]:
+        return await engine.delete_rule(body.id)
+
+    @router.post("/rules/reorder")
+    async def reorder_rules(body: ReorderBody) -> dict[str, Any]:
+        return await engine.reorder_rules(body.ids)
+
+    @router.post("/subscriptions/suggest")
+    async def suggest(body: SuggestBody) -> dict[str, Any]:
+        return await engine.suggest(body.bgm)
+
+    @router.get("/meta/{bgm}")
+    async def meta(bgm: int) -> dict[str, Any]:
+        try:
+            return await engine.bgm_meta(bgm)
+        except ServiceError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/scope")
+    async def scope(body: ScopeBody) -> dict[str, Any]:
+        try:
+            return await engine.push_scope(body.bgm)
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/search2")
+    async def search2(q: str) -> dict[str, Any]:
+        try:
+            return await engine.search_bgm(q)
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/releases")
+    async def releases(bgm: int) -> dict[str, Any]:
+        try:
+            return await engine.releases(bgm)
+        except ServiceError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.get("/poster")
+    async def poster(url: str, w: int = 780) -> Response:
+        try:
+            data, mime = await engine.fetch_poster(url, w)
+        except ServiceError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return Response(
+            content=data,
+            media_type=mime,
+            headers={"Cache-Control": "public, max-age=604800", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @router.post("/subscriptions/poster")
+    async def subscriptions_poster(body: SubscriptionPosterBody) -> dict[str, Any]:
+        try:
+            return await engine.set_subscription_poster(body.id, body.poster)
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/groups/rank")
+    async def groups_rank(limit: int = 120) -> dict[str, Any]:
+        return await engine.group_rank(limit)
+
+    @router.get("/notify")
+    async def notify_status() -> dict[str, Any]:
+        return await engine.notify_status()
+
+    @router.post("/notify/test")
+    async def notify_test() -> dict[str, Any]:
+        return await engine.notify_test()
+
+    @router.post("/notify/test-send")
+    async def notify_test_send() -> dict[str, Any]:
+        try:
+            return await engine.notify_test_send()
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/notify/config")
+    async def notify_config(body: NotifyConfigBody) -> dict[str, Any]:
+        if body.clear:
+            await engine.kv.set("notify_cfg", {})
+        else:
+            cur = await engine.kv.get("notify_cfg") or {}
+            token = body.token.strip() or str(cur.get("token") or "")
+            chat_id = body.chat_id.strip() or str(cur.get("chat_id") or "")
+            await engine.kv.set(
+                "notify_cfg",
+                {"enabled": bool(body.enabled), "token": token, "chat_id": chat_id},
+            )
+        return await engine.notify_status()
+
+    @router.post("/subscriptions/seasons/check")
+    async def seasons_check(body: SeasonCheckBody | None = None) -> dict[str, Any]:
+        return await engine.check_seasons(push=True if body is None else bool(body.push))
+
+    @router.get("/tasks")
+    async def tasks() -> dict[str, Any]:
+        return await engine.tasks()
+
+    @router.post("/tasks/retry")
+    async def tasks_retry(body: TaskRetryBody) -> dict[str, Any]:
+        try:
+            return await engine.retry_task(body.tid)
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=describe(exc)) from exc
+
+    @router.post("/poll")
+    async def poll() -> dict[str, Any]:
+        try:
+            await engine.poll_once()
+            return {"ok": True}
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return router

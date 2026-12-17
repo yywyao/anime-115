@@ -1,0 +1,509 @@
+// anime115 接口类型（只声明页面用到的字段，其余宽松处理）
+
+export interface BangumiItem {
+  id?: number | null
+  official_title?: string | null
+  title_raw?: string | null
+  year?: string | null
+  season?: number
+  season_raw?: string | null
+  group_name?: string | null
+  dpi?: string | null
+  source?: string | null
+  subtitle?: string | null
+  eps_collect?: boolean
+  episode_offset?: number
+  filter?: string
+  rss_link?: string
+  poster_link?: string | null
+  added?: boolean
+  rule_name?: string | null
+  save_path?: string | null
+  air_weekday?: number | null
+  preferred_group?: string | null
+  preferred_resolution?: string | null
+  downloader_id?: string | null
+  [k: string]: unknown
+}
+
+export interface RssItem {
+  id?: number
+  name?: string | null
+  url: string
+  aggregate?: boolean
+  parser?: string
+  enabled?: boolean
+  downloader_id?: string | null
+}
+
+export interface TransferResult {
+  ok: boolean
+  title?: string
+  tid?: string
+  message?: string
+}
+
+export interface TransferResponse {
+  ok: boolean
+  series?: string
+  folder?: string
+  results: TransferResult[]
+}
+
+export interface QueueEntry {
+  key?: string
+  title: string
+  series?: string
+  season?: number
+  folder?: string
+  created?: string
+  url?: string
+  panel?: string
+  tid?: string
+  state?: string
+  message?: string
+  renamed?: string
+  [k: string]: unknown
+}
+
+export interface Subscription {
+  id: string
+  title: string
+  series: string
+  season?: number
+  rss_url: string
+  limit?: number
+  poster?: string | null
+  group?: string | null
+  enabled: boolean
+  created?: string
+  last_check?: string
+  last_scan?: number
+  total?: number
+  last_submit?: string
+  last_episode?: number | null
+  last_episode_title?: string | null
+  last_episode_at?: string | null
+  last_error?: string
+  bgm?: number | null
+  ended?: boolean
+  ended_at?: string | null
+  auto?: boolean
+  from_bgm?: number | null
+  followed_seasons?: number[]
+  [k: string]: unknown
+}
+
+export interface TaskItem {
+  key?: string
+  title: string
+  display_name: string
+  name_after?: string
+  series?: string
+  season?: number
+  episode?: number | null
+  episode_end?: number | null
+  group?: string
+  resolution?: string
+  size?: number
+  at?: string
+  created?: string
+  done_at?: string
+  state?: string
+  state_text?: string
+  message?: string
+  panel?: string
+  panel_label?: string
+  paused_other?: boolean
+  folder?: string
+  tid?: string
+  url?: string
+  renamed?: string[] | string
+  kind?: string
+  progress?: number | null
+  [k: string]: unknown
+}
+
+export interface TaskGroup {
+  series: string
+  latest_at: string
+  latest_episode: number | null
+  ok: number
+  total: number
+  panels: string[]
+  groups: string[]
+}
+
+export interface TasksResponse {
+  items: TaskItem[]
+  groups: TaskGroup[]
+  counts: { all: number; pending: number; done: number; failed: number; paused: number }
+  panel: string
+  panels: string[]
+}
+
+export interface SubscriptionResponse {
+  ok?: boolean
+  items: Subscription[]
+  interval?: number
+}
+
+export interface SubscriptionEpisodes {
+  ok: boolean
+  id: string
+  series: string
+  season?: number
+  episodes: number[]
+  total: number
+  enabled: boolean
+  limit?: number
+  last_check?: string
+  last_submit?: string
+  last_error?: string | null
+}
+
+export interface CheckResultItem {
+  id: string
+  series: string
+  checked: boolean
+  submitted: number
+  error?: string
+}
+
+export interface CheckResult {
+  ok: boolean
+  checked: number
+  submitted: number
+  items: CheckResultItem[]
+}
+
+export interface ServiceInfo {
+  ok: boolean
+  url?: string
+  detail?: string
+  driver?: string
+  active?: boolean
+  label?: string
+  storage?: { id?: number; status?: string; mount_path?: string; driver?: string } | null
+}
+
+export interface ProvisionStep {
+  name: string
+  ok: boolean
+  message?: string
+}
+
+export interface PluginStatus {
+  cookie: { set: boolean; uid?: string; name?: string; updated_at?: string }
+  cookie_ok?: boolean | null
+  cookie_error?: string
+  cookie_checked_at?: string
+  root: { path?: string; [k: string]: unknown }
+  pending: QueueEntry[]
+  history: QueueEntry[]
+  provision: { running: boolean; ok: boolean; steps: ProvisionStep[]; [k: string]: unknown }
+  panel: { name: string; label: string; other: string }
+  services: Record<string, ServiceInfo>
+  hint: boolean
+  paused: QueueEntry[]
+  paused_panel?: string
+  [k: string]: unknown
+}
+
+export interface BgmItem {
+  bgm: number
+  name: string
+  name_cn?: string
+  date?: string
+  score?: number
+  ratings?: Ratings | null
+  poster?: string
+  summary?: string
+}
+
+export interface BgmCharacter {
+  id: number
+  name: string
+  relation?: string
+  images?: { grid?: string; medium?: string; large?: string }
+  actors?: { id: number; name: string; images?: { grid?: string; medium?: string } }[]
+}
+
+export interface BgmRelation {
+  id: number
+  name: string
+  name_cn?: string
+  relation?: string
+  type?: number
+  date?: string
+  ready?: boolean
+  images?: { grid?: string; medium?: string; large?: string; small?: string }
+}
+
+export interface Ratings {
+  bgm?: number | null
+  tmdb?: number | null
+  mal?: number | null
+  anilist?: number | null
+}
+
+export interface DiscoverItem {
+  bgm: number
+  name?: string
+  name_cn?: string
+  date?: string | null
+  score?: number | null
+  ratings?: Ratings | null
+  eps?: number | null
+  tags?: string[]
+  genres?: string[]
+  summary?: string
+  poster?: string | null
+  poster_tl?: string | null
+  backdrop?: string | null
+  backdrop_tl?: string | null
+  air_weekday?: number | null
+  relation?: string | null
+  has_res?: boolean
+  logo?: string | null
+}
+
+export interface CalendarDay {
+  weekday: number
+  items: DiscoverItem[]
+}
+
+export interface DiscoverResponse {
+  generated_at: number
+  weekday: number
+  hero: DiscoverItem[]
+  today: DiscoverItem[]
+  season: DiscoverItem[]
+  top: DiscoverItem[]
+  related: DiscoverItem[]
+  week: CalendarDay[]
+  airing_total: number
+  total: number
+}
+
+export interface BgmImage {
+  lang: string
+  path: string
+  w: number
+  h: number
+  scope?: string
+}
+
+export interface MetaSub {
+  id: string
+  group?: string | null
+  resolution?: string | null
+  enabled: boolean
+  limit?: number | null
+  season?: number | null
+  total?: number
+  last_submit?: string | null
+  last_check?: string | null
+  last_error?: string | null
+  ended?: boolean
+  auto?: boolean
+}
+
+export interface BgmMeta {
+  bgm: number
+  name: string
+  name_cn?: string
+  air_weekday?: number | null
+  ratings?: Ratings | null
+  genres?: string[]
+  subject: any
+  characters: BgmCharacter[]
+  persons: any[]
+  relations: BgmRelation[]
+  tmdb: { kind: string; id: number; season: number | null }[]
+  mikan: number[]
+  images: { poster?: BgmImage[]; backdrop?: BgmImage[]; logo?: BgmImage[] }
+  subs?: MetaSub[]
+  logo?: string | null
+  poster_tl?: string | null
+  preferred_poster?: string | null
+  preferred_backdrop?: string | null
+  backdrop_tl?: string | null
+  has_res?: boolean
+}
+
+export interface Rule {
+  id: string
+  name: string
+  enabled: boolean
+  priority: number
+  airing_only: boolean
+  groups: string[]
+  resolutions: string[]
+  subtitles: string[]
+  subtitle_tags?: string[]
+  subtitle_effect?: string
+  exclude: string[]
+  limit_mode: 'new' | 'recent_n'
+  recent_n: number
+  auto_subscribe: boolean
+}
+
+export interface RulesResponse {
+  items: Rule[]
+}
+
+export interface SuggestResponse {
+  bgm: number
+  rule: { id: string; name: string } | null
+  group: string | null
+  resolution: string | null
+  limit_mode: 'new' | 'recent_n'
+  recent_n: number
+  auto_subscribe: boolean
+  subtitles?: string[]
+  subtitle_tags?: string[]
+  subtitle_effect?: string
+}
+
+export interface BgmPerson {
+  id: number
+  name: string
+  relation?: string
+  images?: { grid?: string; medium?: string; large?: string; small?: string }
+}
+
+export interface ReleaseItem {
+  mikan: number
+  title: string
+  torrent: string
+  size: number
+  pub: string
+  group: string
+  episode?: number | null
+  resolution?: string
+  subtitle?: string
+  season?: number | null
+  rss_url: string
+}
+
+export interface ReleasesResponse {
+  items: ReleaseItem[]
+  groups: string[]
+  mikan: number[]
+  title: string
+}
+
+export interface GroupRankItem {
+  group: string
+  series: number
+  releases: number
+  latest?: number
+}
+
+export interface GroupRankResponse {
+  items: GroupRankItem[]
+  total: number
+  generated_at?: number | null
+  resolutions?: { value: string; count: number }[]
+  subtitles?: { value: string; count: number }[]
+  total_releases?: number
+}
+
+export interface NotifyStatus {
+  configured: boolean
+  source?: 'kv' | null
+  enabled: boolean
+  events?: string[]
+  event_titles?: Record<string, string>
+}
+
+export interface NotifyTestResult {
+  ok: boolean
+  dry_run?: boolean
+  configured?: boolean
+  source?: string | null
+  sent?: boolean
+  preview?: string
+  note?: string
+  error?: string
+}
+
+export interface SetupStatus {
+  need_setup: boolean
+  user?: string
+}
+
+// ---------------- Bangumi 集成 ----------------
+export type BangumiCollectionType = 1 | 2 | 3 | 4 | 5
+export type BangumiAutoMode = 'sync_only' | 'auto_transfer' | 'scheduled'
+export type BangumiAction = 'none' | 'scope' | 'subscribe' | 'pause' | 'stop' | 'drop'
+
+export interface BangumiPublicStatus {
+  configured: boolean
+  bound: boolean
+  login_enabled: boolean
+  user?: { username: string; nickname?: string; avatar?: string } | null
+}
+
+export interface BangumiActionLog {
+  at: string
+  bgm: number
+  title: string
+  from: number | null
+  to: number
+  action: string
+  ok: boolean
+  message: string
+  trigger?: string
+}
+
+export interface BangumiAccount {
+  configured: boolean
+  bound: boolean
+  user: { user_id: number; username: string; nickname?: string; avatar?: string; bound_at?: string } | null
+  token: { expires_at: string; needs_reauth: boolean; reauth_reason: string }
+  settings: {
+    auto_mode: BangumiAutoMode
+    auto_since: string | null
+    activated_at?: string | null
+    baseline_apply: boolean
+    actions: Record<'wish' | 'doing' | 'done' | 'on_hold' | 'dropped', BangumiAction>
+  }
+  sync: {
+    last_pull_at: string | null
+    last_push_at: string | null
+    last_error: string
+    outbox: number
+    pulled_total?: number
+  }
+  actions_log: BangumiActionLog[]
+  pending_follow?: number[]
+  pending_follow_items?: { bgm: number; title: string; since: string; reason: string }[]
+}
+
+export interface CollectionItem {
+  bgm: number
+  type: number
+  rate: number
+  title: string
+  name_cn?: string
+  poster?: string
+  updated_at?: string
+  changed_at?: string
+  sync_state?: 'synced' | 'pending' | 'local'
+}
+
+export interface BangumiCollectionsResponse {
+  items: CollectionItem[]
+  counts: Record<string, number>
+  bound?: boolean
+}
+
+export interface BangumiSetResult {
+  ok: boolean
+  item: CollectionItem
+  pushed: boolean
+  push_error?: string | null
+  action?: { ok: boolean; action: string; message?: string; pending?: boolean } | null
+}

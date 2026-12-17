@@ -1,0 +1,1785 @@
+#!/usr/bin/env python3
+"""anime115 元数据采集器（v2）
+
+只做三件事，全部按 scope 收敛：
+1. 从 effective_* 视图读映射（只读），拿到 bgm -> TMDB / Mikan 路径
+2. 调 Bangumi API 取 subject / characters / persons / relations
+3. 有 TMDB key 时取 zh/ja/en/无字 的 poster 与 backdrop
+
+结果落到 index.sqlite 的 meta/paths 表，并导出 JSON 给面板读：
+  /data/state/meta/<bgm>.json
+  /data/state/meta/index.json
+
+不生成转存任务、不碰 rss/jobs、不写 base 映射表。
+"""
+from __future__ import annotations
+
+import argparse
+import gzip
+import html as html_lib
+import json
+import os
+import re
+import sqlite3
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from urllib.parse import quote
+from xml.etree import ElementTree as ET
+
+_COLLECTOR_DIR = Path(os.environ.get("ANIME115_COLLECTOR_DIR", "/data/collector"))
+DB = Path(os.environ.get("ANIME115_COLLECTOR_DB", str(_COLLECTOR_DIR / "index.sqlite")))
+STATE = Path(os.environ.get("ANIME115_STATE_DIR", "/data/state"))
+META_DIR = STATE / "meta"
+SCOPE_FILE = STATE / "scope.json"
+KEY_FILE = Path(os.environ.get("TMDB_KEY_FILE", str(STATE / "tmdb")))
+RELEASES_DIR = STATE / "releases"
+RSS_DIR = STATE / "rss"
+CACHE_DIR = STATE / "cache"
+LOCK = Path(os.environ.get("ANIME115_COLLECTOR_LOCK", str(_COLLECTOR_DIR / "lock-v2")))
+SEED_FILE = Path(os.environ.get("ANIME115_MAPPING_SEED", str(Path(__file__).resolve().parent / "seed" / "mapping.json.gz")))
+
+BGM = "https://api.bgm.tv"
+TMDB = "https://api.themoviedb.org/3/"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import naming  # noqa: E402
+
+UA = "anime115-collector/3.0"
+BGM_TTL = 24 * 3600
+IMG_LANG = ("", "zh", "ja", "en")
+IMG_CAT = ("poster", "backdrop")
+META_TTL_AIRING = 7 * 86400      # 在播番：Bangumi 元数据一周刷一次
+IMG_TTL_AIRING = 7 * 86400       # 在播番：TMDB 图片一周刷一次
+CALENDAR_TTL = 7 * 86400         # 放送日历一周扫一次
+WEEK_SECONDS = 7 * 86400
+WINDOW_SECONDS = 72 * 3600       # 放送日起 72 小时窗口
+POLL_BASE = 15 * 60              # 窗口内首次轮询间隔
+POLL_MAX = 120 * 60
+REFRESH_BUDGET = 0.45            # 每轮最多 45% 时间用于刷新，其余给首次入库
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS bgm_meta (
+  bgm INTEGER, kind TEXT, payload TEXT, fetched_at INTEGER,
+  PRIMARY KEY(bgm, kind)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS scope (
+  bgm INTEGER PRIMARY KEY, source TEXT, updated_at INTEGER
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS mikan_bgm (
+  bgm INTEGER PRIMARY KEY, mikan_id INTEGER, resolved_at INTEGER
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS library (
+  bgm INTEGER PRIMARY KEY, source TEXT, added_at INTEGER
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS airing (
+  bgm INTEGER PRIMARY KEY, weekday INTEGER, cal_at INTEGER
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS ratings (
+  bgm INTEGER PRIMARY KEY,
+  tmdb REAL, tmdb_votes INTEGER,
+  mal REAL, mal_id INTEGER,
+  anilist REAL, anilist_id INTEGER,
+  updated_at INTEGER
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS watch (
+  bgm INTEGER PRIMARY KEY,
+  exported_at INTEGER,
+  meta_at INTEGER,
+  art_at INTEGER,
+  last_rss_at INTEGER,
+  last_pub_ts INTEGER,
+  cycle_ts INTEGER,
+  attempts INTEGER DEFAULT 0,
+  found_at INTEGER DEFAULT 0
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS tmdb_genres (
+  kind TEXT, tmdb_id INTEGER, payload TEXT, fetched_at INTEGER,
+  PRIMARY KEY(kind, tmdb_id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS paths (
+  scope TEXT, category TEXT, lang TEXT, path TEXT, w INTEGER, h INTEGER,
+  vote REAL DEFAULT 0, votes INTEGER DEFAULT 0,
+  PRIMARY KEY(scope, category, lang, path)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS anilist_media (
+  bgm INTEGER PRIMARY KEY,
+  anilist_id INTEGER, score INTEGER,
+  cover_url TEXT, banner_url TEXT,
+  title_romaji TEXT, title_native TEXT, title_english TEXT,
+  updated_at INTEGER
+) WITHOUT ROWID;
+"""
+
+
+class Limiter:
+    def __init__(self, interval: float) -> None:
+        self.interval = interval
+        self.lock = threading.Lock()
+        self.last = 0.0
+
+    def wait(self) -> None:
+        with self.lock:
+            gap = time.monotonic() - self.last
+            if gap < self.interval:
+                time.sleep(self.interval - gap)
+            self.last = time.monotonic()
+
+
+BGM_LIMIT = Limiter(1.0)
+
+
+def fetch(url: str, headers: dict | None = None, timeout: int = 25) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json", **(headers or {})})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def post_json(url: str, payload: dict, headers: dict | None = None, timeout: int = 20):
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="POST",
+        headers={"User-Agent": UA, "Accept": "application/json", "Content-Type": "application/json", **(headers or {})},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def tmdb_auth() -> tuple[str, dict]:
+    try:
+        key = KEY_FILE.read_text("ascii").strip()
+    except OSError:
+        return "", {}
+    if re.fullmatch(r"[A-Fa-f0-9]{32}", key):
+        return "?api_key=" + key, {}
+    if re.fullmatch(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", key):
+        return "", {"Authorization": "Bearer " + key}
+    return "", {}
+
+
+def db_ro() -> sqlite3.Connection:
+    return sqlite3.connect("file:%s?mode=ro" % DB, uri=True, timeout=15)
+
+
+def db_rw() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB, timeout=30)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.executescript(SCHEMA)
+    return conn
+
+
+def load_scope(db: sqlite3.Connection) -> list[int]:
+    """scope = 面板写入的 scope.json（订阅/详情访问，≤300）+ library（全量预存，不刷新）。"""
+    ids: list[int] = []
+    seen: set[int] = set()
+
+    def add(v):
+        try:
+            v = int(v)
+        except (TypeError, ValueError):
+            return
+        if v > 0 and v not in seen:
+            seen.add(v)
+            ids.append(v)
+
+    try:
+        raw = json.loads(SCOPE_FILE.read_text("utf-8"))
+    except (OSError, ValueError):
+        raw = []
+    if isinstance(raw, dict):
+        raw = raw.get("bgm") or raw.get("items") or []
+    for x in raw if isinstance(raw, list) else []:
+        add(x)
+    user_n = len(ids)
+    for (v,) in db.execute("SELECT bgm FROM library ORDER BY bgm").fetchall():
+        add(v)
+    now = int(time.time())
+    with db:
+        db.execute("DELETE FROM scope")
+        db.executemany(
+            "INSERT OR REPLACE INTO scope(bgm, source, updated_at) VALUES(?,?,?)",
+            [(v, "scope.json" if i < user_n else "library", now) for i, v in enumerate(ids)],
+        )
+    return ids
+
+
+def _parse_pub(s) -> int:
+    if not s:
+        return 0
+    from email.utils import parsedate_to_datetime
+
+    try:
+        return int(parsedate_to_datetime(str(s)).timestamp())
+    except (TypeError, ValueError, IndexError):
+        pass
+    for fmt, n in (("%Y-%m-%dT%H:%M:%S", 19), ("%Y-%m-%d %H:%M:%S", 19)):
+        try:
+            return int(time.mktime(time.strptime(str(s)[:n], fmt)))
+        except (ValueError, OverflowError):
+            continue
+    return 0
+
+
+def refresh_calendar(db: sqlite3.Connection, now: int, force: bool = False) -> int:
+    """每周扫一次 Bangumi 放送日历：在播番记 weekday，新番号补进 library（新番+新字幕组靠它的 RSS 自动带上）。"""
+    row = db.execute("SELECT max(cal_at) FROM airing").fetchone()
+    last = int(row[0] or 0) if row else 0
+    n = db.execute("SELECT count(*) FROM airing").fetchone()[0]
+    if not force and n and now - last < CALENDAR_TTL:
+        return n
+    try:
+        days = json.loads(fetch(BGM + "/calendar", timeout=30))
+    except Exception as exc:  # noqa: BLE001
+        print("calendar failed: %s" % type(exc).__name__, flush=True)
+        return n
+    rows = []
+    for day in days if isinstance(days, list) else []:
+        wd = (day.get("weekday") or {}).get("id")
+        try:
+            wd = int(wd)
+        except (TypeError, ValueError):
+            continue
+        for it in day.get("items") or []:
+            try:
+                bid = int(it.get("id"))
+            except (TypeError, ValueError):
+                continue
+            rows.append((bid, wd, now))
+    if not rows:
+        return n
+    with db:
+        db.execute("DELETE FROM airing")
+        db.executemany("INSERT OR REPLACE INTO airing(bgm, weekday, cal_at) VALUES(?,?,?)", rows)
+        before = db.execute("SELECT count(*) FROM library").fetchone()[0]
+        db.executemany(
+            "INSERT OR IGNORE INTO library(bgm, source, added_at) VALUES(?,?,?)",
+            [(b, "calendar", now) for b, _w, _t in rows],
+        )
+        after = db.execute("SELECT count(*) FROM library").fetchone()[0]
+    print("calendar ok: airing %d, library +%d" % (len(rows), after - before), flush=True)
+    return len(rows)
+
+
+def seed_library(db: sqlite3.Connection) -> int:
+    """蜜柑映射里的全部番号一次性预存进 library；导出一次后永久冻结，不再刷新。"""
+    now = int(time.time())
+    with db:
+        db.execute(
+            "INSERT OR IGNORE INTO library(bgm, source, added_at) "
+            "SELECT DISTINCT bgm, 'mikan', ? FROM effective_mikan WHERE bgm IS NOT NULL",
+            (now,),
+        )
+    return db.execute("SELECT count(*) FROM library").fetchone()[0]
+
+
+_WATCH_KEYS = ("exported_at", "meta_at", "art_at", "last_rss_at", "last_pub_ts", "cycle_ts", "attempts", "found_at")
+
+
+def _watch(db: sqlite3.Connection, bgm: int) -> dict | None:
+    row = db.execute(
+        "SELECT exported_at, meta_at, art_at, last_rss_at, last_pub_ts, cycle_ts, attempts, found_at "
+        "FROM watch WHERE bgm=?",
+        (bgm,),
+    ).fetchone()
+    if not row:
+        return None
+    return dict(zip(_WATCH_KEYS, [int(x or 0) for x in row]))
+
+
+def _set_watch(db: sqlite3.Connection, bgm: int, **fields) -> None:
+    cur = _watch(db, bgm) or {k: 0 for k in _WATCH_KEYS}
+    cur.update(fields)
+    with db:
+        db.execute(
+            "INSERT OR REPLACE INTO watch(bgm, exported_at, meta_at, art_at, last_rss_at, last_pub_ts, cycle_ts, attempts, found_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (bgm,) + tuple(cur[k] for k in _WATCH_KEYS),
+        )
+
+
+def _air_cycle(weekday: int, now: int) -> int:
+    """最近一次放送日 00:00（本地时区）的 epoch；weekday 1=周一 .. 7=周日。"""
+    lt = time.localtime(now)
+    today = int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)))
+    back = (lt.tm_wday + 1 - weekday) % 7
+    return today - back * 86400
+
+
+def _releases_newest(path: Path) -> int:
+    try:
+        data = json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return 0
+    return max((_parse_pub(x.get("pub")) for x in data.get("items") or []), default=0)
+
+
+def bgm_get(path: str) -> dict | list | None:
+    BGM_LIMIT.wait()
+    try:
+        data = fetch(BGM + path)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise
+    try:
+        return json.loads(data)
+    except ValueError:
+        return None
+
+
+def save_meta(db: sqlite3.Connection, bgm: int, kind: str, payload) -> None:
+    with db:
+        db.execute(
+            "INSERT OR REPLACE INTO bgm_meta(bgm, kind, payload, fetched_at) VALUES(?,?,?,?)",
+            (bgm, kind, json.dumps(payload, ensure_ascii=False), int(time.time())),
+        )
+
+
+def meta_row(db: sqlite3.Connection, bgm: int, kind: str) -> tuple[str, int] | None:
+    row = db.execute("SELECT payload, fetched_at FROM bgm_meta WHERE bgm=? AND kind=?", (bgm, kind)).fetchone()
+    return (row[0], row[1]) if row else None
+
+
+def tmdb_targets(db: sqlite3.Connection, bgm: int) -> list[dict]:
+    rows = db.execute(
+        "SELECT kind, tmdb, season FROM effective_subjects WHERE bgm=? ORDER BY kind, season", (bgm,)
+    ).fetchall()
+    out, seen = [], set()
+    for kind, tid, season in rows:
+        key = (kind, int(tid), int(season if season is not None else -1))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"kind": kind, "id": int(tid), "season": None if season is None else int(season)})
+    return out
+
+
+def mikan_ids(db: sqlite3.Connection, bgm: int) -> list[int]:
+    rows = db.execute("SELECT id FROM effective_mikan WHERE bgm=? ORDER BY id", (bgm,)).fetchall()
+    return [int(r[0]) for r in rows]
+
+
+def _ensure_path_vote_columns(db: sqlite3.Connection) -> None:
+    try:
+        cols = {r[1] for r in db.execute("PRAGMA table_info(paths)").fetchall()}
+        changed = False
+        if "vote" not in cols:
+            db.execute("ALTER TABLE paths ADD COLUMN vote REAL DEFAULT 0")
+            changed = True
+        if "votes" not in cols:
+            db.execute("ALTER TABLE paths ADD COLUMN votes INTEGER DEFAULT 0")
+            changed = True
+        if changed:
+            db.commit()
+    except sqlite3.OperationalError:
+        pass
+
+
+def _art_key(cat: str, r) -> tuple:
+    """排序：无语言 > zh > ja > 其他；竖图/横图方向正确优先；票数、尺寸大优先。"""
+    lang = r[0] or ""
+    w = int(r[2] or 0)
+    h = int(r[3] or 0)
+    vote = float(r[4] or 0) if len(r) > 4 else 0.0
+    votes = int(r[5] or 0) if len(r) > 5 else 0
+    lp = 0 if lang == "" else (1 if lang == "zh" else (2 if lang == "ja" else 3))
+    orient = 0 if ((cat == "poster" and h >= w) or (cat == "backdrop" and w > h)) else 1
+    return (lp, orient, -vote, -votes, -(w * h))
+
+
+def _tmdb_images_url(t: dict, suffix: str) -> str:
+    base = "%s%s/%d" % (TMDB, t["kind"], t["id"])
+    if t["kind"] == "tv" and t.get("season") is not None and int(t["season"]) >= 1:
+        return "%s/season/%d/images?include_image_language=null,zh,ja,en%s" % (base, int(t["season"]), suffix)
+    return "%s/images?include_image_language=null,zh,ja,en%s" % (base, suffix)
+
+
+def _tmdb_series_images_url(t: dict, suffix: str) -> str:
+    return "%s%s/%d/images?include_image_language=null,zh,ja,en%s" % (TMDB, t["kind"], t["id"], suffix)
+
+
+def _collect_tmdb_imgs(obj: dict, cats: tuple, scope: str, keep: list) -> None:
+    for cat in cats:
+        for img in obj.get(cat + "s") or []:
+            path = img.get("file_path")
+            lang = img.get("iso_639_1") or ""
+            if not isinstance(path, str) or lang not in IMG_LANG:
+                continue
+            if not re.fullmatch(r"/[A-Za-z0-9_-]{1,160}\.(?:jpe?g|png|svg|webp)", path, re.I):
+                continue
+            keep.append(
+                (
+                    scope,
+                    cat,
+                    lang,
+                    path,
+                    int(img.get("width") or 0),
+                    int(img.get("height") or 0),
+                    float(img.get("vote_average") or 0),
+                    int(img.get("vote_count") or 0),
+                )
+            )
+
+
+def tmdb_images(db: sqlite3.Connection, bgm: int, targets: list[dict], suffix: str, headers: dict) -> list[dict]:
+    """tv 有 season>=1 时：竖图走季接口（避免串季），横图走整剧接口并严格按票数排序。
+    季接口 404（TMDB 还没建这一季）时清掉该 scope 旧图，封面由 BGM 封面兜底。"""
+    _ensure_path_vote_columns(db)
+    rows: list[dict] = []
+    for t in targets:
+        scope = "%s/%d" % (t["kind"], t["id"])
+        if t["season"] is not None and t["season"] >= 0:
+            scope += "/season/%d" % t["season"]
+        season_tv = t["kind"] == "tv" and t.get("season") is not None and int(t["season"]) >= 1
+        keep: list[tuple] = []
+
+        def wipe() -> None:
+            with db:
+                db.execute("DELETE FROM paths WHERE scope=? AND category IN ('poster','backdrop','logo')", (scope,))
+
+        if season_tv:
+            try:
+                obj = json.loads(fetch(_tmdb_images_url(t, suffix), headers))
+            except Exception as exc:  # noqa: BLE001
+                print("art %s %s failed: %s" % (t["kind"], t["id"], type(exc).__name__), flush=True)
+                if isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
+                    wipe()
+                continue
+            _collect_tmdb_imgs(obj, ("poster",), scope, keep)
+            try:
+                obj2 = json.loads(fetch(_tmdb_series_images_url(t, suffix), headers))
+                _collect_tmdb_imgs(obj2, ("backdrop", "logo"), scope, keep)
+            except Exception as exc:  # noqa: BLE001
+                print("art %s %s backdrops failed: %s" % (t["kind"], t["id"], type(exc).__name__), flush=True)
+        else:
+            try:
+                obj = json.loads(fetch(_tmdb_images_url(t, suffix), headers))
+            except Exception as exc:  # noqa: BLE001
+                print("art %s %s failed: %s" % (t["kind"], t["id"], type(exc).__name__), flush=True)
+                continue
+            _collect_tmdb_imgs(obj, IMG_CAT + ("logo",), scope, keep)
+
+        wipe()
+        if keep:
+            with db:
+                db.executemany(
+                    "INSERT OR REPLACE INTO paths(scope,category,lang,path,w,h,vote,votes) VALUES(?,?,?,?,?,?,?,?)",
+                    keep,
+                )
+        rows.append({"kind": t["kind"], "id": t["id"], "season": t["season"], "images": len(keep)})
+        time.sleep(0.12)
+    return rows
+
+
+def load_meta_payload(db: sqlite3.Connection, bgm: int, kind: str):
+    row = meta_row(db, bgm, kind)
+    if not row:
+        return None
+    try:
+        return json.loads(row[0])
+    except ValueError:
+        return None
+
+
+RATINGS_TTL = 30 * 86400
+_MAL_LAST = [0.0]
+_ANILIST_LAST = [0.0]
+
+
+def _round1(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return round(f, 1) if f > 0 else None
+
+
+def _rating_row(db: sqlite3.Connection, bgm: int) -> dict | None:
+    try:
+        row = db.execute(
+            "SELECT tmdb, tmdb_votes, mal, mal_id, anilist, anilist_id, updated_at FROM ratings WHERE bgm=?",
+            (bgm,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    if not row:
+        return None
+    return {
+        "tmdb": row[0], "tmdb_votes": row[1], "mal": row[2], "mal_id": row[3],
+        "anilist": row[4], "anilist_id": row[5], "updated_at": row[6],
+    }
+
+
+def ratings_payload(db: sqlite3.Connection, bgm: int, subject=None) -> dict:
+    subj = subject if subject is not None else (load_meta_payload(db, bgm, "subject") or {})
+    bgm_score = _round1((subj.get("rating") or {}).get("score"))
+    row = _rating_row(db, bgm) or {}
+    return {
+        "bgm": bgm_score,
+        "tmdb": _round1(row.get("tmdb")),
+        "mal": _round1(row.get("mal")),
+        "anilist": int(row["anilist"]) if row.get("anilist") else None,
+    }
+
+
+def _anilist_search(title: str, year: int) -> dict | None:
+    if not title:
+        return None
+    query = (
+        "query($s:String){Page(perPage:6){media(search:$s,type:ANIME){"
+        "id idMal averageScore seasonYear startDate{year} "
+        "title{romaji native english} coverImage{extraLarge large} bannerImage}}}"
+    )
+    data = None
+    for attempt in range(3):
+        gap = time.monotonic() - _ANILIST_LAST[0]
+        if gap < 2.05:
+            time.sleep(2.05 - gap)
+        _ANILIST_LAST[0] = time.monotonic()
+        try:
+            data = post_json("https://graphql.anilist.co", {"query": query, "variables": {"s": title}})
+            break
+        except Exception:  # noqa: BLE001
+            if attempt == 2:
+                raise
+            time.sleep(4 + attempt * 4)
+    media = ((data or {}).get("data") or {}).get("Page") or {}
+    media = media.get("media") or []
+    best = None
+    for m in media:
+        y = m.get("seasonYear") or ((m.get("startDate") or {}).get("year"))
+        try:
+            dist = abs(int(y) - year) if (y and year) else 9
+        except (TypeError, ValueError):
+            dist = 9
+        key = (dist, 0 if m.get("averageScore") else 1)
+        if best is None or key < best[0]:
+            best = (key, m)
+    return best[1] if best else None
+
+
+def _anilist_lookup(title: str, year: int) -> tuple[int | None, int | None, int | None]:
+    """按标题在 AniList 找年份最接近的一部：返回 (anilist_id, id_mal, average_score)。"""
+    m = _anilist_search(title, year)
+    if not m:
+        return None, None, None
+    return m.get("id"), m.get("idMal"), m.get("averageScore")
+
+
+def _anilist_media_row(db: sqlite3.Connection, bgm: int) -> dict:
+    try:
+        row = db.execute(
+            "SELECT anilist_id, score, cover_url, banner_url, title_romaji, title_native, title_english, updated_at "
+            "FROM anilist_media WHERE bgm=?", (bgm,)
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return {}
+    if not row:
+        return {}
+    keys = ("anilist_id", "score", "cover_url", "banner_url", "title_romaji", "title_native", "title_english", "updated_at")
+    return dict(zip(keys, row))
+
+
+def _save_anilist_media(db: sqlite3.Connection, bgm: int, m: dict, now: int) -> None:
+    titles = m.get("title") or {}
+    cover = m.get("coverImage") or {}
+    cover_url = cover.get("extraLarge") or cover.get("large") or ""
+    banner_url = m.get("bannerImage") or ""
+    try:
+        with db:
+            db.execute(
+                "INSERT OR REPLACE INTO anilist_media(bgm, anilist_id, score, cover_url, banner_url, "
+                "title_romaji, title_native, title_english, updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    bgm, m.get("id"), m.get("averageScore"),
+                    cover_url if isinstance(cover_url, str) else "",
+                    banner_url if isinstance(banner_url, str) else "",
+                    titles.get("romaji") or "", titles.get("native") or "", titles.get("english") or "",
+                    now,
+                ),
+            )
+    except sqlite3.OperationalError:
+        pass
+
+
+def _mal_score(mal_id: int):
+    """MAL 评分：Jikan 在本机不可达，直接抓 myanimelist.net 条目页里的 ratingValue。"""
+    if not mal_id:
+        return None
+    try:
+        html = fetch(
+            "https://myanimelist.net/anime/%d" % int(mal_id),
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"},
+            timeout=20,
+        ).decode("utf-8", "ignore")
+    except Exception:  # noqa: BLE001
+        return None
+    m = re.search(r'ratingValue[^>]*>\s*([0-9]+(?:\.[0-9]+)?)\s*<', html)
+    if not m:
+        return None
+    try:
+        return _round1(float(m.group(1)))
+    except ValueError:
+        return None
+
+
+def collect_ratings(db: sqlite3.Connection, bgm: int, suffix: str, headers: dict, now: int, ttl: int = RATINGS_TTL, force: bool = False) -> dict:
+    """采集 TMDB / AniList / MAL 评分（30 天缓存；失败保留旧值、不阻塞采集）。"""
+    row = _rating_row(db, bgm) or {}
+    if row and not force and ttl and row.get("updated_at"):
+        age = now - int(row.get("updated_at") or 0)
+        if age < ttl and (row.get("anilist") is not None or age < 86400) and _anilist_media_row(db, bgm).get("anilist_id"):
+            return row
+    tmdb = row.get("tmdb"); tmdb_votes = row.get("tmdb_votes")
+    mal = row.get("mal"); mal_id = row.get("mal_id")
+    anilist = row.get("anilist"); anilist_id = row.get("anilist_id")
+    if (suffix or headers) and (tmdb is None or force):
+        try:
+            for t in tmdb_targets(db, bgm):
+                url = "%s%s/%s%s" % (TMDB, t["kind"], t["id"], suffix or "")
+                data = json.loads(fetch(url, headers=headers, timeout=20))
+                v = _round1(data.get("vote_average"))
+                if v:
+                    tmdb = v
+                    tmdb_votes = int(data.get("vote_count") or 0)
+                    break
+        except Exception as exc:  # noqa: BLE001
+            print("ratings tmdb %s failed: %s" % (bgm, type(exc).__name__), flush=True)
+    subj = load_meta_payload(db, bgm, "subject") or {}
+    title = subj.get("name") or subj.get("name_cn") or ""
+    try:
+        year = int((subj.get("date") or "0")[:4])
+    except ValueError:
+        year = 0
+    if (anilist is None or force) and title:
+        variants = [title]
+        for pat in (
+            r"(第\s*\d+\s*[期季]|Season\s*\d+|S\d{1,2}|\s+(?:II|III|IV|V|2|3|4))\s*$",
+            r"(?:II|III|IV|V|Ⅱ|Ⅲ)$",
+        ):
+            stripped = re.sub(pat, "", title).strip()
+            if stripped and stripped not in variants:
+                variants.append(stripped)
+        cn = subj.get("name_cn")
+        if cn and cn not in variants:
+            variants.append(cn)
+        for q in variants:
+            try:
+                media = _anilist_search(q, year)
+                if media:
+                    if media.get("id"):
+                        anilist_id = media.get("id")
+                    if media.get("idMal"):
+                        mal_id = media.get("idMal")
+                    if media.get("averageScore"):
+                        anilist = int(media["averageScore"])
+                    _save_anilist_media(db, bgm, media, now)
+                if anilist is not None:
+                    break
+            except Exception as exc:  # noqa: BLE001
+                print("ratings anilist %s failed: %s" % (bgm, type(exc).__name__), flush=True)
+                break
+    if mal_id and (mal is None or force):
+        gap = time.monotonic() - _MAL_LAST[0]
+        if gap < 0.6:
+            time.sleep(0.6 - gap)
+        _MAL_LAST[0] = time.monotonic()
+        s = _mal_score(mal_id)
+        if s:
+            mal = s
+    upd = now if (tmdb or mal or anilist) else 0
+    db.execute(
+        "INSERT OR REPLACE INTO ratings(bgm, tmdb, tmdb_votes, mal, mal_id, anilist, anilist_id, updated_at) VALUES(?,?,?,?,?,?,?,?)",
+        (bgm, tmdb, tmdb_votes, mal, mal_id, anilist, anilist_id, upd),
+    )
+    db.commit()
+    return {"tmdb": tmdb, "mal": mal, "anilist": anilist}
+
+
+def _logo_lang_rank(lang: str) -> int:
+    return 0 if lang == "ja" else (1 if lang == "en" else (2 if not lang else 3))
+
+
+def _pick_logos(db: sqlite3.Connection, targets: list[dict]) -> list[dict]:
+    """TMDB 标题 LOGO：日语优先（ja > en > 无语言 > 其他），同语言按票数、尺寸。"""
+    _ensure_path_vote_columns(db)
+    seen: dict[str, dict] = {}
+    for t in targets or []:
+        scope = "%s/%d" % (t["kind"], t["id"])
+        if t.get("season") is not None and t["season"] >= 0:
+            scope += "/season/%d" % t["season"]
+        try:
+            rows = db.execute(
+                "SELECT lang, path, w, h, COALESCE(vote,0), COALESCE(votes,0) FROM paths WHERE scope=? AND category='logo'",
+                (scope,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = []
+        for lang, path, w, h, vote, votes in rows:
+            if not path or path in seen:
+                continue
+            seen[path] = {
+                "lang": lang or "",
+                "path": path,
+                "w": int(w or 0),
+                "h": int(h or 0),
+                "scope": scope,
+                "vote": float(vote or 0),
+                "votes": int(votes or 0),
+            }
+    rows = sorted(
+        seen.values(),
+        key=lambda r: (_logo_lang_rank(r["lang"]), -r["vote"], -r["votes"], -(r["w"] * r["h"])),
+    )
+    return [
+        {"lang": r["lang"], "path": r["path"], "w": r["w"], "h": r["h"], "scope": r["scope"]}
+        for r in rows[:6]
+    ]
+
+
+def build_group_rank(db: sqlite3.Connection | None = None) -> dict:
+    """扫 state/releases/*.json 聚合字幕组 / 分辨率 / 字幕统计 → state/cache/group_rank.json。"""
+    groups: dict[str, dict] = {}
+    res_count: dict[str, int] = {}
+    sub_count: dict[str, int] = {}
+    total_releases = 0
+    files = sorted(RELEASES_DIR.glob("*.json")) if RELEASES_DIR.exists() else []
+    for path in files:
+        if not path.stem.isdigit():
+            continue
+        try:
+            data = json.loads(path.read_text("utf-8"))
+        except (OSError, ValueError):
+            continue
+        seen_here = set()
+        for it in data.get("items") or []:
+            total_releases += 1
+            res = str(it.get("resolution") or "").strip()
+            # 规则只支持 1080p / 720p，其余分辨率不进入统计选项
+            if res in ("1080p", "720p"):
+                res_count[res] = res_count.get(res, 0) + 1
+            for sub in str(it.get("subtitle") or "").split(","):
+                tok = sub.strip().upper()
+                if tok:
+                    sub_count[tok] = sub_count.get(tok, 0) + 1
+            g = (it.get("group") or "").strip()
+            if not g:
+                continue
+            row = groups.setdefault(g, {"group": g, "series": 0, "releases": 0, "latest": 0})
+            row["releases"] += 1
+            seen_here.add(g)
+            ts = _parse_pub(it.get("pub"))
+            if ts > row["latest"]:
+                row["latest"] = ts
+        for g in seen_here:
+            groups[g]["series"] += 1
+    items = sorted(groups.values(), key=lambda r: (-r["series"], -r["releases"], r["group"]))
+    resolutions = [{"value": k, "count": v} for k, v in sorted(res_count.items(), key=lambda kv: (-kv[1], kv[0]))]
+    subtitles = [{"value": k, "count": v} for k, v in sorted(sub_count.items(), key=lambda kv: (-kv[1], kv[0]))]
+    payload = {
+        "generated_at": int(time.time()),
+        "items": items,
+        "resolutions": resolutions,
+        "subtitles": subtitles,
+        "total_releases": total_releases,
+    }
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = CACHE_DIR / ".group_rank.tmp"
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), "utf-8")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, CACHE_DIR / "group_rank.json")
+    return {"files": len(files), "groups": len(items)}
+
+
+GENRE_ALLOW = {
+    "热血", "冒险", "奇幻", "战斗", "喜剧", "搞笑", "恋爱", "校园", "科幻", "机战", "悬疑", "推理",
+    "治愈", "日常", "运动", "音乐", "历史", "战争", "恐怖", "猎奇", "后宫", "百合", "乙女", "群像",
+    "青春", "成长", "魔法", "超能力", "异世界", "穿越", "竞技", "偶像", "美食", "职场", "萌", "萌系",
+    "少年", "少女", "青年", "儿童", "家庭", "剧情", "动作", "惊悚", "犯罪", "灾难", "军事", "政治",
+    "温情", "催泪", "致郁", "沙雕", "泡面番", "励志", "都市", "古装", "武侠", "仙侠", "特摄", "短片",
+    "竞技体育", "校园恋爱", "恋爱喜剧", "悬疑推理", "奇幻冒险", "治愈系", "黑暗", "黑暗奇幻", "青春校园",
+    "action", "adventure", "comedy", "drama", "fantasy", "romance", "sci-fi", "science fiction",
+    "slice of life", "sports", "supernatural", "mystery", "horror", "music", "mecha", "school",
+    "shounen", "seinen", "shoujo", "josei", "historical", "military", "psychological", "thriller",
+    "crime", "family", "kids", "ecchi", "harem", "isekai",
+}
+GENRE_BLOCK = {
+    "动画", "动漫", "番剧", "アニメ", "animation", "anime", "日本", "日漫", "日本动画", "国产", "国漫",
+    "中国", "欧美", "美国", "tv", "web", "ova", "oad", "剧场版", "电影", "漫画改", "小说改", "原创",
+    "游戏改", "轻小说改", "影视改", "书籍", "三次元",
+}
+
+
+def _genre_norm(s) -> str:
+    return re.sub(r"[\s\W_]+", "", str(s or "").lower(), flags=re.UNICODE)
+
+
+def _bgm_genres(subject: dict) -> list[str]:
+    """Bangumi 标签里挑出真正的「类型」（按热度降序，最多 3 个，过长/动画/人名等非类型过滤掉）。"""
+    names = {_genre_norm(subject.get(k)) for k in ("name", "name_cn")} - {""}
+    rows: list[tuple[int, str]] = []
+    for t in subject.get("tags") or []:
+        if not isinstance(t, dict):
+            continue
+        name = str(t.get("name") or "").strip()
+        if not name or len(name) > 6:
+            continue
+        low = name.lower()
+        if low in GENRE_BLOCK or _genre_norm(name) in names:
+            continue
+        if low not in GENRE_ALLOW:
+            continue
+        try:
+            cnt = int(t.get("count") or 0)
+        except (TypeError, ValueError):
+            cnt = 0
+        rows.append((cnt, name))
+    rows.sort(key=lambda x: (-x[0], x[1]))
+    out: list[str] = []
+    for _, name in rows:
+        if name not in out:
+            out.append(name)
+        if len(out) >= 3:
+            break
+    return out
+
+
+def tmdb_genre_names(db: sqlite3.Connection, targets: list[dict], suffix: str, headers: dict) -> list[str]:
+    """从 TMDB 详情接口读类型（zh-CN），按 (kind, id) 缓存 30 天。"""
+    if not (suffix or headers):
+        return []
+    out: list[str] = []
+    now = int(time.time())
+    for t in targets or []:
+        kind = str(t.get("kind") or "")
+        try:
+            tid = int(t.get("id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if kind not in ("tv", "movie") or tid <= 0:
+            continue
+        names: list[str] = []
+        try:
+            row = db.execute("SELECT payload, fetched_at FROM tmdb_genres WHERE kind=? AND tmdb_id=?", (kind, tid)).fetchone()
+        except sqlite3.OperationalError:
+            row = None
+        if row and now - int(row[1] or 0) < 30 * 86400:
+            try:
+                names = json.loads(row[0]) or []
+            except (TypeError, ValueError):
+                names = []
+        else:
+            try:
+                obj = json.loads(fetch("%s%s/%d?language=zh-CN%s" % (TMDB, kind, tid, suffix), headers))
+                names = [
+                    str(g.get("name") or "").strip()
+                    for g in (obj.get("genres") or [])
+                    if isinstance(g, dict) and g.get("name")
+                ]
+                with db:
+                    db.execute(
+                        "INSERT OR REPLACE INTO tmdb_genres(kind,tmdb_id,payload,fetched_at) VALUES(?,?,?,?)",
+                        (kind, tid, json.dumps(names, ensure_ascii=False), now),
+                    )
+                time.sleep(0.04)
+            except Exception:  # noqa: BLE001
+                names = []
+        for n in names:
+            if not n or n.lower() in GENRE_BLOCK or n in out:
+                continue
+            out.append(n)
+    return out
+
+
+def genres_for(db: sqlite3.Connection, subject: dict, targets: list[dict]) -> list[str]:
+    """类型来源：Bangumi 标签里筛出的类型优先；没有可用类型时回退 TMDB 类型（过滤「动画」）。"""
+    bgm = _bgm_genres(subject)
+    if bgm:
+        return bgm
+    suffix, headers = tmdb_auth()
+    if not (suffix or headers):
+        return []
+    out: list[str] = []
+    for n in tmdb_genre_names(db, targets, suffix, headers):
+        n = str(n).strip()
+        if n and n.lower() not in GENRE_BLOCK and n not in out:
+            out.append(n)
+        if len(out) >= 3:
+            break
+    return out
+
+
+def export_one(db: sqlite3.Connection, bgm: int) -> None:
+    META_DIR.mkdir(parents=True, exist_ok=True)
+    subject = load_meta_payload(db, bgm, "subject") or {}
+    chars = load_meta_payload(db, bgm, "characters") or []
+    persons = load_meta_payload(db, bgm, "persons") or []
+    rels = load_meta_payload(db, bgm, "relations") or []
+    targets = tmdb_targets(db, bgm)
+    _ensure_path_vote_columns(db)
+    images: dict[str, list[dict]] = {}
+    for t in targets:
+        scope = "%s/%d" % (t["kind"], t["id"])
+        if t["season"] is not None and t["season"] >= 0:
+            scope += "/season/%d" % t["season"]
+        for cat in IMG_CAT:
+            try:
+                rows = db.execute(
+                    "SELECT lang, path, w, h, COALESCE(vote,0), COALESCE(votes,0) FROM paths WHERE scope=? AND category=?",
+                    (scope, cat),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                rows = []
+            rows = sorted([r for r in rows if r[1]], key=lambda r: _art_key(cat, r))
+            if rows:
+                images.setdefault(cat, []).extend(
+                    [{"lang": r[0], "path": r[1], "w": r[2], "h": r[3], "scope": scope} for r in rows]
+                )
+    logos = _pick_logos(db, targets)
+    if logos:
+        images["logo"] = logos
+    amedia = _anilist_media_row(db, bgm)
+    payload = {
+        "bgm": bgm,
+        "updated_at": int(time.time()),
+        "name": subject.get("name"),
+        "name_cn": subject.get("name_cn"),
+        "subject": subject,
+        "characters": chars,
+        "persons": persons,
+        "relations": rels,
+        "tmdb": targets,
+        "mikan": mikan_ids(db, bgm),
+        "images": images,
+        "genres": genres_for(db, subject, targets),
+        "ratings": ratings_payload(db, bgm, subject),
+        "anilist_id": amedia.get("anilist_id"),
+        "poster_anilist": amedia.get("cover_url") or None,
+        "backdrop_anilist": amedia.get("banner_url") or None,
+    }
+    path = META_DIR / ("%d.json" % bgm)
+    tmp = META_DIR / (".%d.tmp" % bgm)
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), "utf-8")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def _pick_art(db: sqlite3.Connection, targets: list[dict]) -> tuple[str | None, str | None, str | None, str | None]:
+    """从 paths 表取竖图 / 横图（无语言优先，其次 TMDB 票数、方向、尺寸）。
+
+    额外返回无字（lang=''）的竖图 / 横图路径，供 Hero / 详情页判断叠加标题 LOGO。
+    """
+    _ensure_path_vote_columns(db)
+    best: dict[str, str | None] = {"poster": None, "backdrop": None}
+    best_key: dict[str, tuple | None] = {"poster": None, "backdrop": None}
+    tl: dict[str, str | None] = {"poster": None, "backdrop": None}
+    tl_key: dict[str, tuple | None] = {"poster": None, "backdrop": None}
+    for t in targets or []:
+        scope = "%s/%d" % (t["kind"], t["id"])
+        if t.get("season") is not None and t["season"] >= 0:
+            scope += "/season/%d" % t["season"]
+        try:
+            rows = db.execute(
+                "SELECT category, lang, path, w, h, COALESCE(vote,0), COALESCE(votes,0) FROM paths "
+                "WHERE scope=? AND category IN ('poster','backdrop')",
+                (scope,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = []
+        for cat, lang, path, w, h, vote, votes in rows:
+            if cat not in best or not path:
+                continue
+            key = _art_key(cat, (lang, path, w, h, vote, votes))
+            if best_key[cat] is None or key < best_key[cat]:
+                best_key[cat] = key
+                best[cat] = path
+            if (lang or "") == "":
+                if tl_key[cat] is None or key < tl_key[cat]:
+                    tl_key[cat] = key
+                    tl[cat] = path
+    return best["poster"], best["backdrop"], tl["poster"], tl["backdrop"]
+
+
+def _subject_region(subject: dict) -> str:
+    names: set[str] = set()
+    for t in subject.get("tags") or []:
+        if isinstance(t, dict) and t.get("name"):
+            names.add(str(t["name"]).strip())
+        elif isinstance(t, str):
+            names.add(t.strip())
+    joined = " ".join(names).lower()
+    cn = ("国产", "国漫", "中国大陆", "大陆", "中国动画", "中国")
+    other = ("欧美", "美国", "法国", "迪士尼", "漫威", "英国", "加拿大", "韩国")
+    jp = ("日本", "日漫", "日本动画", "日本动漫")
+    if any(k in joined for k in cn):
+        return "cn"
+    if any(k in joined for k in other):
+        return "us"
+    if any(k in joined for k in jp):
+        return "jp"
+    return ""
+
+
+def export_index(db: sqlite3.Connection) -> None:
+    META_DIR.mkdir(parents=True, exist_ok=True)
+    items = {}
+    try:
+        old = json.loads((META_DIR / "index.json").read_text("utf-8"))
+        items = old.get("items") or {}
+    except (OSError, ValueError):
+        items = {}
+    airing = {int(b): int(w) for b, w in db.execute("SELECT bgm, weekday FROM airing").fetchall()}
+    now = int(time.time())
+    for (bgm,) in db.execute("SELECT bgm FROM scope ORDER BY bgm").fetchall():
+        if not (META_DIR / ("%d.json" % bgm)).is_file():
+            continue
+        subject = load_meta_payload(db, bgm, "subject") or {}
+        targets = tmdb_targets(db, bgm)
+        poster, backdrop, poster_tl, backdrop_tl = _pick_art(db, targets)
+        lang_maps: dict[str, dict[str, str]] = {"poster": {}, "backdrop": {}}
+        for t in targets:
+            scope = "%s/%d" % (t["kind"], t["id"])
+            if t.get("season") is not None and int(t["season"]) >= 0:
+                scope += "/season/%d" % t["season"]
+            for cat in ("poster", "backdrop"):
+                try:
+                    rows = db.execute(
+                        "SELECT lang, path FROM paths WHERE scope=? AND category=? AND path IS NOT NULL",
+                        (scope, cat),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    rows = []
+                for lang, path in rows:
+                    lang = lang or ""
+                    if path and lang not in lang_maps[cat]:
+                        lang_maps[cat][lang] = path
+        simg = subject.get("images") or {}
+        bgm_cover = simg.get("large") or simg.get("medium") or simg.get("common") or None
+        if not (isinstance(bgm_cover, str) and bgm_cover.startswith("http")):
+            bgm_cover = None
+        amedia = _anilist_media_row(db, bgm)
+        al_cover = amedia.get("cover_url") or None
+        al_banner = amedia.get("banner_url") or None
+        score = (subject.get("rating") or {}).get("score")
+        try:
+            score = round(float(score), 1) if score else None
+        except (TypeError, ValueError):
+            score = None
+        tags = [t.get("name") for t in (subject.get("tags") or [])[:6] if t.get("name")]
+        summary = re.sub(r"\s+", " ", subject.get("summary") or "").strip()[:220]
+        eps = subject.get("eps") or subject.get("total_episodes") or None
+        try:
+            eps = int(eps) if eps else None
+        except (TypeError, ValueError):
+            eps = None
+        items[str(bgm)] = {
+            "bgm": bgm,
+            "name": subject.get("name"),
+            "name_cn": subject.get("name_cn"),
+            "date": subject.get("date"),
+            "score": score,
+            "ratings": ratings_payload(db, bgm, subject),
+            "eps": eps,
+            "tags": tags,
+            "genres": genres_for(db, subject, targets),
+            "summary": summary,
+            "poster": poster or bgm_cover or al_cover,
+            "poster_from": "tmdb" if poster else ("bgm" if bgm_cover else ("anilist" if al_cover else None)),
+            "poster_bgm": bgm_cover,
+            "poster_anilist": al_cover,
+            "poster_langs": lang_maps["poster"],
+            "backdrop_langs": lang_maps["backdrop"],
+            "poster_tl": poster_tl,
+            "backdrop": backdrop or al_banner,
+            "backdrop_from": "tmdb" if backdrop else ("anilist" if al_banner else None),
+            "backdrop_anilist": al_banner,
+            "backdrop_tl": backdrop_tl,
+            "anilist_id": amedia.get("anilist_id"),
+            "region": _subject_region(subject),
+            "air_weekday": airing.get(int(bgm)),
+            "tmdb": targets,
+            "mikan": mikan_ids(db, bgm),
+            "has_res": bool(mikan_ids(db, bgm)),
+            "logo": (_pick_logos(db, targets) or [{}])[0].get("path"),
+            "updated_at": now,
+        }
+    payload = {"generated_at": now, "items": items}
+    tmp = META_DIR / ".index.tmp"
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), "utf-8")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, META_DIR / "index.json")
+    try:
+        (CACHE_DIR / "discover.json").unlink()
+    except OSError:
+        pass
+
+
+META_KINDS = (
+    ("subject", "/v0/subjects/%d"),
+    ("characters", "/v0/subjects/%d/characters"),
+    ("persons", "/v0/subjects/%d/persons"),
+    ("relations", "/v0/subjects/%d/subjects"),
+)
+
+
+def _fetch_meta(db: sqlite3.Connection, bgm: int, ttl: int, now: int) -> int:
+    got = 0
+    for kind, tpl in META_KINDS:
+        row = meta_row(db, bgm, kind)
+        if row and ttl and now - row[1] < ttl:
+            continue
+        try:
+            data = bgm_get(tpl % bgm)
+        except Exception as exc:  # noqa: BLE001
+            print("meta %s %s failed: %s" % (bgm, kind, type(exc).__name__), flush=True)
+            continue
+        if data is None:
+            continue
+        save_meta(db, bgm, kind, data)
+        got += 1
+        print("meta %s %s ok" % (bgm, kind), flush=True)
+    return got
+
+
+MAPPING_DDL = """
+CREATE TABLE IF NOT EXISTS mikan (id INTEGER PRIMARY KEY, bgm INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS subjects (
+  bgm INTEGER, kind TEXT, tmdb INTEGER, season INTEGER,
+  PRIMARY KEY(bgm, kind, tmdb, season)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS map_locks (
+  provider TEXT, source INTEGER, bgm INTEGER, kind TEXT, target INTEGER,
+  season INTEGER, ep INTEGER, evidence TEXT NOT NULL, changed INTEGER NOT NULL,
+  PRIMARY KEY(provider, source)
+);
+CREATE VIEW IF NOT EXISTS effective_mikan AS
+SELECT m.id, m.bgm FROM mikan m
+WHERE NOT EXISTS(SELECT 1 FROM map_locks l WHERE l.provider='mikan' AND l.source=m.id)
+UNION ALL SELECT source, bgm FROM map_locks WHERE provider='mikan' AND kind!='block';
+CREATE VIEW IF NOT EXISTS effective_subjects AS
+SELECT s.bgm, s.kind, s.tmdb, s.season FROM subjects s
+WHERE NOT EXISTS(SELECT 1 FROM map_locks l WHERE l.provider='tmdb-work' AND l.source=s.bgm)
+UNION ALL SELECT bgm, kind, target, season FROM map_locks WHERE provider='tmdb-work' AND kind!='block';
+"""
+
+
+def bootstrap_mapping(db: sqlite3.Connection) -> None:
+    """全新安装：建最小映射表/视图，并从随包 seed 导入公开的 BGM↔Mikan / BGM↔TMDB ID。"""
+    db.executescript(MAPPING_DDL)
+    try:
+        have_m = db.execute("SELECT count(*) FROM effective_mikan").fetchone()[0]
+        have_s = db.execute("SELECT count(*) FROM effective_subjects").fetchone()[0]
+    except sqlite3.OperationalError:
+        have_m = have_s = 0
+    if have_m and have_s:
+        return
+    if not SEED_FILE.is_file():
+        print("mapping seed missing, auto-resolve only", flush=True)
+        return
+    try:
+        with gzip.open(SEED_FILE, "rt", encoding="utf-8") as fh:
+            seed = json.load(fh)
+        mikan = [(int(x["id"]), int(x["bgm"])) for x in seed.get("mikan") or []]
+        subjects = [
+            (int(x["bgm"]), str(x["kind"]), int(x["tmdb"]), int(x.get("season", -1)))
+            for x in seed.get("subjects") or []
+        ]
+        with db:
+            if not have_m:
+                db.executemany("INSERT OR IGNORE INTO mikan(id,bgm) VALUES(?,?)", mikan)
+            if not have_s:
+                db.executemany(
+                    "INSERT OR IGNORE INTO subjects(bgm,kind,tmdb,season) VALUES(?,?,?,?)",
+                    subjects,
+                )
+        print("mapping seed imported: mikan %d, subjects %d" % (len(mikan), len(subjects)), flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print("mapping seed import failed: %s" % type(exc).__name__, flush=True)
+
+
+def _norm_title(v: str) -> str:
+    return "".join(ch for ch in str(v or "").lower() if ch.isalnum())
+
+
+def _mikan_search_one(title: str) -> int | None:
+    """Mikan 搜索页按标题解析 Bangumi ID，候选标题需与查询规范化后互相包含。"""
+    try:
+        raw = fetch(
+            "https://mikanani.me/Home/Search?searchstr=%s" % quote(title),
+            headers={"User-Agent": UA},
+            timeout=20,
+        ).decode("utf-8", "ignore")
+    except Exception:
+        return None
+    nq = _norm_title(title)
+    if not nq:
+        return None
+    best = (0, None)
+    for mid, label in re.findall(r'href="/Home/Bangumi/(\d+)"[^>]*>(.*?)</a>', raw, re.S | re.I):
+        text = html_lib.unescape(re.sub(r"<[^>]+>", " ", label))
+        nc = _norm_title(text)
+        if not nc:
+            continue
+        if nc == nq:
+            score = 100
+        elif nq in nc or nc in nq:
+            score = 80 - abs(len(nc) - len(nq))
+        else:
+            continue
+        if score > best[0]:
+            best = (score, int(mid))
+    return best[1]
+
+
+def _title_variants(subject: dict, amedia: dict) -> list[str]:
+    out: list[str] = []
+    for v in (
+        subject.get("name_cn"), subject.get("name"),
+        amedia.get("title_romaji"), amedia.get("title_native"), amedia.get("title_english"),
+    ):
+        s = str(v or "").strip()
+        if s and s not in out:
+            out.append(s)
+    extra: list[str] = []
+    for s in out:
+        stripped = re.sub(r"(第\s*\d+\s*[期季]|Season\s*\d+|S\d{1,2})\s*$", "", s).strip()
+        if stripped and stripped not in out and stripped not in extra:
+            extra.append(stripped)
+    return (out + extra)[:6]
+
+
+def auto_resolve_mapping(db: sqlite3.Connection, bgm: int, subject: dict, suffix: str, headers: dict) -> None:
+    """seed 外的新番：用 BGM + AniList 标题变体解析 Mikan 与 TMDB 映射，不覆盖人工锁定。"""
+    if not subject:
+        return
+    amedia = _anilist_media_row(db, bgm)
+    titles = _title_variants(subject, amedia)
+    if not titles:
+        return
+    if not mikan_ids(db, bgm):
+        for q in titles[:4]:
+            try:
+                mid = _mikan_search_one(q)
+            except Exception:
+                mid = None
+            if mid and mid > 0:
+                with db:
+                    db.execute("INSERT OR IGNORE INTO mikan(id,bgm) VALUES(?,?)", (mid, bgm))
+                print("auto mikan %s -> %s" % (bgm, mid), flush=True)
+                break
+            time.sleep(0.15)
+    if not tmdb_targets(db, bgm) and (suffix or headers):
+        try:
+            auth_suffix, auth_headers = tmdb_auth()
+            if not (auth_suffix or auth_headers):
+                return
+            for q in titles[:3]:
+                for kind in ("tv", "movie"):
+                    url = "%ssearch/%s?query=%s&language=zh-CN%s" % (
+                        TMDB, kind, quote(q), auth_suffix
+                    )
+                    obj = json.loads(fetch(url, headers={**auth_headers, **(headers or {})}, timeout=20))
+                    pick = None
+                    norm = _norm_title(q)
+                    for item in obj.get("results") or []:
+                        names = [_norm_title(item.get("name") or ""), _norm_title(item.get("original_name") or "")]
+                        if norm and norm in names:
+                            pick = item
+                            break
+                    if pick and pick.get("id"):
+                        season = 1 if kind == "tv" else -1
+                        with db:
+                            db.execute(
+                                "INSERT OR IGNORE INTO subjects(bgm,kind,tmdb,season) VALUES(?,?,?,?)",
+                                (bgm, kind, int(pick["id"]), season),
+                            )
+                        print("auto tmdb %s -> %s/%s" % (bgm, kind, pick["id"]), flush=True)
+                        return
+                time.sleep(0.05)
+        except Exception:
+            pass
+
+
+def initial_collect(db: sqlite3.Connection, bgm: int, suffix: str, headers: dict) -> None:
+    """首次入库：BGM 元数据 + AniList 评分/图片 + 自动映射 + (有 Key) TMDB 图 + 蜜柑 RSS。"""
+    now = int(time.time())
+    _fetch_meta(db, bgm, 0, now)
+    subject = load_meta_payload(db, bgm, "subject") or {}
+    try:
+        collect_ratings(db, bgm, suffix, headers, now)
+    except Exception as exc:  # noqa: BLE001
+        print("ratings %s failed: %s" % (bgm, type(exc).__name__), flush=True)
+    try:
+        auto_resolve_mapping(db, bgm, subject, suffix, headers)
+    except Exception:
+        pass
+    targets = tmdb_targets(db, bgm)
+    if targets and (suffix or headers):
+        try:
+            got = tmdb_images(db, bgm, targets, suffix, headers)
+            print("art %s %s" % (bgm, got), flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print("art %s failed: %s" % (bgm, type(exc).__name__), flush=True)
+    title = subject.get("name_cn") or ""
+    newest = 0
+    try:
+        res = export_releases(db, bgm, title or str(bgm), ttl=0)
+        newest = int(res.get("newest") or 0)
+    except Exception as exc:  # noqa: BLE001
+        print("releases %s failed: %s" % (bgm, type(exc).__name__), flush=True)
+    export_one(db, bgm)
+    _set_watch(db, bgm, exported_at=now, meta_at=now, art_at=now, last_rss_at=now, last_pub_ts=newest)
+
+
+def refresh_airing_meta(db: sqlite3.Connection, bgm: int, suffix: str, headers: dict, now: int) -> None:
+    """在播番：Bangumi 元数据 / AniList / TMDB 图按周刷新；尚未映射的条目尝试补映射。"""
+    got = _fetch_meta(db, bgm, META_TTL_AIRING, now)
+    watch = _watch(db, bgm) or {}
+    art_at = int(watch.get("art_at") or 0)
+    did_art = False
+    if not mikan_ids(db, bgm):
+        try:
+            auto_resolve_mapping(db, bgm, load_meta_payload(db, bgm, "subject") or {}, suffix, headers)
+            did_art = True
+        except Exception:
+            pass
+    if now - art_at >= IMG_TTL_AIRING:
+        targets = tmdb_targets(db, bgm)
+        if targets and (suffix or headers):
+            try:
+                tmdb_images(db, bgm, targets, suffix, headers)
+                did_art = True
+            except Exception as exc:  # noqa: BLE001
+                print("art %s failed: %s" % (bgm, type(exc).__name__), flush=True)
+    did_ratings = False
+    try:
+        rrow = _rating_row(db, bgm)
+        if not rrow or not rrow.get("updated_at") or now - int(rrow.get("updated_at") or 0) >= RATINGS_TTL or not _anilist_media_row(db, bgm).get("anilist_id"):
+            collect_ratings(db, bgm, suffix, headers, now)
+            did_ratings = True
+    except Exception as exc:  # noqa: BLE001
+        print("ratings %s failed: %s" % (bgm, type(exc).__name__), flush=True)
+    if got or did_art or did_ratings:
+        export_one(db, bgm)
+    _set_watch(db, bgm, meta_at=now, art_at=now if did_art else art_at)
+
+
+def _rss_fetch(mid: int) -> bytes | None:
+    """带 ETag 的蜜柑 RSS 抓取；304 时复用本地 XML。"""
+    RSS_DIR.mkdir(parents=True, exist_ok=True)
+    xml_path = RSS_DIR / ("%d.xml" % mid)
+    meta_path = RSS_DIR / ("%d.meta.json" % mid)
+    meta = {}
+    try:
+        meta = json.loads(meta_path.read_text("utf-8"))
+    except (OSError, ValueError):
+        meta = {}
+    headers = {"User-Agent": UA}
+    if meta.get("etag"):
+        headers["If-None-Match"] = meta["etag"]
+    if meta.get("modified"):
+        headers["If-Modified-Since"] = meta["modified"]
+    req = urllib.request.Request("https://mikanani.me/RSS/Bangumi?bangumiId=%d" % mid, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            data = resp.read()
+            etag = resp.headers.get("ETag", "")
+            modified = resp.headers.get("Last-Modified", "")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 304 and xml_path.is_file():
+            meta["at"] = int(time.time())
+            meta_path.write_text(json.dumps(meta), "utf-8")
+            return xml_path.read_bytes()
+        return None
+    except Exception:  # noqa: BLE001
+        if xml_path.is_file():
+            return xml_path.read_bytes()
+        return None
+    if data:
+        tmp = RSS_DIR / (".%d.tmp" % mid)
+        tmp.write_bytes(data)
+        os.replace(tmp, xml_path)
+        meta_path.write_text(json.dumps({"etag": etag, "modified": modified, "at": int(time.time())}), "utf-8")
+    return data or None
+
+
+def _parse_mikan(data: bytes, bgm: int) -> list[dict]:
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        return []
+    out: list[dict] = []
+    for item in root.iter("item"):
+        title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        enc = item.find("enclosure")
+        torrent = (enc.get("url") if enc is not None else "") or link
+        size = 0
+        if enc is not None:
+            try:
+                size = int(enc.get("length") or 0)
+            except (TypeError, ValueError):
+                size = 0
+        pub = item.findtext("pubDate") or item.findtext(
+            "{https://mikanani.me/0.1/}torrent/{https://mikanani.me/0.1/}pubDate"
+        ) or ""
+        if not title or not torrent:
+            continue
+        info = naming.parse_release(title)
+        group = info.group or ""
+        season = info.season
+        out.append(
+            {
+                "bgm": bgm,
+                "title": title,
+                "torrent": torrent,
+                "size": size,
+                "pub": pub.strip(),
+                "group": group,
+                "episode": info.episode,
+                "episode_end": info.episode_end,
+                "resolution": info.resolution,
+                "subtitle": ",".join(info.subs),
+                "subtitle_tags": naming.classify_subtitles(title),
+                "season": season,
+                "rss_url": "https://mikanani.me/RSS/Search?searchstr=%s+%s"
+                % (quote(group), quote(meta_title(bgm))),
+            }
+        )
+    return out
+
+
+def meta_title(bgm: int) -> str:
+    return str(bgm)
+
+
+def export_releases(db: sqlite3.Connection, bgm: int, title: str, ttl: int = 1800) -> dict:
+    RELEASES_DIR.mkdir(parents=True, exist_ok=True)
+    path = RELEASES_DIR / ("%d.json" % bgm)
+    now = int(time.time())
+    if ttl and path.is_file() and now - int(path.stat().st_mtime) < ttl:
+        return {"wrote": False, "newest": _releases_newest(path), "groups": 0}
+    ids = mikan_ids(db, bgm)
+    items: list[dict] = []
+    for mid in ids:
+        data = _rss_fetch(mid)
+        if not data:
+            continue
+        parsed = _parse_mikan(data, bgm)
+        for row in parsed:
+            row["rss_url"] = "https://mikanani.me/RSS/Search?searchstr=%s+%s" % (quote(row["group"]), quote(title))
+        items.extend(parsed)
+    if not items:
+        return {"wrote": False, "newest": 0, "groups": 0}
+    items.sort(key=lambda x: (_parse_pub(x.get("pub")), x.get("episode") or 0), reverse=True)
+    groups = sorted({x.get("group") for x in items if x.get("group")})
+    payload = {"bgm": bgm, "title": title, "generated_at": now, "groups": len(groups), "items": items[:600]}
+    tmp = RELEASES_DIR / (".%d.tmp" % bgm)
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), "utf-8")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+    newest = max((_parse_pub(x.get("pub")) for x in items), default=0)
+    return {"wrote": True, "newest": newest, "groups": len(groups)}
+
+
+def run(seconds: int, wait_lock: int = 0) -> None:
+    with LOCK.open("a") as lock:
+        import fcntl
+
+        deadline = time.monotonic() + max(0, wait_lock)
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    print("collector v2 already running")
+                    return
+                time.sleep(2)
+        db = db_rw()
+        bootstrap_mapping(db)
+        t0 = time.monotonic()
+        now = int(time.time())
+        refresh_calendar(db, now)
+        ids = load_scope(db)
+        if not ids:
+            print("scope empty")
+            return
+        suffix, headers = tmdb_auth()
+        print("scope %d, tmdb %s" % (len(ids), "on" if suffix or headers else "off"), flush=True)
+        stop = t0 + max(10, seconds)
+        refresh_stop = t0 + max(5, seconds * REFRESH_BUDGET)
+
+        airing = {int(b): int(w) for b, w in db.execute("SELECT bgm, weekday FROM airing").fetchall()}
+        try:
+            seeded_mikan = {int(b) for (b,) in db.execute("SELECT DISTINCT bgm FROM effective_mikan").fetchall()}
+        except sqlite3.OperationalError:
+            seeded_mikan = set()
+        exported = {int(p.stem) for p in META_DIR.glob("*.json") if p.stem.isdigit()} if META_DIR.exists() else set()
+        user_first = {int(b) for (b,) in db.execute("SELECT bgm FROM scope WHERE source='scope.json'").fetchall()}
+        if any((b in user_first and b not in exported) for b in ids):
+            refresh_stop = t0  # 面板按需的番还没导出：跳过刷新阶段，先把它做出来
+
+        ok = errors = 0
+        polled = refreshed = initial = 0
+
+        def fail(bgm, exc):
+            nonlocal errors
+            errors += 1
+            print("bgm %s failed: %s" % (bgm, type(exc).__name__), flush=True)
+
+        # 1) 在播番：放送日 72 小时窗口内退避轮询，拿到新集即停；窗口外每周兜底一次；元数据/图按周刷
+        for bgm in ids:
+            wd = airing.get(bgm)
+            if not wd or bgm not in exported:
+                continue
+            if time.monotonic() > refresh_stop:
+                break
+            try:
+                watch = _watch(db, bgm)
+                if watch is None:
+                    path = RELEASES_DIR / ("%d.json" % bgm)
+                    ts = int(path.stat().st_mtime) if path.is_file() else now
+                    _set_watch(db, bgm, exported_at=ts, meta_at=ts, art_at=ts, last_rss_at=ts,
+                               last_pub_ts=_releases_newest(path) if path.is_file() else 0)
+                    watch = _watch(db, bgm)
+                cycle = _air_cycle(wd, now)
+                if watch["cycle_ts"] != cycle:
+                    watch.update({"cycle_ts": cycle, "attempts": 0, "found_at": 0})
+                    _set_watch(db, bgm, cycle_ts=cycle, attempts=0, found_at=0)
+                in_window = cycle <= now < cycle + WINDOW_SECONDS
+                due = False
+                if in_window and not watch["found_at"]:
+                    gap = min(POLL_MAX, POLL_BASE * (2 ** min(watch["attempts"], 3)))
+                    due = now - watch["last_rss_at"] >= gap
+                elif not watch["found_at"]:
+                    due = now - watch["last_rss_at"] >= WEEK_SECONDS
+                if due and not mikan_ids(db, bgm):
+                    due = False
+                if due:
+                    title = (load_meta_payload(db, bgm, "subject") or {}).get("name_cn") or ""
+                    res = export_releases(db, bgm, title or str(bgm), ttl=0)
+                    polled += 1
+                    newest = int(res.get("newest") or 0)
+                    threshold = max(watch["last_pub_ts"], cycle - 3600 if in_window else watch["last_pub_ts"])
+                    found = bool(newest and newest > threshold)
+                    _set_watch(
+                        db, bgm,
+                        last_rss_at=now,
+                        last_pub_ts=max(newest, watch["last_pub_ts"]),
+                        attempts=watch["attempts"] + 1 if in_window else watch["attempts"],
+                        found_at=now if found else watch["found_at"],
+                    )
+                    if found:
+                        print("new episode %s newest=%d" % (bgm, newest), flush=True)
+                if now - watch["meta_at"] >= META_TTL_AIRING or now - watch["art_at"] >= IMG_TTL_AIRING:
+                    refresh_airing_meta(db, bgm, suffix, headers, now)
+                    refreshed += 1
+                ok += 1
+            except Exception as exc:  # noqa: BLE001
+                fail(bgm, exc)
+
+        # 2) 首次入库：先面板 scope.json（详情页 / 关联点击进来的番），再新番，再其余
+        rest = [b for b in ids if b not in exported]
+        user_first = {int(b) for (b,) in db.execute("SELECT bgm FROM scope WHERE source='scope.json'").fetchall()}
+        rest.sort(key=lambda b: (
+            0 if b in user_first else 1,
+            0 if (b in seeded_mikan and b in airing) else 1,
+            0 if b in airing else 1,
+            0 if b in seeded_mikan else 1,
+            -b,
+        ))
+        for bgm in rest:
+            if time.monotonic() > stop:
+                break
+            try:
+                initial_collect(db, bgm, suffix, headers)
+                exported.add(bgm)
+                initial += 1
+                ok += 1
+            except Exception as exc:  # noqa: BLE001
+                fail(bgm, exc)
+
+        export_index(db)
+        try:
+            build_group_rank(db)
+        except Exception as exc:  # noqa: BLE001
+            print("group_rank failed: %s" % type(exc).__name__, flush=True)
+        try:
+            mapped_mikan = db.execute(
+                "SELECT count(*) FROM scope s WHERE EXISTS(SELECT 1 FROM effective_mikan m WHERE m.bgm=s.bgm)"
+            ).fetchone()[0]
+            mapped_anilist = db.execute(
+                "SELECT count(*) FROM scope s WHERE EXISTS(SELECT 1 FROM anilist_media a WHERE a.bgm=s.bgm AND a.anilist_id IS NOT NULL)"
+            ).fetchone()[0]
+        except sqlite3.OperationalError:
+            mapped_mikan = mapped_anilist = 0
+        status = {
+            "last_run": now,
+            "finished_at": int(time.time()),
+            "ok": ok,
+            "errors": errors,
+            "scope": len(ids),
+            "exported": len(exported),
+            "initial": initial,
+            "polled": polled,
+            "refreshed": refreshed,
+            "meta_files": len([p for p in META_DIR.glob("*.json") if p.name not in ("index.json", "collector-status.json")]) if META_DIR.exists() else 0,
+            "tmdb": bool(suffix or headers),
+            "mapped_mikan": mapped_mikan,
+            "mapped_anilist": mapped_anilist,
+            "unmapped": max(0, len(ids) - mapped_mikan),
+        }
+        tmp = META_DIR / ".collector-status.tmp"
+        tmp.write_text(json.dumps(status, ensure_ascii=False), "utf-8")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, META_DIR / "collector-status.json")
+
+
+def status() -> None:
+    db = db_rw()
+    print(
+        json.dumps(
+            {
+                "scope": [r[0] for r in db.execute("SELECT bgm FROM scope ORDER BY bgm")][:20],
+                "scope_count": db.execute("SELECT count(*) FROM scope").fetchone()[0],
+                "library": db.execute("SELECT source, count(*) FROM library GROUP BY source").fetchall(),
+                "airing": db.execute("SELECT count(*) FROM airing").fetchone()[0],
+                "watch": db.execute("SELECT count(*) FROM watch").fetchone()[0],
+                "meta": db.execute("SELECT count(*), count(DISTINCT bgm) FROM bgm_meta").fetchone(),
+                "paths": db.execute("SELECT category, count(*) FROM paths GROUP BY category").fetchall(),
+                "tmdb_key": bool(KEY_FILE.exists()),
+            },
+            ensure_ascii=False,
+        )
+    )
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", choices=["run", "once", "status", "export", "reindex", "reart", "ratings", "seed", "calendar", "logos", "grouprank"])
+    ap.add_argument("--seconds", type=int, default=300)
+    ap.add_argument("--wait-lock", type=int, default=0)
+    ap.add_argument("--bgm", type=int)
+    ap.add_argument("--force", action="store_true")
+    args = ap.parse_args()
+    if args.cmd == "status":
+        status()
+        return
+    if args.cmd == "seed":
+        db = db_rw()
+        print("library", seed_library(db))
+        return
+    if args.cmd == "calendar":
+        db = db_rw()
+        print("airing", refresh_calendar(db, int(time.time()), force=True))
+        return
+    if args.cmd == "grouprank":
+        print("grouprank", build_group_rank(db_rw()))
+        return
+    if args.cmd == "logos":
+        db = db_rw()
+        suffix, headers = tmdb_auth()
+        _ensure_path_vote_columns(db)
+        exported = sorted(int(p.stem) for p in META_DIR.glob("*.json") if p.stem.isdigit()) if META_DIR.exists() else []
+        if args.bgm:
+            exported = [args.bgm]
+        n = skipped = 0
+        for bgm in exported:
+            if not args.force:
+                try:
+                    cur = json.loads((META_DIR / ("%d.json" % bgm)).read_text("utf-8"))
+                    if (cur.get("images") or {}).get("logo"):
+                        skipped += 1
+                        continue
+                except (OSError, ValueError):
+                    pass
+            targets = tmdb_targets(db, bgm)
+            if not targets:
+                continue
+            try:
+                tmdb_images(db, bgm, targets, suffix, headers)
+                export_one(db, bgm)
+                n += 1
+                if n % 10 == 0:
+                    print("logos", n, "/", len(exported), flush=True)
+            except Exception as exc:  # noqa: BLE001
+                print("logos %s failed: %s" % (bgm, type(exc).__name__), flush=True)
+        export_index(db)
+        print("logos done", n, "skipped", skipped, "of", len(exported))
+        return
+    if args.cmd == "reart":
+        db = db_rw()
+        suffix, headers = tmdb_auth()
+        _ensure_path_vote_columns(db)
+        exported = sorted(int(p.stem) for p in META_DIR.glob("*.json") if p.stem.isdigit()) if META_DIR.exists() else []
+        n = 0
+        for bgm in exported:
+            targets = tmdb_targets(db, bgm)
+            if not targets:
+                continue
+            try:
+                tmdb_images(db, bgm, targets, suffix, headers)
+                export_one(db, bgm)
+                n += 1
+            except Exception as exc:  # noqa: BLE001
+                print("reart %s failed: %s" % (bgm, type(exc).__name__), flush=True)
+        export_index(db)
+        print("reart done", n, "of", len(exported))
+        return
+    if args.cmd == "ratings":
+        db = db_rw()
+        suffix, headers = tmdb_auth()
+        exported = sorted(int(p.stem) for p in META_DIR.glob("*.json") if p.stem.isdigit()) if META_DIR.exists() else []
+        if args.bgm:
+            exported = [args.bgm]
+        n = 0
+        now = int(time.time())
+        for bgm in exported:
+            try:
+                collect_ratings(db, bgm, suffix, headers, now, ttl=0, force=bool(args.force))
+                export_one(db, bgm)
+                n += 1
+                if n % 20 == 0:
+                    print("ratings", n, "/", len(exported), flush=True)
+            except Exception as exc:  # noqa: BLE001
+                print("ratings %s failed: %s" % (bgm, type(exc).__name__), flush=True)
+        export_index(db)
+        print("ratings done", n, "of", len(exported))
+        return
+    if args.cmd == "reindex":
+        db = db_rw()
+        load_scope(db)
+        export_index(db)
+        print("reindex done")
+        return
+    if args.cmd == "export":
+        db = db_rw()
+        load_scope(db)
+        for (bgm,) in db.execute("SELECT bgm FROM scope").fetchall():
+            export_one(db, bgm)
+        export_index(db)
+        return
+    if args.cmd == "once":
+        if not args.bgm:
+            raise SystemExit("--bgm required")
+        db = db_rw()
+        with db:
+            db.execute("INSERT OR REPLACE INTO scope VALUES(?,?,?)", (args.bgm, "cli", int(time.time())))
+        suffix, headers = tmdb_auth()
+        initial_collect(db, args.bgm, suffix, headers)
+        export_index(db)
+        return
+    run(args.seconds, args.wait_lock)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:  # noqa: BLE001
+        print("collector v2 failed: %s" % type(exc).__name__, file=sys.stderr)
+        raise
