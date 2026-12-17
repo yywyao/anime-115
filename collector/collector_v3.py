@@ -19,6 +19,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from pathlib import Path
 from urllib.parse import quote
 from xml.etree import ElementTree as ET
@@ -43,6 +44,22 @@ TMDB = "https://api.themoviedb.org/3/"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import naming  # noqa: E402
 import net as netlib  # noqa: E402
+
+_RECENT_ERRORS: deque[str] = deque(maxlen=20)
+
+
+def note_error(msg: str) -> None:
+    """记录最近采集错误（脱敏由反馈报告统一执行），写入 collector-status.json 供诊断。"""
+    try:
+        line = "%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), str(msg)[:240])
+        _RECENT_ERRORS.append(line)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def recent_errors() -> list[str]:
+    return list(_RECENT_ERRORS)
+
 
 UA = "anime115-collector/4.0 (+https://github.com/yywyao/anime-115)"
 BGM_TTL = 24 * 3600
@@ -1757,6 +1774,7 @@ def _fetch_meta(db: sqlite3.Connection, bgm: int, ttl: int, now: int, kinds: tup
             data = bgm_get(tpl % bgm)
         except Exception as exc:  # noqa: BLE001
             print("meta %s %s failed: %s" % (bgm, kind, type(exc).__name__), flush=True)
+            note_error("meta %s %s 失败：%s" % (bgm, kind, type(exc).__name__))
             continue
         if data is None:
             continue
@@ -2503,6 +2521,7 @@ def process_requests(limit: int = 8, ignore_lock: bool = False) -> int:
                         print("ondemand %s busy, retry later" % bgm, flush=True)
                         continue
                     print("ondemand %s failed: %s" % (bgm, type(exc).__name__), flush=True)
+                    note_error("按需处理 %s 失败：%s" % (bgm, type(exc).__name__))
                     try:
                         req.replace(req.with_suffix(".failed"))
                     except OSError:
@@ -2540,6 +2559,7 @@ def serve(seconds: int = 240, interval: int = 600) -> None:
             break
         except Exception as exc:  # noqa: BLE001
             print("serve loop error: %s" % type(exc).__name__, flush=True)
+            note_error("serve 主循环异常：%s" % type(exc).__name__)
             time.sleep(1)
 
 
@@ -2581,6 +2601,7 @@ def run(seconds: int, wait_lock: int = 0) -> None:
             nonlocal errors
             errors += 1
             print("bgm %s failed: %s" % (bgm, type(exc).__name__), flush=True)
+            note_error("番剧 %s 处理失败：%s" % (bgm, type(exc).__name__))
 
         # 1) 在播番：放送日 72 小时窗口内退避轮询，拿到新集即停；窗口外每周兜底一次；元数据/图按周刷
         for bgm in ids:
@@ -2662,6 +2683,7 @@ def run(seconds: int, wait_lock: int = 0) -> None:
                 print("art backfill %d" % art_done, flush=True)
         except Exception as exc:  # noqa: BLE001
             print("art backfill failed: %s" % type(exc).__name__, flush=True)
+            note_error("海报补齐失败：%s" % type(exc).__name__)
         try:
             changed_summaries = backfill_summaries(db, suffix, headers, limit=60, deadline=bg_stop)
             if changed_summaries:
@@ -2701,6 +2723,7 @@ def run(seconds: int, wait_lock: int = 0) -> None:
             "mapped_mikan": mapped_mikan,
             "mapped_anilist": mapped_anilist,
             "unmapped": max(0, len(ids) - mapped_mikan),
+            "recent_errors": recent_errors(),
         }
         tmp = META_DIR / ".collector-status.tmp"
         tmp.write_text(json.dumps(status, ensure_ascii=False), "utf-8")

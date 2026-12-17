@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 
 REPO_URL = "https://github.com/yywyao/anime-115"
 DEFAULT_UA = "anime115-collector/3.1 (+" + REPO_URL + ")"
