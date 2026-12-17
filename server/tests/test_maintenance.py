@@ -11,6 +11,7 @@ def _setup(tmp_path, monkeypatch):
     monkeypatch.setattr(maintenance, "APP_VERSION", "2.6.0")
     monkeypatch.setattr(feedback, "APP_VERSION", "2.6.0")
     monkeypatch.setattr(feedback, "REPO", "yywyao/anime-115")
+    monkeypatch.setattr(feedback, "REPORTS_DIR", tmp_path / "feedback")
     return tmp_path / "update"
 
 
