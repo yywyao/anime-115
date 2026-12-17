@@ -13,6 +13,7 @@ import difflib
 import hashlib
 import json
 import os
+import random
 from urllib.parse import quote
 import re
 import time
@@ -23,10 +24,11 @@ from typing import Any
 
 import httpx
 
-from .. import paths
+from .. import net, paths
 from .. import rss as rss_mod
 from .. import urlguard
 from . import bencode, naming
+from .jobs import JobStore
 from .clients import (
     Pan115,
     PanClient,
@@ -44,6 +46,11 @@ CLEANUP_LOG = paths.CLEANUP_LOG
 POSTER_CACHE = paths.POSTER_CACHE    # 封面图本地缓存（tmdb 在国内直连不通）
 CACHE_DIR = paths.CACHE_DIR          # RSS/目录临时缓存
 RSS_TTL = 600          # RSS 原文缓存 10 分钟
+RSS_STALE_TTL = 7 * 86400
+POSTER_TTL = 30 * 86400
+POSTER_NEG_TTL = 1800
+POSTER_CACHE_MAX_BYTES = int(float(os.environ.get("ANIME115_POSTER_CACHE_MB", "512")) * 1024 * 1024)
+TRANSFER_CONCURRENCY = max(1, int(os.environ.get("ANIME115_TRANSFER_CONCURRENCY", "1")))
 FOLDER_TTL = 300       # 目录大小缓存 5 分钟
 FOLDER_MIN_GAP = 60    # 两次列目录之间至少 60 秒（防风控）
 PANEL_LABEL = {"alist": "AList", "openlist": "OpenList"}
@@ -59,6 +66,17 @@ VIDEO_EXTS = (".mp4", ".mkv", ".avi", ".ts", ".rmvb", ".flv", ".mov", ".wmv", ".
 def describe_light(exc: Exception) -> str:
     text = str(exc).strip()
     return text or type(exc).__name__
+
+
+class _RawHTTP:
+    """给 urlguard.safe_get 用的适配器：保留统一网络层治理，但由调用方自己管理缓存。"""
+
+    def __init__(self, upstream) -> None:
+        self.upstream = upstream
+
+    async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+        kwargs["use_cache"] = False
+        return await self.upstream.request("GET", url, **kwargs)
 
 
 def sanitize(name: str) -> str:
@@ -261,6 +279,63 @@ class Engine:
         self._cookie_probe_at = 0.0
         self._search_index_cache: tuple[tuple[int, int], list[dict[str, Any]], dict[int, dict[str, Any]]] | None = None
         self._search_api_cache: dict[str, tuple[float, list[dict[str, Any]], float]] = {}
+        # 持久化任务账本（与 kv.json 同目录，测试里也自动隔离）
+        kv_path = Path(getattr(self.kv, "path", paths.KV_FILE))
+        self.jobs = JobStore(kv_path.parent / "jobs.sqlite")
+        self._job_locks: dict[str, asyncio.Lock] = {}
+        self._job_runs_path = CACHE_DIR / "job-runs.json"
+        self._job_runs: dict[str, dict[str, Any]] = self._load_job_runs()
+        self._poster_inflight: dict[str, asyncio.Task[tuple[bytes, str]]] = {}
+        self._transfer_sem = asyncio.Semaphore(TRANSFER_CONCURRENCY)
+
+    def _load_job_runs(self) -> dict[str, dict[str, Any]]:
+        try:
+            raw = json.loads(self._job_runs_path.read_text("utf-8"))
+            return raw if isinstance(raw, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_job_runs(self) -> None:
+        try:
+            self._job_runs_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._job_runs_path.with_name(".job-runs.tmp")
+            tmp.write_text(json.dumps(self._job_runs, ensure_ascii=False), "utf-8")
+            os.replace(tmp, self._job_runs_path)
+        except OSError:
+            pass
+
+    async def _run_job(self, name: str, fn) -> bool:
+        """单个后台任务的互斥锁 + 最近运行结果持久化，避免重叠执行。"""
+        lock = self._job_locks.setdefault(name, asyncio.Lock())
+        if lock.locked():
+            self.log.debug("后台任务 %s 仍在运行，跳过重叠执行", name)
+            return False
+        async with lock:
+            started = time.time()
+            try:
+                await fn()
+                prev = self._job_runs.get(name) or {}
+                self._job_runs[name] = {
+                    "last_run": started, "last_success": time.time(),
+                    "last_error": "", "last_duration_ms": round((time.time() - started) * 1000, 1),
+                    "last_success_ts": prev.get("last_success_ts", time.time()),
+                }
+                self._job_runs[name]["last_success_ts"] = self._job_runs[name]["last_success"]
+                self._save_job_runs()
+                return True
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                prev = self._job_runs.get(name) or {}
+                self._job_runs[name] = {
+                    **prev, "last_run": started, "last_error": describe_light(exc)[:200],
+                    "last_duration_ms": round((time.time() - started) * 1000, 1),
+                }
+                self._save_job_runs()
+                raise
+
+    def job_runs(self) -> dict[str, Any]:
+        return dict(self._job_runs)
 
     # ---------------------------------------------------------------- 基础
     @property
@@ -375,7 +450,13 @@ class Engine:
     async def _set_cookie_health(self, ok: bool, msg: str = "") -> dict[str, Any]:
         st = {"ok": bool(ok), "at": time.strftime("%Y-%m-%d %H:%M:%S"), "msg": (msg or "")[:160]}
         await self.kv.set("cookie_health", st)
+        # CK 失效时暂停转存/轮询，避免继续请求 115；恢复后自动解除
+        await self.kv.set("jobs_paused", {"cookie": not bool(ok), "at": time.time(), "msg": (msg or "")[:160]})
         return st
+
+    async def jobs_paused(self) -> dict[str, Any]:
+        val = await self.kv.get("jobs_paused") or {}
+        return val if isinstance(val, dict) else {}
 
     async def probe_cookie(self, *, force: bool = False) -> dict[str, Any] | None:
         """115 CK 探活：调一次最轻的 identity（my.115.com nav）。正常 30 分钟最多一次。"""
@@ -465,6 +546,8 @@ class Engine:
         paused = await self.paused_tasks()
         out["paused"] = paused
         out["paused_panel"] = PANEL_LABEL[paused[0]["panel"]] if paused else ""
+        out["jobs_paused"] = await self.jobs_paused()
+        out["job_runs"] = self.job_runs()
         out["config"] = {
             "panel": active,
             "root_path": self.config.root_path,
@@ -848,19 +931,34 @@ class Engine:
         }
 
     async def _download_rss(self, url: str, path: Path) -> None:
-        headers = {"User-Agent": "anime115-console/1.0"}
+        headers = {"Accept": "application/rss+xml, application/xml, text/xml, */*"}
+        meta_path = path.with_name(path.name + ".meta.json")
+        meta: dict[str, Any] = {}
+        try:
+            raw_meta = json.loads(meta_path.read_text("utf-8"))
+            if isinstance(raw_meta, dict):
+                meta = raw_meta
+        except (OSError, ValueError):
+            meta = {}
         try:
             if path.exists():
-                headers["If-Modified-Since"] = time.strftime(
-                    "%a, %d %b %Y %H:%M:%S GMT", time.gmtime(path.stat().st_mtime)
-                )
+                if meta.get("etag"):
+                    headers["If-None-Match"] = str(meta["etag"])
+                if meta.get("last_modified"):
+                    headers["If-Modified-Since"] = str(meta["last_modified"])
+                else:
+                    headers["If-Modified-Since"] = time.strftime(
+                        "%a, %d %b %Y %H:%M:%S GMT", time.gmtime(path.stat().st_mtime)
+                    )
         except OSError:
             pass
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0), follow_redirects=False) as client:
-            try:
-                resp, _final = await urlguard.safe_get(client, url, headers=headers)
-            except urlguard.UrlNotAllowed as exc:
-                raise ServiceError(str(exc)) from exc
+        upstream = net.get_hub().client("mikan")
+        try:
+            resp, _final = await urlguard.safe_get(_RawHTTP(upstream), url, headers=headers)
+        except urlguard.UrlNotAllowed as exc:
+            raise ServiceError(str(exc)) from exc
+        except (httpx.HTTPError, OSError) as exc:
+            raise ServiceError(f"读取 RSS 失败：{type(exc).__name__}") from exc
         if resp.status_code == 304:
             try:
                 os.utime(path, None)
@@ -874,6 +972,14 @@ class Engine:
             tmp = path.with_suffix(".tmp")
             tmp.write_bytes(resp.content)
             os.replace(tmp, path)
+            new_meta = {
+                "etag": resp.headers.get("etag") or meta.get("etag") or "",
+                "last_modified": resp.headers.get("last-modified") or meta.get("last_modified") or "",
+                "fetched_at": time.time(),
+            }
+            meta_tmp = meta_path.with_name(meta_path.name + ".tmp")
+            meta_tmp.write_text(json.dumps(new_meta, ensure_ascii=False), "utf-8")
+            os.replace(meta_tmp, meta_path)
         except OSError:
             pass
 
@@ -935,10 +1041,15 @@ class Engine:
         source_title: str | None = None,
         resolution: str | None = None,
         group: str | None = None,
+        retry: bool = False,
+        priority: int = 100,
     ) -> dict[str, Any]:
         cookie = await self.cookie()
         if not cookie:
             raise ServiceError("请先在 115 控制台填写并保存 CK")
+        health = await self.cookie_health()
+        if health.get("ok") is False:
+            raise ServiceError("115 CK 已失效，转存队列已暂停；请重新保存 CK 后重试")
         root = await self.root()
         if not root.get("path"):
             raise ServiceError("115 根目录尚未初始化，请先保存 CK")
@@ -967,7 +1078,7 @@ class Engine:
         else:
             raise ServiceError("缺少转存目标")
 
-        return await self._submit_targets(targets, series=series, season=season)
+        return await self._submit_targets(targets, series=series, season=season, allow_retry=retry, priority=priority)
 
     def _ep_spans(self, title: str, season: int | None) -> tuple[int, set[int]]:
         """从一个发布标题里取出「季 + 集号集合」，合集（E02-E03 / [14-22]）展开成区间。"""
@@ -1054,6 +1165,8 @@ class Engine:
         *,
         series: str,
         season: int | None,
+        allow_retry: bool = False,
+        priority: int = 100,
     ) -> dict[str, Any]:
         root_text = (await self.kv.get("root_input") or self.config.root_path or "anime").strip("/")
         folder = f"{MOUNT_PATH}/{root_text}/{series}"
@@ -1075,32 +1188,60 @@ class Engine:
                 "resolution": info.resolution,
                 "size": int(item.get("size") or 0),
                 "pub": item.get("pub") or "",
+                "torrent": item.get("torrent") or "",
                 "folder": folder,
                 "created": time.strftime("%Y-%m-%d %H:%M:%S"),
             }
+            # 先落持久化账本并占用幂等键，再调用 115；重复/并发请求不会再次转存
+            job_id, existing = self.jobs.claim_transfer(
+                series=series, season=entry["season"], key=entry["key"],
+                entry=entry, allow_retry=allow_retry, priority=priority,
+            )
+            if job_id is None:
+                state = (existing or {}).get("state") or ""
+                if state in ("failed", "rename_failed", "canceled"):
+                    msg = "该任务已进入失败队列，请在任务页手动重试"
+                    results.append({"ok": False, "title": item["title"], "duplicate": True, "message": msg})
+                else:
+                    results.append({
+                        "ok": True, "title": item["title"], "duplicate": True,
+                        "tid": (existing or {}).get("tid") or "", "message": "已存在相同任务，未重复提交",
+                    })
+                    self.log.info("跳过重复转存：%s", item["title"])
+                continue
+            entry["job_id"] = job_id
             try:
-                tool = await self.offline_tool(panel, folder)
-                target_url = await self._normalize_target_url(item["torrent"])
-                entry["url"] = target_url
-                entry["panel"] = active
-                tid = await panel.add_offline(folder, [target_url], tool)
+                async with self._transfer_sem:
+                    tool = await self.offline_tool(panel, folder)
+                    target_url = await self._normalize_target_url(item["torrent"])
+                    entry["url"] = target_url
+                    entry["panel"] = active
+                    tid = await panel.add_offline(folder, [target_url], tool)
                 entry.update({"tid": tid, "state": "submitted"})
                 # 锁内只做队列读改写，避免并发转存丢任务记录
                 async with self._pending_lock:
                     pending = await self.kv.get("pending") or []
-                    pending.append(entry)
+                    if not any(
+                        p.get("tid") == tid or (p.get("job_id") == job_id)
+                        for p in pending
+                    ):
+                        pending.append(entry)
                     await self.kv.set("pending", pending)
+                self.jobs.mark_submitted(job_id, tid=tid, entry=entry)
                 results.append({"ok": True, "title": item["title"], "tid": tid})
                 self.log.info("115 转存已提交：%s -> %s (%s)", item["title"], folder, tid)
             except Exception as exc:  # noqa: BLE001
-                results.append({"ok": False, "title": item["title"], "message": str(exc).strip() or type(exc).__name__})
+                msg = str(exc).strip() or type(exc).__name__
+                failed_entry = {**entry, "state": "failed", "message": msg}
+                self.jobs.mark_failed(job_id, error=msg, entry=failed_entry)
+                results.append({"ok": False, "title": item["title"], "message": msg})
                 self.log.warning("115 转存失败：%s -> %s", item["title"], exc)
                 self._notify_bg(
                     "transfer_failed",
                     series=series,
                     episode=info.episode,
                     title=item["title"],
-                    message=str(exc).strip() or type(exc).__name__,
+                    message=msg,
                 )
         await self._remember_eps(targets, results, series=series, season=season)
         return {"ok": any(r["ok"] for r in results), "series": series, "folder": folder, "results": results}
@@ -1327,6 +1468,45 @@ class Engine:
                             dirty_hist = True
                 items.append(e)
         items.sort(key=lambda x: x.get("at") or "", reverse=True)
+        # 并入持久化失败队列（提交阶段失败、尚未生成 115 任务号的任务也能在任务页看到并手动重试）
+        known = {(e.get("job_id") or "", e.get("tid") or "") for e in items}
+        known_ids = {e.get("job_id") for e in items if e.get("job_id")}
+        known_tids = {e.get("tid") for e in items if e.get("tid")}
+        for f in self.jobs.failed():
+            if (f.get("job_id") in known_ids) or (f.get("tid") and f.get("tid") in known_tids):
+                continue
+            e = dict(f)
+            info = naming.parse_release(e.get("title") or "")
+            e["group"] = e.get("group") or info.group
+            e["season"] = e.get("season") or info.season or 1
+            if e.get("episode") is None:
+                e["episode"] = info.episode
+            if not e.get("episode_end"):
+                e["episode_end"] = info.episode_end
+            e["resolution"] = e.get("resolution") or info.resolution
+            e["size"] = int(e.get("size") or 0)
+            renamed = e.get("renamed") or []
+            if isinstance(renamed, str):
+                renamed = [renamed]
+            name_after = e.get("name_after") or (renamed[0] if renamed else "")
+            if not name_after:
+                try:
+                    name_after = naming.build_episode_name(
+                        e.get("series") or info.title_hint or "", info, e.get("season")
+                    )
+                except Exception:  # noqa: BLE001
+                    name_after = ""
+            e["name_after"] = name_after
+            e["display_name"] = name_after or e.get("title") or ""
+            e["kind"] = "failed"
+            e["state"] = "failed"
+            e["message"] = e.get("error") or e.get("message") or "转存失败"
+            updated = float(e.get("updated_at") or 0)
+            e["at"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(updated)) if updated else (e.get("created") or "")
+            e["panel_label"] = PANEL_LABEL.get(e.get("panel") or "", e.get("panel") or "")
+            e["paused_other"] = False
+            e.setdefault("tid", e.get("job_id") or "")
+            items.append(e)
 
         groups: dict[str, dict[str, Any]] = {}
         for e in items:
@@ -1591,6 +1771,10 @@ class Engine:
     async def check_subscriptions(self) -> dict[str, Any]:
         """定时遍历订阅：抓 RSS，把没下过的新集直接投给 115 云下载；已完结的自动停追。
         锁只用于快照订阅列表与最后合并回写，RSS 抓取/115 提交都在锁外进行。"""
+        health = await self.cookie_health()
+        if health.get("ok") is False:
+            self.log.debug("115 CK 已失效，暂停本轮订阅转存")
+            return {"checked": 0, "submitted": 0, "ended": [], "paused": True}
         async with self._subs_lock:
             subs = await self.kv.get("subscriptions") or []
             enabled = [dict(s) for s in subs if s.get("enabled", True) and not s.get("ended")]
@@ -1638,7 +1822,7 @@ class Engine:
                 continue
             cap = 30 if finished is True else max(1, min(int(rec.get("limit") or self.config.transfer_limit), 30))
             try:
-                res = await self._submit_targets(fresh[:cap], series=rec["series"], season=rec.get("season"))
+                res = await self._submit_targets(fresh[:cap], series=rec["series"], season=rec.get("season"), priority=10)
             except Exception as exc:  # noqa: BLE001
                 up["last_error"] = describe_light(exc)[:160]
                 updates[sid] = up
@@ -1795,7 +1979,7 @@ class Engine:
                 continue
             cap = max(1, min(int(rec.get("limit") or self.config.transfer_limit), 30))
             try:
-                res = await self._submit_targets(fresh[:cap], series=rec["series"], season=rec.get("season"))
+                res = await self._submit_targets(fresh[:cap], series=rec["series"], season=rec.get("season"), priority=10)
             except Exception as exc:  # noqa: BLE001
                 msg = describe_light(exc)[:160]
                 up["last_error"] = msg
@@ -2055,8 +2239,13 @@ class Engine:
             raise ServiceError("格式不对：需要 32 位 API Key 或 v4 读取令牌")
         suffix = "?api_key=" + key if len(key) == 32 else ""
         headers = {} if suffix else {"Authorization": "Bearer " + key}
-        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0), follow_redirects=True) as client:
-            resp = await client.get("https://api.themoviedb.org/3/authentication" + suffix, headers=headers)
+        try:
+            resp = await net.get_hub().get(
+                "tmdb", "https://api.themoviedb.org/3/authentication" + suffix,
+                headers=headers, use_cache=False, cache_ttl=0,
+            )
+        except httpx.HTTPError as exc:
+            raise ServiceError(f"TMDB 校验请求失败：{type(exc).__name__}") from exc
         if resp.status_code >= 400:
             raise ServiceError("TMDB 校验未通过（HTTP %s）" % resp.status_code)
         try:
@@ -2399,8 +2588,10 @@ class Engine:
         rows: list[dict[str, Any]] = []
         ok = False
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(_SEARCH_API_TIMEOUT), follow_redirects=True) as client:
-                resp = await client.get(url, headers={"User-Agent": "anime115-console/2.0"})
+            resp = await net.get_hub().get(
+                "bangumi", url, headers={"Accept": "application/json"},
+                cache_ttl=_SEARCH_API_TTL, negative_ttl=300, stale_ttl=86400,
+            )
             if resp.status_code < 400:
                 ok = True
                 data = resp.json()
@@ -2418,7 +2609,7 @@ class Engine:
                             "tags": _str_tags(it.get("tags")),
                         }
                     )
-        except (httpx.HTTPError, ValueError):
+        except (httpx.HTTPError, ValueError, OSError):
             ok = False
         if ok:
             ttl = _SEARCH_API_TTL if rows else _SEARCH_API_EMPTY_TTL
@@ -2991,7 +3182,10 @@ class Engine:
         return host
 
     async def fetch_poster(self, url: str, width: int = 780) -> tuple[bytes, str]:
-        """把封面拉到本地缓存再回给浏览器（tmdb 在国内直连不通）。"""
+        """把封面拉到本地缓存再回给浏览器（tmdb 在国内直连不通）。
+
+        持久化图片缓存 + TTL + 负缓存 + 并发单飞 + 容量 LRU + 过期兜底。
+        """
         host = self._poster_host_ok(url)
         if not host:
             raise ServiceError("不支持的封面来源")
@@ -3003,18 +3197,52 @@ class Engine:
 
         POSTER_CACHE.mkdir(parents=True, exist_ok=True)
         key = hashlib.sha1(fetch_url.encode()).hexdigest()
-        for ext, mime in ((".jpg", "image/jpeg"), (".png", "image/png"), (".webp", "image/webp"), (".svg", "image/svg+xml")):
-            cached = POSTER_CACHE / (key + ext)
-            if cached.exists() and cached.stat().st_size > 0:
-                return cached.read_bytes(), mime
+        neg_path = POSTER_CACHE / (key + ".neg")
+        try:
+            if neg_path.exists() and float(neg_path.read_text("ascii").strip() or 0) > time.time():
+                raise ServiceError("封面不存在（已缓存失败结果）")
+        except ValueError:
+            pass
+        except OSError:
+            pass
 
-        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0), follow_redirects=False) as client:
-            target = fetch_url
-            resp = None
+        cached_path: Path | None = None
+        cached_mime = "image/jpeg"
+        for ext, mime in ((".jpg", "image/jpeg"), (".png", "image/png"), (".webp", "image/webp"), (".svg", "image/svg+xml")):
+            candidate = POSTER_CACHE / (key + ext)
+            if candidate.exists() and candidate.stat().st_size > 0:
+                cached_path, cached_mime = candidate, mime
+                break
+        try:
+            if cached_path is not None and time.time() - cached_path.stat().st_mtime <= POSTER_TTL:
+                return cached_path.read_bytes(), cached_mime
+        except OSError:
+            cached_path = None
+
+        running = self._poster_inflight.get(key)
+        if running is not None and not running.done():
+            return await asyncio.shield(running)
+        task = asyncio.create_task(self._download_poster(fetch_url, host, key, cached_path, cached_mime))
+        self._poster_inflight[key] = task
+        try:
+            return await task
+        finally:
+            if self._poster_inflight.get(key) is task:
+                self._poster_inflight.pop(key, None)
+
+    async def _download_poster(self, fetch_url: str, host: str, key: str,
+                               cached_path: Path | None, cached_mime: str) -> tuple[bytes, str]:
+        upstream = net.get_hub().client("image")
+        target = fetch_url
+        resp: httpx.Response | None = None
+        try:
             for _hop in range(3):
                 if not self._poster_host_ok(target):
                     raise ServiceError("不支持的封面来源")
-                resp = await client.get(target, headers={"User-Agent": "Mozilla/5.0"})
+                resp = await upstream.get(
+                    target, headers={"Accept": "image/avif,image/webp,image/*,*/*;q=0.8"},
+                    follow_redirects=False, use_cache=False,
+                )
                 if resp.status_code in (301, 302, 303, 307, 308):
                     loc = resp.headers.get("location") or ""
                     if not loc:
@@ -3022,15 +3250,104 @@ class Engine:
                     target = str(httpx.URL(target).join(loc))
                     continue
                 break
-        if resp is None or resp.status_code != 200:
-            raise ServiceError("封面下载失败 HTTP %s" % (resp.status_code if resp is not None else "?"))
+        except ServiceError:
+            raise
+        except (httpx.HTTPError, OSError) as exc:
+            if cached_path is not None:
+                try:
+                    return cached_path.read_bytes(), cached_mime
+                except OSError:
+                    pass
+            raise ServiceError(f"封面下载失败：{type(exc).__name__}") from exc
+
+        if resp is None:
+            if cached_path is not None:
+                try:
+                    return cached_path.read_bytes(), cached_mime
+                except OSError:
+                    pass
+            raise ServiceError("封面下载失败")
+
+        if resp.status_code in (404, 410):
+            if cached_path is not None:
+                try:
+                    return cached_path.read_bytes(), cached_mime
+                except OSError:
+                    pass
+            try:
+                neg_path = POSTER_CACHE / (key + ".neg")
+                tmp = neg_path.with_name(neg_path.name + ".tmp")
+                tmp.write_text(str(time.time() + POSTER_NEG_TTL), "ascii")
+                os.replace(tmp, neg_path)
+            except OSError:
+                pass
+            raise ServiceError("封面下载失败 HTTP %s" % resp.status_code)
+        if resp.status_code != 200:
+            if cached_path is not None:
+                try:
+                    return cached_path.read_bytes(), cached_mime
+                except OSError:
+                    pass
+            raise ServiceError("封面下载失败 HTTP %s" % resp.status_code)
 
         ctype = (resp.headers.get("content-type") or "image/jpeg").split(";")[0].strip()
         if not ctype.startswith("image/"):
             ctype = "image/jpeg"
         ext = {"image/png": ".png", "image/webp": ".webp", "image/svg+xml": ".svg"}.get(ctype, ".jpg")
-        (POSTER_CACHE / (key + ext)).write_bytes(resp.content)
+        target_path = POSTER_CACHE / (key + ext)
+        try:
+            tmp = target_path.with_name(target_path.name + ".tmp")
+            tmp.write_bytes(resp.content)
+            os.replace(tmp, target_path)
+            # 顺手移除旧扩展名文件，避免同一 key 多份冗余
+            for old_ext in (".jpg", ".png", ".webp", ".svg"):
+                old = POSTER_CACHE / (key + old_ext)
+                if old != target_path and old.exists():
+                    try:
+                        old.unlink()
+                    except OSError:
+                        pass
+            try:
+                neg = POSTER_CACHE / (key + ".neg")
+                if neg.exists():
+                    neg.unlink()
+            except OSError:
+                pass
+            self._prune_poster_cache()
+        except OSError:
+            pass
         return resp.content, ctype
+
+    @staticmethod
+    def _prune_poster_cache() -> None:
+        """封面缓存超过容量上限时按最久未使用淘汰到 80%。"""
+        if POSTER_CACHE_MAX_BYTES <= 0:
+            return
+        try:
+            files = [p for p in POSTER_CACHE.iterdir() if p.is_file() and p.suffix != ".neg"]
+        except OSError:
+            return
+        total = 0
+        entries: list[tuple[float, int, Path]] = []
+        for p in files:
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            total += st.st_size
+            entries.append((st.st_mtime, st.st_size, p))
+        if total <= POSTER_CACHE_MAX_BYTES:
+            return
+        target = int(POSTER_CACHE_MAX_BYTES * 0.8)
+        entries.sort(key=lambda x: x[0])
+        for _mtime, size, p in entries:
+            if total <= target:
+                break
+            try:
+                p.unlink()
+                total -= size
+            except OSError:
+                continue
 
     async def set_subscription_poster(self, sid: str, poster: str) -> dict:
         async with self._subs_lock:
@@ -3063,10 +3380,15 @@ class Engine:
                     entry["renamed"] = await self.organize(entry, alist)
                     entry["state"] = "done"
                     entry.pop("message", None)
+                    self.jobs.update_by_tid(str(entry.get("tid") or ""), "done", entry=entry)
                     done.append({"tid": entry.get("tid"), "ok": True, "renamed": entry["renamed"]})
                 except Exception as exc:  # noqa: BLE001
                     entry["state"] = "rename_failed"
                     entry["message"] = str(exc).strip() or type(exc).__name__
+                    self.jobs.update_by_tid(
+                        str(entry.get("tid") or ""), "rename_failed", entry=entry,
+                        error=entry["message"],
+                    )
                     done.append({"tid": entry.get("tid"), "ok": False, "message": entry["message"]})
         await self.kv.set("pending", pending)
         await self.kv.set("history", history[-200:])
@@ -3086,6 +3408,7 @@ class Engine:
         history = await self.kv.get("history") or []
         history = [h for h in history if h.get("tid") != tid]
         await self.kv.set("history", history)
+        self.jobs.delete_by_tid(tid)
         return {"ok": removed > 0, "removed": removed}
 
     async def retry_task(self, tid: str) -> dict[str, Any]:
@@ -3103,12 +3426,23 @@ class Engine:
                     break
             if old is not None:
                 break
+        job_only = False
+        if old is None:
+            job = self.jobs.get_by_tid(tid)
+            if job and job.get("state") in ("failed", "rename_failed", "canceled"):
+                old = dict(job.get("entry") or {})
+                old["state"] = job.get("state")
+                old_in_history = True
+                job_only = True
         if old is None:
             raise ServiceError("任务不存在")
         state = old.get("state") or ""
         if state == "done":
             raise ServiceError("该任务已完成，无需重试")
         if state == "rename_failed":
+            if job_only:
+                self.jobs.update_by_tid(tid, "rename_failed", error="任务不在活动队列中")
+                raise ServiceError("该任务不在活动队列中，无法改名重试")
             res = await self.reorganize(tid)
             row = (res.get("results") or [{}])[0]
             if row.get("ok"):
@@ -3123,7 +3457,7 @@ class Engine:
                     continue
                 if (e.get("key") or "") == key and (e.get("state") == "done" or e in pending):
                     raise ServiceError("这一集已有任务（已完成或进行中），不重复提交")
-        url = old.get("url") or ""
+        url = old.get("url") or old.get("torrent") or ""
         title = old.get("title") or ""
         if not url:
             raise ServiceError("这条任务缺少原始下载链接，无法重试")
@@ -3136,6 +3470,7 @@ class Engine:
             season=old.get("season"),
             limit=1,
             source_title=title,
+            retry=True,
         )
         if not res.get("ok"):
             msg = ""
@@ -3149,7 +3484,7 @@ class Engine:
             if r.get("ok"):
                 new_tid = r.get("tid") or ""
                 break
-        if old_in_history:
+        if old_in_history and not job_only:
             history = [h for h in history if h.get("tid") != tid]
             await self.kv.set("history", history[-200:])
         return {"ok": True, "action": "resubmit", "tid": new_tid, "message": "已重新提交"}
@@ -3159,8 +3494,9 @@ class Engine:
         if url.startswith("magnet:") or not url.lower().startswith("http"):
             return url
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(20.0), follow_redirects=False) as client:
-                resp, _final = await urlguard.safe_get(client, url, headers={"User-Agent": "Mozilla/5.0"})
+            resp, _final = await urlguard.safe_get(
+                _RawHTTP(net.get_hub().client("mikan")), url, headers={"Accept": "application/x-bittorrent, */*"}
+            )
             if resp.status_code < 400 and resp.content[:1] == b"d":
                 magnet = bencode.torrent_to_magnet(resp.content)
                 self.log.info("已把 torrent 转成磁力链：%s", magnet[:80])
@@ -3187,6 +3523,10 @@ class Engine:
 
     # ---------------------------------------------------------------- 轮询
     async def poll_once(self) -> None:
+        health = await self.cookie_health()
+        if health.get("ok") is False:
+            self.log.debug("115 CK 已失效，跳过本轮转存轮询（队列已暂停）")
+            return
         pending = await self.kv.get("pending") or []
         if not pending:
             return
@@ -3239,6 +3579,10 @@ class Engine:
                     entry["message"] = str(exc)
                 entry["done_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
                 history.append(entry)
+                self.jobs.update_by_tid(
+                    str(tid or ""), entry["state"], entry=entry,
+                    error=str(entry.get("message") or ""),
+                )
                 if entry.get("state") == "done":
                     renamed = entry.get("renamed") or []
                     if isinstance(renamed, str):
@@ -3262,6 +3606,9 @@ class Engine:
                 entry["message"] = str(info.get("error") or info.get("message") or "")
                 entry["done_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
                 history.append(entry)
+                self.jobs.update_by_tid(
+                    str(tid or ""), state, entry=entry, error=str(entry.get("message") or state),
+                )
                 self._notify_bg(
                     "transfer_failed",
                     series=entry.get("series") or "",
@@ -3270,6 +3617,7 @@ class Engine:
                     message=entry.get("message") or state,
                 )
             else:
+                self.jobs.update_by_tid(str(tid or ""), state if state in ("running", "organizing", "submitted") else "submitted")
                 keep.append(entry)
         await self.kv.set("pending", keep)
         await self.kv.set("history", history[-200:])
@@ -3460,42 +3808,63 @@ class Engine:
 
     # ---------------------------------------------------------------- 后台任务
     async def _loop(self) -> None:
-        await asyncio.sleep(20)
-        last_subs = time.time()
+        await asyncio.sleep(15 + random.uniform(0, 5))
+        last_subs = time.time() - SUB_CHECK_SECONDS + 60
         last_probe = 0.0
         last_seasons = time.time() - SEASON_CHECK_GAP + 300
+
+        async def job_poll() -> None:
+            await self.poll_once()
+
+        async def job_subs() -> None:
+            await self.check_subscriptions()
+
+        async def job_seasons() -> None:
+            result = await self.check_seasons()
+            if result.get("created"):
+                self.log.info("续季自动追新：%d 部", len(result["created"]))
+
+        async def job_probe() -> None:
+            await self.probe_cookie(force=True)
+
         while True:
             try:
-                await self.poll_once()
+                await self._run_job("poll", job_poll)
             except Exception as exc:  # noqa: BLE001
                 self.log.warning("转存轮询出错：%s", exc)
             now = time.time()
             if now - last_subs >= SUB_CHECK_SECONDS:
                 last_subs = now
                 try:
-                    await self.check_subscriptions()
+                    await self._run_job("subscriptions", job_subs)
                 except Exception as exc:  # noqa: BLE001
                     self.log.warning("订阅检查出错：%s", exc)
             if now - last_seasons >= SEASON_CHECK_GAP:
                 last_seasons = now
                 try:
-                    result = await self.check_seasons()
-                    if result.get("created"):
-                        self.log.info("续季自动追新：%d 部", len(result["created"]))
+                    await self._run_job("seasons", job_seasons)
                 except Exception as exc:  # noqa: BLE001
                     self.log.warning("续季检查出错：%s", exc)
             if now - last_probe >= COOKIE_PROBE_GAP:
                 last_probe = now
                 try:
-                    await self.probe_cookie(force=True)
+                    await self._run_job("cookie_probe", job_probe)
                 except Exception as exc:  # noqa: BLE001
                     self.log.debug("115 CK 探活出错：%s", exc)
-            await asyncio.sleep(45)
+            await asyncio.sleep(20 + random.uniform(0, 5))
 
     async def start(self) -> None:
         saved_root = await self.kv.get("root_input")
         if saved_root:
             self._root_text = saved_root
+        try:
+            added = self.jobs.migrate_entries(
+                await self.kv.get("pending") or [], await self.kv.get("history") or []
+            )
+            if added:
+                self.log.info("已迁移旧任务到持久化队列：%s 条", added)
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("迁移旧任务队列失败：%s", exc)
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._loop())
 

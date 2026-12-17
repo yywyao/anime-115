@@ -14,6 +14,8 @@ from typing import Any
 
 import httpx
 
+from .. import net
+
 EVENT_TITLES = {
     "subscribe": "订阅已建立",
     "transfer_done": "转存完成",
@@ -97,8 +99,9 @@ async def send_telegram(cfg: dict[str, Any], text: str) -> tuple[bool, str]:
         "disable_web_page_preview": True,
     }
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0)) as client:
-            resp = await client.post(url, json=payload)
+        resp = await net.get_hub().post(
+            "notify", url, json_body=payload, follow_redirects=False, use_cache=False, timeout=8.0
+        )
         if resp.status_code == 200:
             try:
                 ok = bool((resp.json() or {}).get("ok"))

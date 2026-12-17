@@ -12,8 +12,20 @@ import xml.etree.ElementTree as ET
 
 import httpx
 
+from . import net
 from . import urlguard
 from .service import naming
+
+
+class _RawGet:
+    """统一网络层适配器：由 RSS 磁盘缓存负责缓存，这里只用限流/退避/熔断/连接池。"""
+
+    def __init__(self, upstream) -> None:
+        self.upstream = upstream
+
+    async def get(self, url: str, **kwargs):
+        kwargs["use_cache"] = False
+        return await self.upstream.request("GET", url, **kwargs)
 
 
 class AnalyzeError(Exception):
@@ -72,12 +84,12 @@ def parse_analysis(content: bytes) -> dict:
 async def analyze(url: str) -> dict:
     """直接抓取并解析（独立调用/测试用；Web 接口请走 Engine.analyze_rss 走缓存）。"""
     headers = {
-        "User-Agent": "anime115-console/1.0",
         "Accept": "application/rss+xml, application/xml, text/xml, */*",
     }
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0), follow_redirects=False) as client:
-            resp, _final = await urlguard.safe_get(client, url, headers=headers)
+        resp, _final = await urlguard.safe_get(
+            _RawGet(net.get_hub().client("mikan")), url, headers=headers
+        )
     except urlguard.UrlNotAllowed as exc:
         raise AnalyzeError(str(exc)) from exc
     except httpx.HTTPError as exc:

@@ -8,6 +8,7 @@
 - 部署模板：`deploy/`（Docker Compose 含 web + collector、环境变量示例、Caddy 反向代理示例）
 - 发布门禁：`tools/ci.ps1` / `tools/ci.sh`（pytest → TypeScript 检查/构建 → Playwright 真实登录回归）
 - 软件包构建：`python tools/build_release.py`（只打包可分发文件，排除测试临时文件、内部工作目录与本地缓存）
+- 运行可靠性：统一出站网络层（固定 UA、分源限流/并发、退避与 `Retry-After`、请求去重、熔断与来源隔离）、SQLite 持久化请求缓存/负缓存/条件请求/过期兜底、图片本地缓存、持久化转存任务账本与失败队列、CK 失效暂停通知，以及内部「运行状态」页面（`/#/status`）
 
 ## 快速开始
 
@@ -38,6 +39,10 @@ curl -sS http://127.0.0.1:7897/healthz
 | `ANIME115_SERVICES_FILE` | 外部服务凭据 JSON（默认 `/data/secrets/services.json`） |
 | `ANIME115_BANGUMI_CLIENT_ID / CLIENT_SECRET / REDIRECT_URI` | Bangumi OAuth 应用凭据，部署时通过环境变量/密钥注入；设置页不再展示或修改 |
 | `ANIME115_RSS_HOSTS` | 追加允许抓取的 RSS 主机名（逗号分隔，默认仅 `mikanani.me`） |
+| `ANIME115_HTTP_UA` | 出站固定 UA，默认 `anime115/<version> (+https://github.com/yywyao/anime-115)` |
+| `ANIME115_NET_<SOURCE>_QPS / _CONCURRENCY / _CACHE_TTL 等` | 分数据源覆盖限流、并发、超时、重试、熔断与缓存策略 |
+| `ANIME115_POSTER_CACHE_MB` | 封面本地缓存上限（MB，默认 512，超出按 LRU 清理） |
+| `ANIME115_TRANSFER_CONCURRENCY` | 115 转存并发数（默认 1） |
 
 ## 测试
 

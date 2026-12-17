@@ -16,6 +16,8 @@ const LOGO: Record<Site, string> = {
 
 /** LOGO 与数字共用同一套高度：LOGO 盒高与数字行高一致，避免一个高一个矮 */
 const MARK_H = 'h-[11px]'
+/** BGM LOGO 顶部有天线；盒高只按天线下方主体计算，天线向上溢出且不撑高评分行 */
+const BGM_MARK_H = 'h-[11px] w-4'
 const NUM_TXT = 'text-[12.5px] leading-none'
 
 function fmt10(v?: number | null) {
@@ -36,6 +38,21 @@ function fmt100(v?: number | null) {
 function Mark({ site }: { site: Site }) {
   const [failed, setFailed] = useState(false)
   if (!failed) {
+    if (site === 'bgm') {
+      return (
+        <span className={`relative inline-flex shrink-0 overflow-visible ${BGM_MARK_H}`} aria-hidden="true">
+          <img
+            src={LOGO.bgm}
+            alt=""
+            draggable={false}
+            loading="lazy"
+            decoding="async"
+            onError={() => setFailed(true)}
+            className="absolute bottom-0 left-0 h-4 w-4 max-w-none object-contain object-left-bottom"
+          />
+        </span>
+      )
+    }
     return (
       <img
         src={LOGO[site]}

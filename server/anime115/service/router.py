@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from .clients import ServiceError
 from . import feedback, maintenance
+from .. import observability
 
 
 def describe(exc: Exception) -> str:
@@ -149,6 +150,10 @@ def build_router(engine) -> APIRouter:
     @router.get("/status")
     async def status() -> dict[str, Any]:
         return await engine.status()
+
+    @router.get("/observability")
+    async def observability_status() -> dict[str, Any]:
+        return await observability.snapshot(engine)
 
     @router.post("/cookie")
     async def save_cookie(body: CookieBody) -> dict[str, Any]:

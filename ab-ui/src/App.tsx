@@ -12,6 +12,7 @@ import SeriesPage from './pages/SeriesPage'
 import LibraryPage from './pages/LibraryPage'
 import MetaPage from './pages/MetaPage'
 import CollectionPage from './pages/CollectionPage'
+import StatusPage from './pages/StatusPage'
 import Sidebar from './components/Sidebar'
 import MobileTabBar from './components/MobileTabBar'
 import CookieBanner from './components/CookieBanner'
@@ -133,6 +134,7 @@ export default function App() {
                 <Route path="/collection" element={<CollectionPage />} />
                 <Route path="/transfers" element={<Navigate to="/tasks" replace />} />
                 <Route path="/series/:id" element={<SeriesPage />} />
+                <Route path="/status" element={<StatusPage />} />
                 <Route path="/settings" element={<SettingsPage />} />
                 <Route path="*" element={<Navigate to="/discover" replace />} />
               </Routes>

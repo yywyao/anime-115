@@ -63,6 +63,11 @@ const Icon = {
       <path d="M16.5 5.5 18 4l1.5 1.5L18 7z" />
     </svg>
   ),
+  status: (
+    <svg viewBox="0 0 24 24" {...s} className="h-[22px] w-[22px]">
+      <path d="M3 12h4l2.2-6 4.2 12L16 12h5" />
+    </svg>
+  ),
   collection: (
     <svg viewBox="0 0 24 24" {...s} className="h-[22px] w-[22px]">
       <path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z" />
@@ -85,6 +90,7 @@ const nav = [
   { to: '/tasks', label: '转存任务', icon: Icon.tasks },
   { to: '/rules', label: '订阅规则', icon: Icon.rules },
   { to: '/collection', label: '收藏', icon: Icon.collection },
+  { to: '/status', label: '运行状态', icon: Icon.status },
   { to: '/settings', label: '设置', icon: Icon.settings },
 ]
 

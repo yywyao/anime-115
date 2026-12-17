@@ -27,7 +27,7 @@ if str(BASE_DIR) not in sys.path:
 from fastapi import Depends, FastAPI, HTTPException, Request  # noqa: E402
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse  # noqa: E402
 
-from anime115 import __version__, auth, logbuf, paths  # noqa: E402
+from anime115 import __version__, auth, logbuf, net, paths  # noqa: E402
 from anime115.bangumi import BangumiError, BangumiService  # noqa: E402
 from anime115.runtime import Ctx, Settings  # noqa: E402
 from anime115.service.bangumi_router import build_bangumi_router  # noqa: E402
@@ -58,6 +58,7 @@ async def lifespan(_app: FastAPI):
     finally:
         await bangumi.stop()
         await engine.stop()
+        await net.close_hub()
 
 
 app = FastAPI(title="anime115", version=__version__, docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)

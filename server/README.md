@@ -1,4 +1,4 @@
-# anime115 服务端（v2.7）
+# anime115 服务端（v2.9）
 
 anime115 门户的自有后端：FastAPI 单进程同时提供 Web 页面、账号系统、REST 接口、Bangumi 集成与后台转存引擎。
 
@@ -18,11 +18,14 @@ server/
     store.py            FileKV（kv.json，0600 原子写）
     auth.py             账号（bcrypt cost 12）+ 会话（token sha256，30 天滑动续期）
     urlguard.py         URL 白名单 / 公网 IP 校验 / 逐跳重定向校验（防 SSRF）
+    net.py              统一出站网络层（固定 UA / 分源限流 / 退避 / 熔断 / 持久化缓存 / 指标）
+    observability.py    运行状态汇总（请求指标 / 缓存 / 任务 / 采集器 / 系统资源）
     rss.py              RSS 解析（复用 urlguard.safe_get 与 naming.season_from_title）
-    bangumi.py          Bangumi OAuth / 收藏 / 评分 / 五状态动作 / 自动追番（2.2）
+    bangumi.py          Bangumi OAuth / 收藏 / 评分 / 五状态动作 / 自动追番
     server.py           FastAPI 应用：/api/v1/auth/*、业务路由、SPA 静态（/docs 等 JSON 404）
     service/
       engine.py         转存 / 改名 / 订阅 / 发现 / 目录缓存 / RSS 解析缓存 / 通知触发
+      jobs.py           SQLite 持久化转存任务账本（幂等键 / 失败队列 / 重启恢复）
       router.py         业务 REST 路由（/api/v1/anime115/*）
       bangumi_router.py Bangumi 业务路由（/api/v1/anime115/bangumi/*）
       clients.py        Pan115 / PanClient（alist、openlist）
@@ -47,11 +50,16 @@ server/
 | `ANIME115_BANGUMI_CLIENT_SECRET` | 无（回退读取 `bangumi.json.oauth.client_secret`） | Bangumi App Secret（部署侧配置，0600 环境文件） |
 | `ANIME115_BANGUMI_REDIRECT_URI` | 无（回退读取 `bangumi.json.oauth.redirect_uri`） | 回调地址，如 `https://<域名>/api/v1/auth/bangumi/callback` |
 | `ANIME115_RSS_HOSTS` | 空（默认仅 `mikanani.me`） | 追加允许抓取的 RSS 主机名（逗号分隔，含子域） |
+| `ANIME115_HTTP_UA` | `anime115/<version> (+https://github.com/yywyao/anime-115)` | 出站请求固定 UA（不做随机轮换） |
+| `ANIME115_NET_<SOURCE>_QPS` 等 | 见 `net.py` 默认策略 | 分源覆盖 QPS / 并发 / 超时 / 重试 / 熔断 / TTL（如 `ANIME115_NET_TMDB_QPS=2`） |
+| `ANIME115_POSTER_CACHE_MB` | `512` | 封面本地缓存容量上限（MB），超出按 LRU 清理 |
+| `ANIME115_TRANSFER_CONCURRENCY` | `1` | 115 转存任务并发数 |
 
 ## 接口前缀
 
 - 主前缀：`/api/v1/anime115/*`（`/api/v1/auth/*` 为账号与 Bangumi OAuth 接口）
 - 发现/放送日历：`GET /api/v1/anime115/discover` 返回 hero / today / season / top / related 及按周一到周日分组的 `week`（7 项，每项 `{weekday, items}`）、`airing_total`；`week` 不要求 `has_res=true`，用于放送日历展示全部在播番剧
+- 运行状态：`GET /api/v1/anime115/observability`（需登录）返回数据源请求指标、缓存命中、429/403/5xx、平均/P95 延迟、熔断、任务队列、CPU/内存/磁盘与最近同步时间；前端入口 `/#/status`
 - 账号：`POST /api/v1/auth/login`、`POST /api/v1/auth/logout`、`GET /api/v1/auth/me`、`POST /api/v1/auth/password`（凭原密码改密，成功后保留当前会话并注销其他设备会话）
 - 兼容别名：`/api/v1/plugins/anime115/*`（同一 router 再挂一次，下个版本移除）
 - 旧书签：`/api/v1/plugins/anime115/web/app/*` → 301 到 `/?<query>`（保留 `#hash`）
@@ -64,7 +72,7 @@ server/
 
 ```bash
 # 构建镜像（Dockerfile 固定基础镜像 digest，pip install --require-hashes）
-docker build -t anime115-web:2.8.0 server
+docker build -t anime115-web:2.9.0 server
 # 启动（使用 deploy/compose.example.yaml 中的 web 服务；实际部署按环境调整路径）
 docker compose -f deploy/compose.example.yaml up -d web
 # 本地验证

@@ -400,30 +400,30 @@ def test_search_external_timeout_falls_back_to_local(monkeypatch, tmp_path):
 
 
 def test_search_bangumi_response_cached(monkeypatch, tmp_path):
+    import httpx
+    from anime115 import net as net_mod
+
     eng = make_engine(tmp_path, monkeypatch)
     calls = []
 
-    class FakeResp:
-        status_code = 200
+    def handler(request):
+        calls.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={"list": [{"id": 10, "name": "葬送的芙莉莲", "name_cn": "葬送的芙莉莲", "rating": {"score": 9.2}}]},
+        )
 
-        def json(self):
-            return {"list": [{"id": 10, "name": "葬送的芙莉莲", "name_cn": "葬送的芙莉莲", "rating": {"score": 9.2}}]}
-
-    class FakeClient:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *a):
-            return False
-
-        async def get(self, url, headers=None):
-            calls.append(url)
-            return FakeResp()
-
-    monkeypatch.setattr(engine_mod.httpx, "AsyncClient", lambda *a, **k: FakeClient())
+    hub = net_mod.AsyncHub(tmp_path / "http.sqlite", transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(engine_mod.net, "get_hub", lambda: hub)
     r1 = asyncio.run(eng._fetch_bangumi_search("芙莉莲", "芙莉莲"))
     r2 = asyncio.run(eng._fetch_bangumi_search("芙莉莲", "芙莉莲"))
     assert len(calls) == 1 and r1 == r2 and r1[0]["bgm"] == 10
+    # 重启场景：新建 AsyncHub 读取同一个持久化缓存仍可命中，不再打上游
+    hub2 = net_mod.AsyncHub(tmp_path / "http.sqlite", transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(engine_mod.net, "get_hub", lambda: hub2)
+    eng._search_api_cache.clear()
+    r3 = asyncio.run(eng._fetch_bangumi_search("芙莉莲", "芙莉莲"))
+    assert len(calls) == 1 and r3[0]["bgm"] == 10
 
 
 class _FakeAlist:

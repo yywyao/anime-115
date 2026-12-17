@@ -25,12 +25,12 @@ from urllib.parse import quote, urlencode
 
 import httpx
 
-from . import paths
+from . import net, paths
 
 AUTHORIZE_URL = "https://bgm.tv/oauth/authorize"
 TOKEN_URL = "https://bgm.tv/oauth/access_token"
 API_BASE = "https://api.bgm.tv"
-USER_AGENT = "anime115/2.2"
+USER_AGENT = net.FIXED_UA
 DEFAULT_REDIRECT_URI = ""
 
 STATE_TTL = 600
@@ -131,6 +131,7 @@ class BangumiService:
         self.path = Path(path) if path else paths.BANGUMI_FILE
         self.log = log or logging.getLogger("anime115.bangumi")
         self._lock = asyncio.Lock()
+        self._refresh_lock = asyncio.Lock()
         self._states: dict[str, dict[str, Any]] = {}
         self._http: httpx.AsyncClient | None = None
         self._task: asyncio.Task | None = None
@@ -192,14 +193,9 @@ class BangumiService:
             return None
         return dict(acc)
 
-    def _client(self) -> httpx.AsyncClient:
-        if self._http is None or self._http.is_closed:
-            self._http = httpx.AsyncClient(
-                timeout=httpx.Timeout(20.0),
-                follow_redirects=True,
-                headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
-            )
-        return self._http
+    def _client(self):
+        # 统一走共享网络层（固定 UA / 分源限流 / 退避 / 熔断 / 连接池）
+        return net.get_hub().client("bangumi")
 
     # ---------------------------------------------------------------- 配置 / 设置
     def configure(self, client_id: str, client_secret: str | None = None, redirect_uri: str | None = None) -> None:
@@ -423,52 +419,83 @@ class BangumiService:
             await self._refresh_token()
         return str((self._data.get("token") or {}).get("access_token") or "")
 
-    async def _refresh_token(self) -> None:
-        tok = self._data["token"]
-        payload = {
-            "grant_type": "refresh_token",
-            "client_id": self._oauth_value("client_id"),
-            "client_secret": self._oauth_value("client_secret"),
-            "refresh_token": str(tok.get("refresh_token") or ""),
-            "redirect_uri": self.redirect_uri(),
-        }
-        try:
-            resp = await self._client().post(TOKEN_URL, data=payload, headers={"Accept": "application/json"})
-        except httpx.HTTPError as exc:
-            raise BangumiError(f"刷新 Bangumi 令牌失败：{type(exc).__name__}") from exc
-        data: Any = None
-        try:
-            data = resp.json()
-        except ValueError:
-            data = None
-        if resp.status_code >= 400 or not isinstance(data, dict) or not data.get("access_token"):
-            tok["needs_reauth"] = True
-            tok["reauth_reason"] = f"刷新令牌失败（HTTP {resp.status_code}）"
+    async def _refresh_token(self, *, force: bool = False) -> None:
+        # 单飞刷新：并发请求只发一次 refresh_token，避免令牌轮换后旧令牌覆盖新令牌
+        async with self._refresh_lock:
+            tok = self._data.get("token") or {}
+            if (
+                not force
+                and tok.get("access_token")
+                and not tok.get("needs_reauth")
+                and float(tok.get("expires_at") or 0) - time.time() >= REFRESH_AHEAD
+            ):
+                return
+            if not tok.get("refresh_token"):
+                tok["needs_reauth"] = True
+                tok["reauth_reason"] = "缺少 refresh_token"
+                self._data["token"] = tok
+                self._flush()
+                raise BangumiError("Bangumi 授权已失效，请重新绑定")
+            payload = {
+                "grant_type": "refresh_token",
+                "client_id": self._oauth_value("client_id"),
+                "client_secret": self._oauth_value("client_secret"),
+                "refresh_token": str(tok.get("refresh_token") or ""),
+                "redirect_uri": self.redirect_uri(),
+            }
+            try:
+                resp = await self._client().post(TOKEN_URL, data=payload, headers={"Accept": "application/json"})
+            except (httpx.HTTPError, OSError) as exc:
+                # 网络/限流失败不应误判为授权失效；保留旧令牌等待下次按需重试
+                raise BangumiError(f"刷新 Bangumi 令牌失败：{type(exc).__name__}") from exc
+            data: Any = None
+            try:
+                data = resp.json()
+            except ValueError:
+                data = None
+            if resp.status_code >= 400 or not isinstance(data, dict) or not data.get("access_token"):
+                if resp.status_code in (400, 401, 403):
+                    tok["needs_reauth"] = True
+                    tok["reauth_reason"] = f"刷新令牌失败（HTTP {resp.status_code}）"
+                    self._data["token"] = tok
+                    self._flush()
+                raise BangumiError("Bangumi 授权已失效，请重新绑定" if resp.status_code in (400, 401, 403)
+                                   else f"刷新 Bangumi 令牌失败（HTTP {resp.status_code}）")
+            self._apply_token(data, previous=tok)
             self._flush()
-            raise BangumiError("Bangumi 授权已失效，请重新绑定")
-        self._apply_token(data, previous=tok)
-        self._flush()
-        self.log.info("Bangumi 令牌已自动续期")
+            self.log.info("Bangumi 令牌已自动续期")
 
     async def _api(self, method: str, path: str, *, json_body: Any = None, params: dict[str, Any] | None = None) -> httpx.Response:
         token = await self._ensure_token()
-        try:
-            resp = await self._client().request(
-                method,
-                API_BASE + path,
-                json=json_body,
-                params=params,
-                headers={"Authorization": "Bearer " + token},
-            )
-        except httpx.HTTPError as exc:
-            raise BangumiError(f"连接 Bangumi 失败：{type(exc).__name__}") from exc
-        if resp.status_code == 401:
-            tok = self._data["token"]
-            tok["needs_reauth"] = True
-            tok["reauth_reason"] = "API 返回 401"
-            self._flush()
-            raise BangumiError("Bangumi 授权已失效，请重新绑定")
-        return resp
+        last_exc: Exception | None = None
+        # 401 时只强制刷新并重试一次
+        for attempt in range(2):
+            try:
+                resp = await self._client().request(
+                    method,
+                    API_BASE + path,
+                    json_body=json_body,
+                    params=params,
+                    headers={"Authorization": "Bearer " + token},
+                )
+            except (httpx.HTTPError, OSError) as exc:
+                last_exc = exc
+                raise BangumiError(f"连接 Bangumi 失败：{type(exc).__name__}") from exc
+            if resp.status_code == 401 and attempt == 0:
+                try:
+                    await self._refresh_token(force=True)
+                    token = str((self._data.get("token") or {}).get("access_token") or "")
+                    continue
+                except BangumiError:
+                    pass
+            if resp.status_code == 401:
+                tok = self._data["token"]
+                tok["needs_reauth"] = True
+                tok["reauth_reason"] = "API 返回 401"
+                self._flush()
+                raise BangumiError("Bangumi 授权已失效，请重新绑定")
+            return resp
+        raise BangumiError(f"连接 Bangumi 失败：{type(last_exc).__name__ if last_exc else '未知错误'}")
 
     @staticmethod
     def _err_text(resp: httpx.Response) -> str:

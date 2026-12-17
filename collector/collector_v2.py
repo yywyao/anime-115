@@ -46,8 +46,9 @@ BGM = "https://api.bgm.tv"
 TMDB = "https://api.themoviedb.org/3/"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import naming  # noqa: E402
+import net as netlib  # noqa: E402
 
-UA = "anime115-collector/3.0"
+UA = "anime115-collector/3.1 (+https://github.com/yywyao/anime-115)"
 BGM_TTL = 24 * 3600
 IMG_LANG = ("", "zh", "ja", "en")
 IMG_CAT = ("poster", "backdrop")
@@ -111,7 +112,30 @@ CREATE TABLE IF NOT EXISTS anilist_media (
   title_romaji TEXT, title_native TEXT, title_english TEXT,
   updated_at INTEGER
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sync_progress (
+  key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER
+) WITHOUT ROWID;
 """
+
+netlib.configure(
+    ua=UA,
+    cache_path=CACHE_DIR / "collector-http.sqlite",
+    snapshot_path=CACHE_DIR / "collector-observability.json",
+)
+
+
+def _mark_progress(key: str, value: str) -> None:
+    try:
+        conn = db_rw()
+        conn.execute(
+            "INSERT INTO sync_progress(key,value,updated_at) VALUES(?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            (key, value, int(time.time())),
+        )
+        conn.commit()
+        conn.close()
+    except (OSError, sqlite3.Error):
+        pass
 
 
 class Limiter:
@@ -128,25 +152,27 @@ class Limiter:
             self.last = time.monotonic()
 
 
-BGM_LIMIT = Limiter(1.0)
+BGM_LIMIT = Limiter(0.0)  # 统一网络层已按上游限流
+
+_HTTP_SOURCE = None
+
+
+def _http_status_error(url: str, resp) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(url, int(resp.status), "HTTP Error", resp.headers, None)
 
 
 def fetch(url: str, headers: dict | None = None, timeout: int = 25) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json", **(headers or {})})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+    resp = netlib.fetch_bytes(url, headers=headers, timeout=timeout)
+    if resp.status >= 400:
+        raise _http_status_error(url, resp)
+    return resp.body
 
 
 def post_json(url: str, payload: dict, headers: dict | None = None, timeout: int = 20):
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=data,
-        method="POST",
-        headers={"User-Agent": UA, "Accept": "application/json", "Content-Type": "application/json", **(headers or {})},
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    resp = netlib.post_json(url, payload, headers=headers, timeout=timeout)
+    if resp.status >= 400:
+        raise _http_status_error(url, resp)
+    return json.loads(resp.body.decode("utf-8"))
 
 
 def tmdb_auth() -> tuple[str, dict]:
@@ -1378,23 +1404,28 @@ def _rss_fetch(mid: int) -> bytes | None:
         meta = json.loads(meta_path.read_text("utf-8"))
     except (OSError, ValueError):
         meta = {}
-    headers = {"User-Agent": UA}
+    headers = {"Accept": "application/rss+xml, application/xml, text/xml, */*"}
     if meta.get("etag"):
         headers["If-None-Match"] = meta["etag"]
     if meta.get("modified"):
         headers["If-Modified-Since"] = meta["modified"]
-    req = urllib.request.Request("https://mikanani.me/RSS/Bangumi?bangumiId=%d" % mid, headers=headers)
+    url = "https://mikanani.me/RSS/Bangumi?bangumiId=%d" % mid
     try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            data = resp.read()
-            etag = resp.headers.get("ETag", "")
-            modified = resp.headers.get("Last-Modified", "")
-    except urllib.error.HTTPError as exc:
-        if exc.code == 304 and xml_path.is_file():
+        resp = netlib.get_client("mikan").request(
+            "GET", url, headers=headers, follow_redirects=True, use_cache=False,
+        )
+        if resp.status == 304 and xml_path.is_file():
             meta["at"] = int(time.time())
             meta_path.write_text(json.dumps(meta), "utf-8")
             return xml_path.read_bytes()
-        return None
+        if resp.status >= 400:
+            if xml_path.is_file():
+                return xml_path.read_bytes()
+            return None
+        data = resp.body
+        hdrs = {k.lower(): v for k, v in resp.headers.items()}
+        etag = hdrs.get("etag", "")
+        modified = hdrs.get("last-modified", "")
     except Exception:  # noqa: BLE001
         if xml_path.is_file():
             return xml_path.read_bytes()
@@ -1601,6 +1632,7 @@ def run(seconds: int, wait_lock: int = 0) -> None:
                 exported.add(bgm)
                 initial += 1
                 ok += 1
+                _mark_progress("initial_last_bgm", str(bgm))
             except Exception as exc:  # noqa: BLE001
                 fail(bgm, exc)
 
@@ -1638,6 +1670,8 @@ def run(seconds: int, wait_lock: int = 0) -> None:
         tmp.write_text(json.dumps(status, ensure_ascii=False), "utf-8")
         os.chmod(tmp, 0o644)
         os.replace(tmp, META_DIR / "collector-status.json")
+        _mark_progress("last_run", str(status["finished_at"]))
+        netlib.write_snapshot()
 
 
 def status() -> None:

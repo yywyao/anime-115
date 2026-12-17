@@ -96,7 +96,7 @@ if [ -d "$WEB_HOST_DIR/app" ]; then
   tar czf "$BACKUP_DIR/web-app.tgz" -C "$WEB_HOST_DIR" app
 fi
 if [ -n "$COLLECTOR_DIR" ] && [ -d "$COLLECTOR_DIR" ]; then
-  (cd "$COLLECTOR_DIR" && tar czf "$BACKUP_DIR/collector.tgz" collector_v2.py naming.py seed 2>/dev/null || true)
+  (cd "$COLLECTOR_DIR" && tar czf "$BACKUP_DIR/collector.tgz" collector_v2.py naming.py net.py seed 2>/dev/null || true)
 fi
 IMAGE_REF="$(docker inspect -f '{{.Config.Image}}' "$CONTAINER" 2>/dev/null || true)"
 if [ -z "$IMAGE_REF" ]; then
@@ -177,7 +177,7 @@ do_rollback() {
   fi
   if [ -f "$BACKUP_DIR/collector.tgz" ] && [ -n "$COLLECTOR_DIR" ]; then
     tar xzf "$BACKUP_DIR/collector.tgz" -C "$COLLECTOR_DIR" || true
-    chown anime-collector:anime-collector "$COLLECTOR_DIR/collector_v2.py" "$COLLECTOR_DIR/naming.py" 2>/dev/null || true
+    chown anime-collector:anime-collector "$COLLECTOR_DIR/collector_v2.py" "$COLLECTOR_DIR/naming.py" "$COLLECTOR_DIR/net.py" 2>/dev/null || true
   fi
   if [ -f "$BACKUP_DIR/compose.bak" ]; then cp -a "$BACKUP_DIR/compose.bak" "$COMPOSE_FILE"; fi
   if [ -n "$IMAGE_REF" ] && docker image inspect "anime115-web:backup-$STAMP" >/dev/null 2>&1; then
@@ -209,11 +209,12 @@ if [ -n "$COLLECTOR_DIR" ] && [ -d "$COLLECTOR_DIR" ]; then
   log "更新 collector 源码到 $COLLECTOR_DIR"
   install -m 0644 "$SRC/collector/collector_v2.py" "$COLLECTOR_DIR/collector_v2.py"
   install -m 0644 "$SRC/collector/naming.py" "$COLLECTOR_DIR/naming.py"
+  install -m 0644 "$SRC/collector/net.py" "$COLLECTOR_DIR/net.py"
   if [ -f "$SRC/collector/seed/mapping.json.gz" ]; then
     mkdir -p "$COLLECTOR_DIR/seed"
     install -m 0644 "$SRC/collector/seed/mapping.json.gz" "$COLLECTOR_DIR/seed/mapping.json.gz"
   fi
-  chown anime-collector:anime-collector "$COLLECTOR_DIR/collector_v2.py" "$COLLECTOR_DIR/naming.py" 2>/dev/null || true
+  chown anime-collector:anime-collector "$COLLECTOR_DIR/collector_v2.py" "$COLLECTOR_DIR/naming.py" "$COLLECTOR_DIR/net.py" 2>/dev/null || true
   chown anime-collector:anime-collector "$COLLECTOR_DIR/seed/mapping.json.gz" 2>/dev/null || true
 fi
 

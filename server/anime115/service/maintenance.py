@@ -12,7 +12,7 @@ from typing import Any
 import httpx
 
 from .. import __version__ as APP_VERSION
-from .. import paths
+from .. import net, paths
 from .clients import ServiceError
 
 UPDATE_DIR = paths.UPDATE_DIR
@@ -62,11 +62,10 @@ def _clean_notes(text: Any) -> str:
 async def _github_json(url: str) -> Any:
     headers = {
         "Accept": "application/vnd.github+json",
-        "User-Agent": "anime115-updater/1.0",
         "X-GitHub-Api-Version": "2022-11-28",
     }
-    async with httpx.AsyncClient(timeout=httpx.Timeout(6.0), follow_redirects=True) as client:
-        resp = await client.get(url, headers=headers)
+    resp = await net.get_hub().get("github", url, headers=headers, cache_ttl=6 * 3600,
+                                   negative_ttl=1800, stale_ttl=7 * 86400)
     if resp.status_code >= 400:
         raise ServiceError(f"GitHub 返回 HTTP {resp.status_code}")
     try:

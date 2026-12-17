@@ -99,6 +99,16 @@ const moreItems = [
       </svg>
     ),
   },
+  {
+    to: '/status',
+    label: '运行状态',
+    desc: '请求、缓存、任务队列与资源',
+    icon: (
+      <svg viewBox="0 0 24 24" {...s} className="h-[20px] w-[20px]">
+        <path d="M3 12h4l2.2-6 4.2 12L16 12h5" />
+      </svg>
+    ),
+  },
 ]
 
 /** 手机端悬浮胶囊 Dock（发现 / 搜索 / RSS / 设置 / 更多）；更多只保留任务、规则与退出 */
@@ -107,7 +117,7 @@ export default function MobileTabBar() {
   const loc = useLocation()
   const nav = useNavigate()
   const { logout } = useAuth()
-  const moreActive = ['/calendar', '/tasks', '/rules', '/collection'].includes(loc.pathname)
+  const moreActive = ['/calendar', '/tasks', '/rules', '/collection', '/status'].includes(loc.pathname)
 
   useEffect(() => {
     setOpen(false)

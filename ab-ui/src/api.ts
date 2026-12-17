@@ -287,6 +287,11 @@ export const api = {
     return request(`${APP}/tasks`)
   },
 
+  /** 内部运行状态：请求指标、缓存、队列与资源占用 */
+  observability(): Promise<any> {
+    return request(`${APP}/observability`)
+  },
+
   /** 失败任务重试：改名失败→重跑改名；失败/取消→用原链接重新提交这一集 */
   retryTask(tid: string): Promise<{ ok: boolean; action?: string; tid?: string; message?: string }> {
     return request(`${APP}/tasks/retry`, {

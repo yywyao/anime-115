@@ -2,7 +2,7 @@
 """构建可对外分发的 anime115 发布包（只含公开代码、构建产物、测试与脱敏模板）。
 
 用法：
-  python tools/build_release.py [--version 2.8.0] [--out dist/release]
+  python tools/build_release.py [--version 2.9.0] [--out dist/release]
 产出：
   <out>/anime115-<version>/...（干净目录）
   <out>/anime115-<version>.tar.gz
@@ -134,7 +134,7 @@ def build(version: str, out: Path) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--version", default="2.8.0")
+    ap.add_argument("--version", default="2.9.0")
     ap.add_argument("--out", default="dist/release")
     args = ap.parse_args()
     build(args.version, (ROOT / args.out) if not Path(args.out).is_absolute() else Path(args.out))

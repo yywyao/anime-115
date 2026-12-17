@@ -1,11 +1,10 @@
 """外部服务客户端：115（直连校验）、alist / openlist（管理 + 云下载）。
 
-全部使用 httpx.AsyncClient，调用方在 FastAPI 的异步上下文里直接 await。
+全部走共享网络层（固定 UA / 分源限流 / 退避 / 熔断 / 连接池），调用方直接 await。
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 from dataclasses import dataclass
@@ -13,8 +12,7 @@ from typing import Any
 
 import httpx
 
-TIMEOUT = httpx.Timeout(30.0, connect=10.0)
-
+from .. import net
 
 class ServiceError(RuntimeError):
     """对外服务调用失败（消息可直接展示给用户）。"""
@@ -61,30 +59,30 @@ class Pan115:
     cookie: str
 
     async def _get(self, url: str) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=True) as client:
-            resp = await client.get(
-                url,
-                headers={
-                    "Cookie": self.cookie,
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
-                    "Accept": "application/json, text/plain, */*",
-                },
-            )
+        client = net.get_hub().client("pan115")
+        resp = await client.get(
+            url,
+            headers={
+                "Cookie": self.cookie,
+                "Accept": "application/json, text/plain, */*",
+            },
+            follow_redirects=True,
+            use_cache=False,
+        )
         try:
             return resp.json()
         except Exception as exc:  # noqa: BLE001
             raise ServiceError(f"115 返回了非 JSON 内容（HTTP {resp.status_code}）") from exc
 
     async def _post(self, url: str, data: dict[str, Any]) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=True) as client:
-            resp = await client.post(
-                url,
-                data=data,
-                headers={
-                    "Cookie": self.cookie,
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
-                },
-            )
+        client = net.get_hub().client("pan115")
+        resp = await client.post(
+            url,
+            data=data,
+            headers={"Cookie": self.cookie},
+            follow_redirects=True,
+            use_cache=False,
+        )
         try:
             return resp.json()
         except Exception as exc:  # noqa: BLE001
@@ -181,29 +179,21 @@ class PanClient:
     async def _request(
         self, method: str, path: str, *, json_body: Any = None, params: dict | None = None
     ) -> Any:
-        headers = {"User-Agent": "anime115-console/1.0"}
+        headers: dict[str, str] = {}
         if self._token:
             headers["Authorization"] = self._token
-        resp = None
-        last_error: Exception | None = None
-        # 到 115 的链路偶尔会 TLS 超时，重试两次再报错
-        for attempt in range(3):
-            try:
-                async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=True) as client:
-                    resp = await client.request(
-                        method,
-                        self.base_url + path,
-                        json=json_body,
-                        params=params,
-                        headers=headers,
-                    )
-                break
-            except (httpx.TransportError, httpx.TimeoutException) as exc:
-                last_error = exc
-                if attempt < 2:
-                    await asyncio.sleep(1.5 * (attempt + 1))
-        if resp is None:
-            raise ServiceError(f"{self.label}: 连接超时（已重试 3 次）{last_error}") from last_error
+        try:
+            resp = await net.get_hub().client("panel").request(
+                method,
+                self.base_url + path,
+                json_body=json_body,
+                params=params,
+                headers=headers,
+                follow_redirects=True,
+                use_cache=False,
+            )
+        except (httpx.HTTPError, OSError) as exc:
+            raise ServiceError(f"{self.label}: 连接失败（已由网络层重试）{type(exc).__name__}") from exc
         if resp.status_code == 404:
             raise ServiceError(f"{self.label} 接口不存在：{path}")
         try:
