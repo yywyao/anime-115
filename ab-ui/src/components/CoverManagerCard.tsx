@@ -253,7 +253,7 @@ export default function CoverManagerCard() {
                     return (
                       <div key={l.key} className="flex flex-wrap items-center gap-2">
                         <span className="w-14 shrink-0 text-[11px] text-fg-4">{l.label}</span>
-                        {arr.slice(0, 3).map((x: any, i: number) => {
+                        {arr.slice(0, 10).map((x: any, i: number) => {
                           const active = cand.override?.[cat] === x.path
                           const src = artSrc(x.path, cat === 'poster' ? 185 : 300)
                           return (

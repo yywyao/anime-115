@@ -2285,7 +2285,7 @@ class Engine:
                     p = x.get("path") if isinstance(x, dict) else x
                     if isinstance(p, str) and p and p not in paths:
                         paths.append(p)
-                    if len(paths) >= 3:
+                    if len(paths) >= 10:
                         break
                 if paths:
                     out[str(lang or "")] = paths
@@ -2297,7 +2297,7 @@ class Engine:
                 lang = str(x.get("lang") or "")
                 bucket = out.setdefault(lang, [])
                 p = str(x["path"])
-                if len(bucket) < 3 and p not in bucket:
+                if len(bucket) < 10 and p not in bucket:
                     bucket.append(p)
         lang_map = item.get(cat + "_langs")
         if isinstance(lang_map, dict):
@@ -2306,7 +2306,7 @@ class Engine:
                     bucket = out.setdefault(str(lang or ""), [])
                     if p not in bucket:
                         bucket.insert(0, p)
-                        del bucket[3:]
+                        del bucket[10:]
         if not out and isinstance(item.get(cat), str) and str(item[cat]).startswith("/"):
             out[""] = [str(item[cat])]
         return out
@@ -2426,10 +2426,10 @@ class Engine:
                         elif isinstance(x, str) and x:
                             items.append({"path": x, "w": 0, "h": 0, "vote": 0, "votes": 0})
                     if items:
-                        result[str(lang or "")] = items[:3]
+                        result[str(lang or "")] = items[:10]
             if not result:
                 for lang, paths in self._candidate_map(it, cat, images).items():
-                    result[lang] = [{"path": p, "w": 0, "h": 0, "vote": 0, "votes": 0} for p in paths[:3]]
+                    result[lang] = [{"path": p, "w": 0, "h": 0, "vote": 0, "votes": 0} for p in paths[:10]]
             choices[cat] = result
         cover = self.cover_prefs()
         return {

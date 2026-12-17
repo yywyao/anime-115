@@ -60,7 +60,7 @@ systemctl enable --now anime115-update-helper.path anime115-update-auto.timer
 - 手动触发更新：设置页点击「立即更新」，Web 写入 `state/update/request.json`，`anime115-update-helper.path` 立即拉起助手；脚本下载 GitHub Release 发布包，备份 app/web/collector/compose/旧镜像，构建并启动，校验 `/healthz` 版本，失败自动回滚。
 - 回退：设置页点击「回退上一版本」，助手执行 `rollback.sh` 恢复最近一次更新备份并重启 Web。
 - 自动更新：设置页开启开关后写入 `state/update/prefs.json`；每日 `anime115-update-auto.timer` 触发 `update-helper.sh --auto`，仅当 GitHub 最新版本高于当前版本时更新，失败自动回滚。默认关闭。
-- 备份默认保留最近 5 份于 `ANIME115_BACKUP_DIR`。`deploy/update.sh` 也可通过环境变量 `ANIME115_RELEASE_FILE=/path/to/anime115-4.0.0.tar.gz` 使用本地发布包。
+- 备份默认保留最近 5 份于 `ANIME115_BACKUP_DIR`。`deploy/update.sh` 也可通过环境变量 `ANIME115_RELEASE_FILE=/path/to/anime115-4.0.1.tar.gz` 使用本地发布包。
 - 需要宿主机安装 `docker`、`python3`、`curl`、`tar`。
 
 `bangumi.json`、`kv.json`、`users.json`、`sessions.json`、`services.json` 含敏感凭据，请保持 0600 且不要提交到代码仓库或公开分享。

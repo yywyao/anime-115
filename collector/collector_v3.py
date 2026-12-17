@@ -999,7 +999,7 @@ def export_one(db: sqlite3.Connection, bgm: int, *, fetch_summary: bool | None =
         ):
             lang = x.get("lang") or ""
             bucket = cover_choices[cat].setdefault(lang, [])
-            if len(bucket) < 3:
+            if len(bucket) < 10:
                 bucket.append({k: x.get(k) for k in ("path", "w", "h", "vote", "votes", "scope")})
     amedia = _anilist_media_row(db, bgm)
     suffix, headers = tmdb_auth()
@@ -1536,7 +1536,7 @@ def export_index(db: sqlite3.Connection) -> None:
                     ).fetchall()
                 except sqlite3.OperationalError:
                     rows = []
-                # 每种语言按方向/票数/尺寸精选前 3 张作为候选；默认第 1 张
+                # 每种语言按方向/票数/尺寸精选前 10 张作为候选；默认第 1 张
                 for row in sorted(rows, key=lambda r: _art_key(cat, r)):
                     lang = row[0] or ""
                     path = row[1]
@@ -1545,7 +1545,7 @@ def export_index(db: sqlite3.Connection) -> None:
                     if lang not in lang_maps[cat]:
                         lang_maps[cat][lang] = path
                     bucket = lang_choices[cat].setdefault(lang, [])
-                    if len(bucket) < 3 and path not in bucket:
+                    if len(bucket) < 10 and path not in bucket:
                         bucket.append(path)
         simg = subject.get("images") or {}
         bgm_cover = simg.get("large") or simg.get("medium") or simg.get("common") or None

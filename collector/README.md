@@ -4,7 +4,7 @@
 
 ## 图片精选规则
 
-- 每个语言桶独立精选，互不跨语言覆盖；最终导出 `poster_langs` / `backdrop_langs` 与 `poster_choices` / `backdrop_choices`（每语言前 3 张候选），详情 JSON 含完整 `cover_choices` 与全部候选 `images`：
+- 每个语言桶独立精选，互不跨语言覆盖；最终导出 `poster_langs` / `backdrop_langs` 与 `poster_choices` / `backdrop_choices`（每语言前 10 张候选），详情 JSON 含完整 `cover_choices` 与全部候选 `images`：
   1. 方向/宽高比：竖图优先 portrait，横图优先 landscape；
   2. TMDB 票数 `vote_count` 降序；
   3. 分辨率面积 `width*height` 降序；

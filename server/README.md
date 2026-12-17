@@ -72,7 +72,7 @@ server/
 
 ```bash
 # 构建镜像（Dockerfile 固定基础镜像 digest，pip install --require-hashes）
-docker build -t anime115-web:4.0.0 server
+docker build -t anime115-web:4.0.1 server
 # 启动（使用 deploy/compose.example.yaml 中的 web 服务；实际部署按环境调整路径）
 docker compose -f deploy/compose.example.yaml up -d web
 # 本地验证
