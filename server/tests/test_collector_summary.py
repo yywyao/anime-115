@@ -9,7 +9,7 @@ def _load_collector(tmp_path, monkeypatch):
     monkeypatch.setenv("ANIME115_COLLECTOR_DIR", str(tmp_path / "collector"))
     monkeypatch.setenv("ANIME115_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("ANIME115_COLLECTOR_DB", str(tmp_path / "collector" / "index.sqlite"))
-    path = Path(__file__).resolve().parents[2] / "collector" / "collector_v2.py"
+    path = Path(__file__).resolve().parents[2] / "collector" / "collector_v3.py"
     spec = importlib.util.spec_from_file_location("collector_v2_p38", path)
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
@@ -41,6 +41,30 @@ def test_collector_summary_zh_prefers_tmdb_and_skips_non_chinese(tmp_path, monke
     assert (text2, source2) == ("这是 Bangumi 自带的中文简介", "bangumi")
     text3, source3 = mod.resolve_summary_zh(db, {"summary": "日本語のあらすじです"}, [{"kind": "tv", "id": 101}], "", {})
     assert (text3, source3) == ("", "original")
+
+
+def test_collector_v3_ranks_each_language_by_votes_then_size(tmp_path, monkeypatch):
+    mod = _load_collector(tmp_path, monkeypatch)
+    rows = [
+        ("", "/low-votes.jpg", 600, 900, 9.5, 1),
+        ("", "/high-votes.jpg", 1000, 1500, 5.5, 99),
+    ]
+    assert sorted(rows, key=lambda r: mod._art_key("poster", r))[0][1] == "/high-votes.jpg"
+    same_votes = [
+        ("en", "/small.jpg", 300, 450, 8.0, 10),
+        ("en", "/large.jpg", 1000, 1500, 7.0, 10),
+    ]
+    assert sorted(same_votes, key=lambda r: mod._art_key("poster", r))[0][1] == "/large.jpg"
+    wrong_orientation = [
+        ("ja", "/wide-poster.jpg", 1600, 900, 9.9, 500),
+        ("ja", "/portrait-poster.jpg", 600, 900, 7.0, 2),
+    ]
+    assert sorted(wrong_orientation, key=lambda r: mod._art_key("poster", r))[0][1] == "/portrait-poster.jpg"
+    backdrop_rows = [
+        ("zh", "/bd-small.jpg", 1280, 720, 8.0, 5),
+        ("zh", "/bd-large.jpg", 1920, 1080, 8.0, 5),
+    ]
+    assert sorted(backdrop_rows, key=lambda r: mod._art_key("backdrop", r))[0][1] == "/bd-large.jpg"
 
 
 def test_collector_export_index_picks_best_per_language_and_zh_summary(tmp_path, monkeypatch):

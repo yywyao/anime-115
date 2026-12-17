@@ -1,16 +1,8 @@
 #!/usr/bin/env python3
-"""anime115 元数据采集器（v2）
+"""anime115 元数据采集器（v3）
 
-只做三件事，全部按 scope 收敛：
-1. 从 effective_* 视图读映射（只读），拿到 bgm -> TMDB / Mikan 路径
-2. 调 Bangumi API 取 subject / characters / persons / relations
-3. 有 TMDB key 时取 zh/ja/en/无字 的 poster 与 backdrop
-
-结果落到 index.sqlite 的 meta/paths 表，并导出 JSON 给面板读：
-  /data/state/meta/<bgm>.json
-  /data/state/meta/index.json
-
-不生成转存任务、不碰 rss/jobs、不写 base 映射表。
+按 scope 采集 Bangumi 元数据、TMDB 四语言封面（票数/尺寸精选）、AniList 评分、蜜柑 RSS 与 releases 索引；
+支持从旧采集库无损导入已有路径与图片，并支持独立 staging 目录重建后再切换。
 """
 from __future__ import annotations
 
@@ -20,6 +12,7 @@ import html as html_lib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import sys
 import threading
@@ -33,13 +26,15 @@ from xml.etree import ElementTree as ET
 _COLLECTOR_DIR = Path(os.environ.get("ANIME115_COLLECTOR_DIR", "/data/collector"))
 DB = Path(os.environ.get("ANIME115_COLLECTOR_DB", str(_COLLECTOR_DIR / "index.sqlite")))
 STATE = Path(os.environ.get("ANIME115_STATE_DIR", "/data/state"))
-META_DIR = STATE / "meta"
+META_DIR = Path(os.environ.get("ANIME115_META_DIR", str(STATE / "meta")))
 SCOPE_FILE = STATE / "scope.json"
 KEY_FILE = Path(os.environ.get("TMDB_KEY_FILE", str(STATE / "tmdb")))
 RELEASES_DIR = STATE / "releases"
 RSS_DIR = STATE / "rss"
 CACHE_DIR = STATE / "cache"
-LOCK = Path(os.environ.get("ANIME115_COLLECTOR_LOCK", str(_COLLECTOR_DIR / "lock-v2")))
+LOCK = Path(os.environ.get("ANIME115_COLLECTOR_LOCK", str(_COLLECTOR_DIR / "lock-v3")))
+LEGACY_DB = Path(os.environ["ANIME115_LEGACY_DB"]) if os.environ.get("ANIME115_LEGACY_DB") else None
+LEGACY_META_DIR = Path(os.environ["ANIME115_LEGACY_META_DIR"]) if os.environ.get("ANIME115_LEGACY_META_DIR") else None
 SEED_FILE = Path(os.environ.get("ANIME115_MAPPING_SEED", str(Path(__file__).resolve().parent / "seed" / "mapping.json.gz")))
 
 BGM = "https://api.bgm.tv"
@@ -48,7 +43,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import naming  # noqa: E402
 import net as netlib  # noqa: E402
 
-UA = "anime115-collector/3.1 (+https://github.com/yywyao/anime-115)"
+UA = "anime115-collector/4.0 (+https://github.com/yywyao/anime-115)"
 BGM_TTL = 24 * 3600
 IMG_LANG = ("", "zh", "ja", "en")
 IMG_CAT = ("poster", "backdrop")
@@ -124,6 +119,9 @@ CREATE TABLE IF NOT EXISTS summary_checks (
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS summary_cache (
   bgm INTEGER PRIMARY KEY, summary_zh TEXT, source TEXT, updated_at INTEGER
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS art_checks (
+  bgm INTEGER PRIMARY KEY, checked_at INTEGER
 ) WITHOUT ROWID;
 """
 
@@ -416,15 +414,21 @@ def _ensure_path_vote_columns(db: sqlite3.Connection) -> None:
 
 
 def _art_key(cat: str, r) -> tuple:
-    """排序：无语言 > zh > ja > 其他；竖图/横图方向正确优先；票数、尺寸大优先。"""
+    """同一语言内按：方向/宽高比 → 票数 → 尺寸面积 → 平均分 → 路径 排序（越小越优）。"""
     lang = r[0] or ""
+    path = str(r[1] or "")
     w = int(r[2] or 0)
     h = int(r[3] or 0)
     vote = float(r[4] or 0) if len(r) > 4 else 0.0
     votes = int(r[5] or 0) if len(r) > 5 else 0
-    lp = 0 if lang == "" else (1 if lang == "zh" else (2 if lang == "ja" else 3))
-    orient = 0 if ((cat == "poster" and h >= w) or (cat == "backdrop" and w > h)) else 1
-    return (lp, orient, -vote, -votes, -(w * h))
+    lp = 0 if lang == "" else (1 if lang == "zh" else (2 if lang == "ja" else (3 if lang == "en" else 4)))
+    if cat == "poster":
+        orient = 0 if (w > 0 and h > 0 and h > w and h / w >= 1.15) else 1
+    elif cat == "backdrop":
+        orient = 0 if (w > 0 and h > 0 and w > h and w / h >= 1.4) else 1
+    else:
+        orient = 0 if w > 0 and h > 0 else 1
+    return (lp, orient, -votes, -(w * h), -vote, path)
 
 
 def _tmdb_images_url(t: dict, suffix: str) -> str:
@@ -473,9 +477,15 @@ def tmdb_images(db: sqlite3.Connection, bgm: int, targets: list[dict], suffix: s
         season_tv = t["kind"] == "tv" and t.get("season") is not None and int(t["season"]) >= 1
         keep: list[tuple] = []
 
-        def wipe() -> None:
+        def merge(wipe_scope: bool = False) -> None:
             with db:
-                db.execute("DELETE FROM paths WHERE scope=? AND category IN ('poster','backdrop','logo')", (scope,))
+                if wipe_scope:
+                    db.execute("DELETE FROM paths WHERE scope=? AND category IN ('poster','backdrop','logo')", (scope,))
+                if keep:
+                    db.executemany(
+                        "INSERT OR REPLACE INTO paths(scope,category,lang,path,w,h,vote,votes) VALUES(?,?,?,?,?,?,?,?)",
+                        keep,
+                    )
 
         if season_tv:
             try:
@@ -483,7 +493,7 @@ def tmdb_images(db: sqlite3.Connection, bgm: int, targets: list[dict], suffix: s
             except Exception as exc:  # noqa: BLE001
                 print("art %s %s failed: %s" % (t["kind"], t["id"], type(exc).__name__), flush=True)
                 if isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
-                    wipe()
+                    merge(wipe_scope=True)
                 continue
             _collect_tmdb_imgs(obj, ("poster",), scope, keep)
             try:
@@ -499,13 +509,8 @@ def tmdb_images(db: sqlite3.Connection, bgm: int, targets: list[dict], suffix: s
                 continue
             _collect_tmdb_imgs(obj, IMG_CAT + ("logo",), scope, keep)
 
-        wipe()
-        if keep:
-            with db:
-                db.executemany(
-                    "INSERT OR REPLACE INTO paths(scope,category,lang,path,w,h,vote,votes) VALUES(?,?,?,?,?,?,?,?)",
-                    keep,
-                )
+        # 仅成功请求才合并写入；缺失语言保留导入的旧路径，不清空既有图片
+        merge()
         rows.append({"kind": t["kind"], "id": t["id"], "season": t["season"], "images": len(keep)})
         time.sleep(0.12)
     return rows
@@ -949,7 +954,10 @@ def genres_for(db: sqlite3.Connection, subject: dict, targets: list[dict]) -> li
     return out
 
 
-def export_one(db: sqlite3.Connection, bgm: int) -> None:
+_ALLOW_SUMMARY_FETCH = True
+
+
+def export_one(db: sqlite3.Connection, bgm: int, *, fetch_summary: bool | None = None) -> None:
     META_DIR.mkdir(parents=True, exist_ok=True)
     subject = load_meta_payload(db, bgm, "subject") or {}
     chars = load_meta_payload(db, bgm, "characters") or []
@@ -973,14 +981,20 @@ def export_one(db: sqlite3.Connection, bgm: int) -> None:
             rows = sorted([r for r in rows if r[1]], key=lambda r: _art_key(cat, r))
             if rows:
                 images.setdefault(cat, []).extend(
-                    [{"lang": r[0], "path": r[1], "w": r[2], "h": r[3], "scope": scope} for r in rows]
+                    [
+                        {"lang": r[0] or "", "path": r[1], "w": int(r[2] or 0), "h": int(r[3] or 0),
+                         "vote": float(r[4] or 0), "votes": int(r[5] or 0), "scope": scope}
+                        for r in rows
+                    ]
                 )
     logos = _pick_logos(db, targets)
     if logos:
         images["logo"] = logos
     amedia = _anilist_media_row(db, bgm)
     suffix, headers = tmdb_auth()
-    summary_zh, summary_source = resolve_summary_zh(db, subject, targets, suffix, headers)
+    if fetch_summary is None:
+        fetch_summary = _ALLOW_SUMMARY_FETCH
+    summary_zh, summary_source = resolve_summary_zh(db, subject, targets, suffix, headers, fetch=fetch_summary)
     try:
         with db:
             db.execute(
@@ -1076,12 +1090,13 @@ def tmdb_overview_zh(db: sqlite3.Connection, targets: list[dict], suffix: str, h
     return ""
 
 
-def resolve_summary_zh(db: sqlite3.Connection, subject: dict, targets: list[dict], suffix: str, headers: dict) -> tuple[str, str]:
+def resolve_summary_zh(db: sqlite3.Connection, subject: dict, targets: list[dict], suffix: str, headers: dict,
+                       *, fetch: bool = True) -> tuple[str, str]:
     """返回 (中文简介, 来源)；没有中文来源时中文简介为空字符串，由前端回退原文。"""
     raw = _norm_summary(subject.get("summary") or "")
     if _looks_chinese(raw):
         return raw, "bangumi"
-    zh = tmdb_overview_zh(db, targets, suffix, headers)
+    zh = tmdb_overview_zh(db, targets, suffix if fetch else "", headers if fetch else {})
     if zh:
         return zh, "tmdb"
     return "", "original"
@@ -1159,6 +1174,36 @@ def backfill_summaries(db: sqlite3.Connection, suffix: str, headers: dict, *, li
         except (OSError, ValueError, sqlite3.Error):
             continue
     return changed
+
+
+def art_backfill(db: sqlite3.Connection, suffix: str, headers: dict, *, limit: int = 20,
+                 deadline: float | None = None) -> int:
+    """有 TMDB Key 时按 scope 分批刷新图片（合并写入，缺少语言保留旧路径）；无 Key 直接跳过。"""
+    if not (suffix or headers):
+        return 0
+    now = int(time.time())
+    processed = 0
+    try:
+        ids = [int(r[0]) for r in db.execute("SELECT bgm FROM scope ORDER BY bgm").fetchall()]
+    except sqlite3.OperationalError:
+        return 0
+    for bgm in ids:
+        if processed >= limit or (deadline is not None and time.monotonic() > deadline):
+            break
+        try:
+            row = db.execute("SELECT checked_at FROM art_checks WHERE bgm=?", (bgm,)).fetchone()
+            if row and now - int(row[0] or 0) < IMG_TTL_AIRING:
+                continue
+            targets = tmdb_targets(db, bgm)
+            if targets:
+                tmdb_images(db, bgm, targets, suffix, headers)
+                export_one(db, bgm, fetch_summary=False)
+            with db:
+                db.execute("INSERT OR REPLACE INTO art_checks(bgm,checked_at) VALUES(?,?)", (bgm, now))
+            processed += 1
+        except Exception as exc:  # noqa: BLE001
+            print("art backfill %s failed: %s" % (bgm, type(exc).__name__), flush=True)
+    return processed
 
 
 def _pick_art(db: sqlite3.Connection, targets: list[dict]) -> tuple[str | None, str | None, str | None, str | None]:
@@ -1405,6 +1450,79 @@ def bootstrap_mapping(db: sqlite3.Connection) -> None:
         print("mapping seed imported: mikan %d, subjects %d" % (len(mikan), len(subjects)), flush=True)
     except Exception as exc:  # noqa: BLE001
         print("mapping seed import failed: %s" % type(exc).__name__, flush=True)
+
+
+LEGACY_TABLES = (
+    "mikan", "subjects", "map_locks", "library", "ratings", "airing", "paths",
+    "anilist_media", "tmdb_genres", "bgm_meta", "tmdb_overview", "summary_checks",
+    "summary_cache", "watch", "mikan_bgm",
+)
+
+
+def ensure_legacy_import(db: sqlite3.Connection) -> int:
+    """把旧采集库的映射、元数据、图片候选、简介缓存与旧 meta 文件无损导入 v3（幂等）。"""
+    if not LEGACY_DB or not LEGACY_DB.is_file():
+        return 0
+    marker = None
+    try:
+        row = db.execute("SELECT value FROM sync_progress WHERE key='legacy_imported'").fetchone()
+        marker = row[0] if row else None
+    except sqlite3.OperationalError:
+        marker = None
+    if marker == str(LEGACY_DB):
+        return 0
+    if LEGACY_META_DIR and LEGACY_META_DIR.is_dir():
+        META_DIR.mkdir(parents=True, exist_ok=True)
+        for src in LEGACY_META_DIR.glob("*.json"):
+            dst = META_DIR / src.name
+            if not dst.exists():
+                try:
+                    shutil.copy2(src, dst)
+                except OSError:
+                    pass
+    copied: dict[str, int] = {}
+    try:
+        lc = sqlite3.connect("file:%s?mode=ro" % LEGACY_DB, uri=True, timeout=30)
+    except sqlite3.OperationalError:
+        return 0
+    try:
+        for table in LEGACY_TABLES:
+            try:
+                lcols = [r[1] for r in lc.execute("PRAGMA table_info(%s)" % table).fetchall()]
+                ncols = [r[1] for r in db.execute("PRAGMA table_info(%s)" % table).fetchall()]
+            except sqlite3.OperationalError:
+                continue
+            cols = [c for c in ncols if c in lcols]
+            if not cols:
+                continue
+            try:
+                n = 0
+                cur = lc.execute("SELECT %s FROM %s" % (",".join(cols), table))
+                sql = "INSERT OR REPLACE INTO %s(%s) VALUES(%s)" % (
+                    table, ",".join(cols), ",".join("?" for _ in cols)
+                )
+                with db:
+                    while True:
+                        chunk = cur.fetchmany(1000)
+                        if not chunk:
+                            break
+                        db.executemany(sql, chunk)
+                        n += len(chunk)
+                copied[table] = n
+            except sqlite3.OperationalError:
+                continue
+    finally:
+        lc.close()
+    # 复制旧库可能缺少的视图定义（bootstrap_mapping 已建立）
+    bootstrap_mapping(db)
+    with db:
+        db.execute(
+            "INSERT OR REPLACE INTO sync_progress(key,value,updated_at) VALUES('legacy_imported',?,?)",
+            (str(LEGACY_DB), int(time.time())),
+        )
+    print("legacy imported: %s" % json.dumps({"meta_files": copied.get("bgm_meta", 0), "paths": copied.get("paths", 0),
+                                              "summary_cache": copied.get("summary_cache", 0)}), flush=True)
+    return 1
 
 
 def _norm_title(v: str) -> str:
@@ -1697,6 +1815,89 @@ def export_releases(db: sqlite3.Connection, bgm: int, title: str, ttl: int = 180
     return {"wrote": True, "newest": newest, "groups": len(groups)}
 
 
+def rebuild(db: sqlite3.Connection, suffix: str, headers: dict, *, limit: int = 0, summaries: int = 0,
+            deadline: float | None = None, force: bool = False) -> dict:
+    """导入旧数据后，对 scope 全量重导出（不删除旧路径/旧 meta），支持断点续跑。"""
+    global _ALLOW_SUMMARY_FETCH
+    t0 = int(time.time())
+    ensure_legacy_import(db)
+    load_scope(db)
+    ids = [int(r[0]) for r in db.execute("SELECT bgm FROM scope ORDER BY bgm").fetchall()]
+    old_fetch = _ALLOW_SUMMARY_FETCH
+    _ALLOW_SUMMARY_FETCH = False
+    ok = errors = processed = 0
+    try:
+        for bgm in ids:
+            if limit and processed >= limit:
+                break
+            if deadline is not None and time.monotonic() > deadline:
+                break
+            key = "rebuild:%d" % bgm
+            if not force:
+                try:
+                    if db.execute("SELECT 1 FROM sync_progress WHERE key=?", (key,)).fetchone():
+                        continue
+                except sqlite3.OperationalError:
+                    pass
+            try:
+                subject = load_meta_payload(db, bgm, "subject")
+                if subject:
+                    export_one(db, bgm, fetch_summary=False)
+                else:
+                    initial_collect(db, bgm, suffix, headers)
+                with db:
+                    db.execute("INSERT OR REPLACE INTO sync_progress(key,value,updated_at) VALUES(?,?,?)",
+                               (key, str(int(time.time())), int(time.time())))
+                ok += 1
+                processed += 1
+                if processed % 200 == 0:
+                    print("rebuild %d/%d" % (processed, len(ids)), flush=True)
+            except Exception as exc:  # noqa: BLE001
+                errors += 1
+                print("rebuild %s failed: %s" % (bgm, type(exc).__name__), flush=True)
+    finally:
+        _ALLOW_SUMMARY_FETCH = old_fetch
+    if summaries > 0:
+        try:
+            changed = backfill_summaries(db, suffix, headers, limit=summaries, deadline=deadline)
+            if changed:
+                print("summary backfill %d" % changed, flush=True)
+        except Exception as exc:  # noqa: BLE001
+            errors += 1
+            print("summary backfill failed: %s" % type(exc).__name__, flush=True)
+    export_index(db)
+    try:
+        build_group_rank(db)
+    except Exception:  # noqa: BLE001
+        pass
+    meta_files = len([p for p in META_DIR.glob("*.json") if p.name not in ("index.json", "collector-status.json")]) if META_DIR.exists() else 0
+    status = {
+        "last_run": t0,
+        "finished_at": int(time.time()),
+        "ok": ok,
+        "errors": errors,
+        "scope": len(ids),
+        "exported": meta_files,
+        "initial": 0,
+        "polled": 0,
+        "refreshed": 0,
+        "meta_files": meta_files,
+        "rebuilt": processed,
+        "mode": "rebuild",
+        "tmdb": bool(suffix or headers),
+        "tmdb_key": bool(suffix or headers),
+        "legacy_paths_preserved": bool(
+            LEGACY_DB or db.execute("SELECT 1 FROM sync_progress WHERE key='legacy_imported'").fetchone()
+        ),
+    }
+    META_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = META_DIR / ".collector-status.tmp"
+    tmp.write_text(json.dumps(status, ensure_ascii=False), "utf-8")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, META_DIR / "collector-status.json")
+    return status
+
+
 def run(seconds: int, wait_lock: int = 0) -> None:
     with LOCK.open("a") as lock:
         import fcntl
@@ -1708,11 +1909,12 @@ def run(seconds: int, wait_lock: int = 0) -> None:
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    print("collector v2 already running")
+                    print("collector v3 already running")
                     return
                 time.sleep(2)
         db = db_rw()
         bootstrap_mapping(db)
+        ensure_legacy_import(db)
         t0 = time.monotonic()
         now = int(time.time())
         refresh_calendar(db, now)
@@ -1817,6 +2019,12 @@ def run(seconds: int, wait_lock: int = 0) -> None:
                 fail(bgm, exc)
 
         try:
+            art_done = art_backfill(db, suffix, headers, limit=20, deadline=stop)
+            if art_done:
+                print("art backfill %d" % art_done, flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print("art backfill failed: %s" % type(exc).__name__, flush=True)
+        try:
             changed_summaries = backfill_summaries(db, suffix, headers, limit=60, deadline=stop)
             if changed_summaries:
                 print("summary backfill %d" % changed_summaries, flush=True)
@@ -1848,6 +2056,10 @@ def run(seconds: int, wait_lock: int = 0) -> None:
             "refreshed": refreshed,
             "meta_files": len([p for p in META_DIR.glob("*.json") if p.name not in ("index.json", "collector-status.json")]) if META_DIR.exists() else 0,
             "tmdb": bool(suffix or headers),
+            "tmdb_key": bool(suffix or headers),
+            "legacy_paths_preserved": bool(
+                LEGACY_DB or db.execute("SELECT 1 FROM sync_progress WHERE key='legacy_imported'").fetchone()
+            ),
             "mapped_mikan": mapped_mikan,
             "mapped_anilist": mapped_anilist,
             "unmapped": max(0, len(ids) - mapped_mikan),
@@ -1881,11 +2093,13 @@ def status() -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["run", "once", "status", "export", "reindex", "reart", "ratings", "seed", "calendar", "logos", "grouprank"])
+    ap.add_argument("cmd", choices=["run", "once", "status", "export", "reindex", "reart", "ratings", "seed", "calendar", "logos", "grouprank", "rebuild"])
     ap.add_argument("--seconds", type=int, default=300)
     ap.add_argument("--wait-lock", type=int, default=0)
     ap.add_argument("--bgm", type=int)
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--summaries", type=int, default=0)
     args = ap.parse_args()
     if args.cmd == "status":
         status()
@@ -1971,8 +2185,18 @@ def main() -> None:
         export_index(db)
         print("ratings done", n, "of", len(exported))
         return
+    if args.cmd == "rebuild":
+        db = db_rw()
+        bootstrap_mapping(db)
+        suffix, headers = tmdb_auth()
+        out = rebuild(db, suffix, headers, limit=args.limit, summaries=args.summaries,
+                      deadline=None, force=bool(args.force))
+        print(json.dumps(out, ensure_ascii=False))
+        return
     if args.cmd == "reindex":
         db = db_rw()
+        bootstrap_mapping(db)
+        ensure_legacy_import(db)
         load_scope(db)
         export_index(db)
         print("reindex done")
@@ -2001,5 +2225,5 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as exc:  # noqa: BLE001
-        print("collector v2 failed: %s" % type(exc).__name__, file=sys.stderr)
+        print("collector v3 failed: %s" % type(exc).__name__, file=sys.stderr)
         raise

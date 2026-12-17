@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.0.0 - 2026-12-17
+
+### 新增
+- 全新采集器 `collector/collector_v3.py` 取代 `collector_v2.py`：完整保留四语言（`zh`/`ja`/`en`/无语言）poster 与 backdrop；每个语言桶内按方向/宽高比 → TMDB 票数 → 尺寸面积 → 平均分 → 路径精选最佳图，并保留全部候选用于前端回退。
+- 采集器支持旧库无损导入（映射、scope/library、元数据、图片候选、评分、中文简介缓存、旧 `meta` 文件）与独立 staging 目录 `rebuild` 重建；重建完成并校验后再原子切换，不删除旧图片路径与 `state/posters` 本地缓存。
+- 无 TMDB Key 时照常运行并保留已有语言图片；后续在设置页填入 Key 后，`run` 每轮自动分批补充/刷新四语言图片并重新精选。
+- 中文简介继续由采集器通过 TMDB zh-CN 获取与缓存，旧元数据随重建和后台批次补齐。
+
+### 改进
+- `deploy/update.sh`、`deploy/rollback.sh`、Dockerfile、systemd 模板与测试全部切换到 `collector_v3.py`。
+
+### 版本
+- 后端/前端版本升级到 `3.0.0`，Service Worker 缓存升级为 `anime115-shell-v40`。
+
 ## 2.9.2 - 2026-12-17
 
 ### 修复

@@ -100,7 +100,7 @@ if [ -f "$BACKUP_DIR/web-app.tgz" ]; then
 fi
 if [ -f "$BACKUP_DIR/collector.tgz" ] && [ -n "$COLLECTOR_DIR" ] && [ -d "$COLLECTOR_DIR" ]; then
   tar xzf "$BACKUP_DIR/collector.tgz" -C "$COLLECTOR_DIR"
-  chown anime-collector:anime-collector "$COLLECTOR_DIR/collector_v2.py" "$COLLECTOR_DIR/naming.py" "$COLLECTOR_DIR/net.py" 2>/dev/null || true
+  chown anime-collector:anime-collector "$COLLECTOR_DIR/collector_v3.py" "$COLLECTOR_DIR/naming.py" "$COLLECTOR_DIR/net.py" 2>/dev/null || true
 fi
 if [ -f "$BACKUP_DIR/compose.bak" ]; then cp -a "$BACKUP_DIR/compose.bak" "$COMPOSE_FILE"; fi
 
