@@ -103,7 +103,7 @@ def test_feedback_report_issue_url_bounded_and_redacted(tmp_path, monkeypatch):
     monkeypatch.setattr(
         feedback.logbuf,
         "recent_errors",
-        lambda limit=20: ["ERROR token=abc123 https://secret.example.com 10.0.0.8 /opt/anime115/app"],
+        lambda limit=20: ["ERROR token=abc123 https://secret.example.com 10.0.0.8 /srv/example/app"],
     )
     long_desc = "搜索慢 token=supersecret " + "很长的描述" * 1200
     res = asyncio.run(

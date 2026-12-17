@@ -1,6 +1,5 @@
-# 本地工作/测试产物
-p29-work/
-p30-work/
+# 本地工作与构建产物
+*-work/
 release/
 artifacts/
 dist/
@@ -9,11 +8,10 @@ dist/
 *.bak
 *.bak-*
 
-# 秘密与本地环境
+# 本地环境与密钥
 .env
 .env.*
 !.env.example
-deploy/.env
 *.pem
 *.key
 
@@ -23,37 +21,24 @@ ab-ui/dist/
 ab-ui/test-results/
 ab-ui/playwright-report/
 ab-ui/tests/e2e/.auth-state.json
+ab-ui/tests/e2e/**/*.png
 
 # Python
 __pycache__/
 *.pyc
 .pytest_cache/
 .venv/
+venv/
 server/.pytest_cache/
 collector/__pycache__/
 
-# 内部审计与证据（不随软件发布包分发）
-审计证据-P*/
-安全审计.md
-UI审计报告-P*.md
-发布前质量审计报告-P*.md
-发布前验收报告-P*.md
-Anime115-映射增量包报告.md
-isolation/
+# 本地参考与临时资料
 reference/
-p13-work/
-p22-work/
-p25-work/
-p26-work/
-p27-work/
-p28-work/
-p29-work/
-p30-work/
-p31-work/
-p32-work/
-p33-work/
-p34-work/
+isolation/
+reports/
+audit-evidence/
+*.local.md
 
-# 系统
+# 系统文件
 .DS_Store
 Thumbs.db

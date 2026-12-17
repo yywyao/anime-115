@@ -29,9 +29,22 @@ test.describe('9 页冒烟 + 响应式 + 视觉基线', () => {
       })
       page.on('pageerror', (e) => errors.push(String(e)))
       await page.goto(r.path, { waitUntil: 'domcontentloaded' })
-      await page.waitForLoadState('networkidle').catch(() => {})
+      await page.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => {})
       await page.waitForSelector(r.ready, { timeout: 15_000 })
       await page.waitForTimeout(1200)
+      await page
+        .waitForFunction(
+          () =>
+            Array.from(document.images)
+              .filter((img) => {
+                const rect = img.getBoundingClientRect()
+                return rect.width > 0 && rect.height > 0 && rect.top < window.innerHeight && rect.bottom > 0
+              })
+              .every((img) => img.complete),
+          null,
+          { timeout: 20_000 },
+        )
+        .catch(() => {})
       await prepare(page)
       await page.waitForTimeout(200)
 

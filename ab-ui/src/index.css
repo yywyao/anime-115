@@ -26,7 +26,7 @@ body {
   @apply bg-surface-0 text-fg-2 font-sans antialiased;
 }
 
-/* Seanime 的细滚动条 */
+/* 细滚动条 */
 * {
   scrollbar-width: thin;
   scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
@@ -57,7 +57,7 @@ img {
 }
 
 /* 图片占位 shimmer */
-@keyframes seanime-shimmer {
+@keyframes anime115-shimmer {
   0% {
     opacity: 0.5;
     background-position: 0% 50%;
@@ -79,7 +79,7 @@ img {
     rgba(255, 255, 255, 0.03) 60%
   );
   background-size: 220% 100%;
-  animation: seanime-shimmer 1.8s ease-in-out infinite;
+  animation: anime115-shimmer 1.8s ease-in-out infinite;
 }
 
 @layer components {
@@ -192,7 +192,7 @@ img {
     @apply max-w-[30rem] text-[12.5px] leading-5 text-fg-3;
   }
 
-  /* 纯文字标签（Seanime 的类型标签没有底色） */
+  /* 纯文字类型标签 */
   .chip {
     @apply inline-flex items-center text-[11px] leading-4 text-fg-3;
   }
@@ -211,7 +211,7 @@ img {
   }
 }
 
-/* ---------- Seanime 动效（P8） ---------- */
+/* ---------- 动效 ---------- */
 @keyframes hero-slide-in {
   from {
     opacity: 0;

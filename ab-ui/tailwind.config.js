@@ -5,7 +5,7 @@ export default {
   theme: {
     extend: {
       colors: {
-        // Seanime 风格品牌紫（CSS 变量来自其 globals.css）
+        // 品牌主题紫色（CSS 变量定义在 index.css）
         brand: {
           50: '#f2f0ff',
           100: '#eeebff',

@@ -6,7 +6,7 @@ name: anime115
 services:
   web:
     build: ../server
-    image: anime115-web:2.7.0
+    image: anime115-web:2.8.0
     container_name: anime115-web
     restart: unless-stopped
     mem_limit: 512m
@@ -31,7 +31,7 @@ services:
 
   collector:
     build: ../collector
-    image: anime115-collector:2.7.0
+    image: anime115-collector:2.8.0
     restart: unless-stopped
     mem_limit: 256m
     environment:

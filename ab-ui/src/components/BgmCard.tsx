@@ -24,7 +24,7 @@ interface BgmCardProps {
   onOpen?: (item: DiscoverItem) => void
 }
 
-/** 竖卡 + 桌面悬浮弹层（复刻 Seanime MediaEntryCard）；整张卡 / 整个弹层都可点进详情 */
+/** 竖版番剧卡 + 桌面悬浮快捷弹层；整张卡与弹层都可点进详情 */
 function BgmCard({ item, overlay, onOpen }: BgmCardProps) {
   const nav = useNavigate()
   const [armed, setArmed] = useState(false)
@@ -124,7 +124,7 @@ function BgmCard({ item, overlay, onOpen }: BgmCardProps) {
       {/* 桌面悬浮弹层：非操作区可点进详情，底部收藏快捷区单独响应 */}
       <div
         onClick={open}
-        className="pointer-events-none absolute -left-[1.5%] -top-[5%] z-20 hidden h-[110%] w-[103%] cursor-pointer flex-col rounded-[0.7rem] border border-line-1 bg-[#0c0c0e]/95 p-2.5 opacity-0 shadow-popup backdrop-blur-sm transition-opacity duration-150 ease-in-out group-hover/card:pointer-events-auto group-hover/card:opacity-100 lg:flex"
+        className="pointer-events-none absolute inset-0 z-20 hidden cursor-pointer flex-col overflow-hidden rounded-[10px] border border-line-1 bg-[#0c0c0e]/95 p-2.5 opacity-0 shadow-popup backdrop-blur-sm transition-opacity duration-150 ease-in-out group-hover/card:pointer-events-auto group-hover/card:opacity-100 lg:flex"
       >
         {armed && (
           <div className="flex h-full w-full flex-col">

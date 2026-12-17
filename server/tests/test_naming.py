@@ -2,7 +2,7 @@ import pytest
 
 from anime115.service import naming
 
-# 12 条真实标题样本：前两条是审计 P2-7 复现用例，其余取自真实采集标题
+# 12 条真实标题样本：前两条为回归用例，其余取自真实采集标题
 REAL_TITLES = [
     "[沸班亚马制作组] 葬送的芙莉莲 第一季 [IQIYI WebRip 2160p HEVC OPUS][简繁内封字幕]",
     "[银色子弹字幕组][名侦探柯南][第132-134集 魔术爱好者杀人事件][BDRIP][简繁日多语MKV][PGS][1080P]",
@@ -84,3 +84,15 @@ def test_rss_season_helper_unified():
 
     assert rss._season_from_title("葬送的芙莉莲 第一季") == 1
     assert rss._season_from_title("Some Show Season 4") == 4
+
+
+def test_subtitle_detection_and_language_tag():
+    assert naming.is_subtitle("[FSD粉雪社] 名侦探光之美少女 - 01 [CHS].ass")
+    assert naming.is_subtitle("[Group] Show - 01.sc.srt")
+    assert not naming.is_video("[FSD粉雪社] 名侦探光之美少女 - 01 [CHS].ass")
+    info = naming.parse_release("[FSD粉雪社][名侦探光之美少女][01][简日双语].ass")
+    assert info.ext == ".ass" and info.episode == 1 and info.title_hint == "名侦探光之美少女"
+    assert naming.subtitle_lang_tag("Show - 01 [CHS].ass") == "CHS"
+    assert naming.subtitle_lang_tag("Show - 01 [CHT].ass") == "CHT"
+    assert naming.subtitle_lang_tag("Show - 01 [JPSC].ass") == "CHS&JP"
+    assert naming.subtitle_lang_tag("Show - 01 [zh-Hant].ass") == "CHT"

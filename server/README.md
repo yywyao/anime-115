@@ -60,13 +60,13 @@ server/
 - Bangumi OAuth：`GET /api/v1/auth/bangumi/status`、`GET /api/v1/auth/bangumi/start?mode=bind|login`、`GET /api/v1/auth/bangumi/callback`
 - 应用文档：`/docs`、`/redoc`、`/openapi.json` 返回 JSON 404（Caddy 层与应用层均已关闭）
 
-## 构建与运行（VPS）
+## 构建与运行
 
 ```bash
 # 构建镜像（Dockerfile 固定基础镜像 digest，pip install --require-hashes）
-docker build -t anime115-web:2.6 server
-# 启动（compose 管理，见 /opt/anime115/compose.yaml 的 web 服务）
-docker compose -f /opt/anime115/compose.yaml up -d web
+docker build -t anime115-web:2.8.0 server
+# 启动（使用 deploy/compose.example.yaml 中的 web 服务；实际部署按环境调整路径）
+docker compose -f deploy/compose.example.yaml up -d web
 # 本地验证
 curl -sS http://127.0.0.1:7897/healthz
 ```
@@ -75,7 +75,7 @@ curl -sS http://127.0.0.1:7897/healthz
 
 ```bash
 cd server
-python -m pytest tests -q          # 53 passed（urlguard / naming / auth / bangumi / engine / notify）
+python -m pytest tests -q
 # 前端类型检查 + 构建 + Playwright 真实登录回归（需环境变量 ANIME115_TEST_USER / ANIME115_TEST_PASS）
 bash ../tools/ci.sh                # Windows: pwsh ../tools/ci.ps1；跳过 E2E: ANIME115_SKIP_E2E=1
 # 发布包（只含公开代码/构建产物/测试/模板，排除测试态与内部文档）
@@ -84,7 +84,7 @@ python ../tools/build_release.py
 
 ## 发布部署模板
 
-仓库根目录 `deploy/` 提供 `compose.example.yaml`、`.env.example`、`Caddyfile.example` 与 `README.md`；`.env` 中配置 `ANIME115_BANGUMI_CLIENT_ID/SECRET/REDIRECT_URI`（通过 compose environment 注入容器）、`ANIME115_DOMAIN` 与路径。线上 compose 使用 `/opt/anime115/bangumi.env`（0600，root 所有）通过 `env_file` 注入，备份脚本已包含该文件与本机 `.env`。
+仓库根目录 `deploy/` 提供 `compose.example.yaml`、`.env.example`、`Caddyfile.example` 与 `README.md`；`.env` 中配置 `ANIME115_BANGUMI_CLIENT_ID/SECRET/REDIRECT_URI`（通过 compose environment 注入容器）、`ANIME115_DOMAIN` 与路径。Bangumi OAuth 凭据建议放在权限为 `0600` 的独立环境文件并通过 `env_file` 注入，不要把真实密钥提交到仓库。
 
 ## 账号管理
 

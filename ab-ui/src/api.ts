@@ -97,7 +97,7 @@ export const api = {
     })
   },
 
-  /** 退出登录：作废服务端会话并清 Cookie（P25 自有账号系统） */
+  /** 退出登录：作废服务端会话并清 Cookie */
   async logout() {
     return request(`${API}/auth/logout`, { method: 'POST', body: '{}' })
   },

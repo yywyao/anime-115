@@ -3283,28 +3283,105 @@ class Engine:
         entry_info = naming.parse_release(entry.get("title") or "")
         entry_ep = entry_info.episode
         async for rel_dir, files in self._walk(alist, folder):
+            video_targets: list[tuple[int | None, str, str]] = []
+            video_renames: list[tuple[str, str]] = []
+            all_video_eps: set[int | None] = set()
             for name in files:
                 if not naming.is_video(name):
                     continue
                 # 已经是规范名（含 SxxEyy）就别再动，避免和其他任务的成果打架
-                if re.search(r"S\d{2}E\d{2}(?:-E\d{2})?", name) and " - " in name:
-                    continue
+                canonical = bool(re.search(r"S\d{2}E\d{2}(?:-E\d{2})?", name)) and " - " in name
                 info = naming.parse_release(name)
-                if info.episode is None:
-                    # 文件名里没集数时（例如被上一轮改懵了），回退用任务标题里的集数
-                    fallback = naming.parse_release(entry.get("title") or "")
-                    info.episode = fallback.episode
-                    info.episode_end = fallback.episode_end
-                    if info.season is None:
-                        info.season = fallback.season
-                info.group = info.group or self._group_from(entry["title"])
-                if entry_ep and info.episode and info.episode != entry_ep:
-                    continue  # 同一目录里别的集，不属于这次任务
-                target = naming.build_episode_name(entry["series"], info, entry.get("season"))
-                if target == name:
+                if canonical:
+                    target = name
+                else:
+                    if info.episode is None:
+                        # 文件名里没集数时（例如被上一轮改懵了），回退用任务标题里的集数
+                        info.episode = entry_info.episode
+                        info.episode_end = entry_info.episode_end
+                        if info.season is None:
+                            info.season = entry_info.season
+                    info.group = info.group or self._group_from(entry["title"])
+                    if entry_ep and info.episode and info.episode != entry_ep:
+                        all_video_eps.add(info.episode)
+                        continue  # 同一目录里别的集，不属于这次任务
+                    target = naming.build_episode_name(entry["series"], info, entry.get("season"))
+                    if target != name:
+                        video_renames.append((name, target))
+                all_video_eps.add(info.episode)
+                video_targets.append((info.episode, target, info.resolution))
+
+            existing = {str(f).lower() for f in files}
+            for old, new in video_renames:
+                await alist.fs_rename(f"{rel_dir}/{old}".replace("//", "/"), new)
+                renamed.append(new)
+                existing.discard(old.lower())
+                existing.add(new.lower())
+
+            subtitles = [f for f in files if naming.is_subtitle(f)]
+            if not subtitles or not video_targets:
+                continue
+
+            def match_video(sub_name: str):
+                sinfo = naming.parse_release(sub_name)
+                ep = sinfo.episode
+                cands = [v for v in video_targets if v[0] == ep] if ep is not None else []
+                if not cands and ep is None:
+                    if len(all_video_eps) == 1 and None not in all_video_eps and video_targets:
+                        cands = list(video_targets)
+                if not cands:
+                    return None
+                if len(cands) > 1 and sinfo.resolution:
+                    by_res = [v for v in cands if v[2] == sinfo.resolution]
+                    if len(by_res) == 1:
+                        return by_res[0]
+                return cands[0]
+
+            # 按目标视频归类字幕；同一原文名（仅扩展名不同，如 idx+sub）视为一组
+            plans: dict[str, list[tuple[str, str, str]]] = {}
+            for name in subtitles:
+                hit = match_video(name)
+                if not hit:
                     continue
-                await alist.fs_rename(f"{rel_dir}/{name}".replace("//", "/"), target)
-                renamed.append(target)
+                target_video = hit[1]
+                stem = target_video.rsplit(".", 1)[0] if "." in target_video else target_video
+                ext = "." + name.rsplit(".", 1)[1].lower()
+                # 已经与视频同名前缀（含带语言后缀的版本）直接跳过，保证重复执行幂等
+                if name.lower() == (stem + ext).lower() or name.startswith(stem + "."):
+                    continue
+                logical = name[: -len(ext)].lower()
+                plans.setdefault(stem, []).append((name, ext, logical))
+
+            for stem, rows in plans.items():
+                logicals = sorted({r[2] for r in rows})
+                single = len(logicals) == 1
+                tags: dict[str, str] = {}
+                if not single:
+                    used: set[str] = set()
+                    for logical in logicals:
+                        sample = next(r[0][: -len(r[1])] for r in rows if r[2] == logical)
+                        base = naming.subtitle_lang_tag(sample) or "sub"
+                        tag, n = base, 2
+                        while tag.lower() in used:
+                            tag = f"{base}-{n}"
+                            n += 1
+                        used.add(tag.lower())
+                        tags[logical] = tag
+                for name, ext, logical in rows:
+                    target = f"{stem}{ext}" if single else f"{stem}.{tags[logical]}{ext}"
+                    if target == name:
+                        continue
+                    if target.lower() in existing and target.lower() != name.lower():
+                        self.log.warning("字幕目标已存在，跳过改名：%s -> %s", name, target)
+                        continue
+                    try:
+                        await alist.fs_rename(f"{rel_dir}/{name}".replace("//", "/"), target)
+                    except Exception as exc:  # noqa: BLE001
+                        self.log.warning("字幕改名失败：%s（%s）", name, exc)
+                        continue
+                    renamed.append(target)
+                    existing.discard(name.lower())
+                    existing.add(target.lower())
         try:
             renamed.extend(await self._flatten(entry))
         except Exception as exc:  # noqa: BLE001

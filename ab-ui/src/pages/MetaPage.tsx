@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
-import { api, artSrc, posterSrc, tmdbSrc } from '../api'
+import { api, artSrc, posterSrc } from '../api'
 import { useToast } from '../App'
 import { useTint } from '../useTint'
 import type { BgmCharacter, BgmMeta, BgmRelation, MetaSub, ReleasesResponse } from '../types'
@@ -11,6 +11,7 @@ import MetaLine from '../components/MetaLine'
 import Modal from '../components/Modal'
 import ConfirmDialog from '../components/ConfirmDialog'
 import CollectionBar from '../components/CollectionBar'
+import TitleLogo from '../components/TitleLogo'
 import StateBlock from '../components/StateBlock'
 import { pickGenres } from '../metaFormat'
 
@@ -254,7 +255,6 @@ export default function MetaPage() {
   const [subsBusy, setSubsBusy] = useState('')
   const [subEdit, setSubEdit] = useState<{ id: string; limit: number; season: number } | null>(null)
   const [subDrop, setSubDrop] = useState<MetaSub | null>(null)
-  const [logoFailed, setLogoFailed] = useState(false)
   // 桌面端取横图（backdrop）主色，移动端取竖版海报主色；两套布局的页面长底色都来自图片主色
   const [isDesktop, setIsDesktop] = useState(
     () => typeof window !== 'undefined' && window.matchMedia('(min-width: 768px)').matches,
@@ -346,7 +346,6 @@ export default function MetaPage() {
     setTab('groups')
     setExpand(false)
     setSheet(null)
-    setLogoFailed(false)
     api.pushScope(id).catch(() => {})
     api
       .bgmMeta(id)
@@ -411,7 +410,7 @@ export default function MetaPage() {
     }
   }, [preparing, id])
 
-  const { poster, backdrop, textlessBackdrop, mobilePoster, textlessPoster } = useMemo(() => {
+  const { poster, backdrop, mobilePoster } = useMemo(() => {
     const s = meta?.subject || {}
     const simg = s.images || {}
     const bgmCover = (simg.large || simg.medium || simg.common || '') as string
@@ -427,10 +426,8 @@ export default function MetaPage() {
     return {
       poster: preferredPoster || bgmCover || tmdbPoster,
       backdrop: preferredBackdrop || (bhit ? bhit.path : ''),
-      textlessBackdrop: !!btl,
-      // 移动端顶部改用竖版海报：优先无字竖图（可叠标题 LOGO），其次带字竖图（显示中文标题）
-      mobilePoster: ptl || tmdbPoster || bgmCover || (bhit ? bhit.path : ''),
-      textlessPoster: !!ptl,
+      // 移动端顶部优先无字竖图，没有时优先无字横图，再回退带字图
+      mobilePoster: ptl || btl || tmdbPoster || bgmCover || (bhit ? bhit.path : ''),
     }
   }, [meta])
 
@@ -493,7 +490,6 @@ export default function MetaPage() {
   const summary: string = (s.summary || '').trim()
   const wd = meta.air_weekday
   const logoPath = (meta.images?.logo || [])[0]?.path || meta.logo || ''
-  const useDetailLogo = textlessPoster && !!logoPath && !logoFailed
 
   const renderSubs = (mobile: boolean) => {
     if (!(meta.subs?.length ?? 0)) return null
@@ -613,8 +609,9 @@ export default function MetaPage() {
               decoding="async"
               className="h-full w-full object-cover object-center"
             />
-            <div className="absolute inset-0 bg-gradient-to-b from-black/40 via-black/10 to-transparent" />
-            <div className="absolute inset-0 bg-gradient-to-r from-black/45 via-black/15 to-transparent" />
+            <div className="absolute inset-0 bg-black/25" />
+            <div className="absolute inset-0 bg-gradient-to-b from-black/55 via-black/20 to-transparent" />
+            <div className="absolute inset-0 bg-gradient-to-r from-black/55 via-black/20 to-transparent" />
           </div>
           <div
             className="absolute inset-x-0 bottom-0 top-[calc(clamp(420px,72vh,720px)-140px)]"
@@ -638,22 +635,16 @@ export default function MetaPage() {
           {mobileImg && (
             <img src={mobileImg} alt="" decoding="async" className="h-full w-full object-cover object-[center_22%]" />
           )}
-          <div className="pointer-events-none absolute inset-x-0 top-0 h-1/2 bg-gradient-to-b from-black/40 via-black/10 to-transparent" />
+          <div className="pointer-events-none absolute inset-0 bg-black/20" />
+          <div className="pointer-events-none absolute inset-x-0 top-0 h-1/2 bg-gradient-to-b from-black/55 via-black/20 to-transparent" />
         </div>
         <div className="absolute inset-x-0 bottom-0 flex flex-col items-center px-5 pb-4 text-center">
-          {useDetailLogo ? (
-            <img
-              src={tmdbSrc(logoPath, 500)}
-              alt={title}
-              className="max-h-[56px] w-auto max-w-[78%] object-contain drop-shadow-[0_2px_14px_rgba(0,0,0,0.72)]"
-              onError={() => setLogoFailed(true)}
-            />
-          ) : (
-            <h1 className="line-clamp-2 text-pretty text-center text-[23px] font-bold leading-tight text-white drop-shadow-[0_2px_12px_rgba(0,0,0,0.8)]">
-              {title}
-            </h1>
-          )}
-          {useDetailLogo && <h1 className="sr-only">{title}</h1>}
+          <TitleLogo
+            logo={logoPath}
+            title={title}
+            mobile
+            textClassName="line-clamp-2 text-pretty text-center text-[23px] font-bold leading-tight text-white drop-shadow-[0_2px_12px_rgba(0,0,0,0.8)]"
+          />
         </div>
       </div>
 
@@ -733,21 +724,12 @@ export default function MetaPage() {
               {poster && <img src={poster.startsWith('http') ? posterSrc(poster, 342) : artSrc(poster, 342)} alt="" className="h-full w-full object-cover" />}
             </div>
             <div className="min-w-0 flex-1 pb-1">
-              {logoPath && !logoFailed ? (
-                <>
-                  <img
-                    src={tmdbSrc(logoPath, 500)}
-                    alt={title}
-                    className="max-h-[40px] w-auto max-w-[72%] object-contain object-left drop-shadow lg:max-h-[56px]"
-                    onError={() => setLogoFailed(true)}
-                  />
-                  <h1 className="sr-only">{title}</h1>
-                </>
-              ) : (
-                <h1 className="line-clamp-2 text-pretty text-[24px] font-bold leading-tight text-white lg:text-[32px]">
-                  {title}
-                </h1>
-              )}
+              <TitleLogo
+                logo={logoPath}
+                title={title}
+                align="left"
+                textClassName="line-clamp-2 text-pretty text-[24px] font-bold leading-tight text-white lg:text-[32px]"
+              />
               <MetaLine className="mt-2.5" date={s.date} eps={eps} weekday={wd} />
               <div className="mt-2.5">
                 <RatingBadges ratings={meta.ratings} score={score} />

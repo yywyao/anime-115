@@ -2,12 +2,12 @@
 
 自托管的番剧追番、115 转存、RSS 订阅与 Bangumi 收藏同步工具，提供发现页与每周新番放送日历。
 
-- 服务端：`server/`（FastAPI 单进程，自带账号系统、转存引擎、Bangumi 集成与 RSS 解析）
+- 服务端：`server/`（FastAPI 单进程，自带账号系统、转存引擎、外挂字幕同步改名、Bangumi 集成与 RSS 解析）
 - 前端：`ab-ui/`（React + Vite + Tailwind，PWA / Service Worker）
 - 采集器：`collector/`（独立元数据采集：Bangumi 元数据、TMDB 多语言竖/横图、蜜柑 RSS 预热；内附脱敏映射 seed 与新番自动映射）
 - 部署模板：`deploy/`（Docker Compose 含 web + collector、环境变量示例、Caddy 反向代理示例）
 - 发布门禁：`tools/ci.ps1` / `tools/ci.sh`（pytest → TypeScript 检查/构建 → Playwright 真实登录回归）
-- 软件包构建：`python tools/build_release.py`（只打包可分发文件，排除测试态、内部审计与本地工作目录）
+- 软件包构建：`python tools/build_release.py`（只打包可分发文件，排除测试临时文件、内部工作目录与本地缓存）
 
 ## 快速开始
 

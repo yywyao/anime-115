@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test'
 
-test.describe('P35 搜索与设置页新功能回归', () => {
+test.describe('搜索与设置页功能回归', () => {
   test('搜索输入防抖自动查询，清空时取消待发请求', async ({ page }) => {
     let calls = 0
     page.on('request', (r) => {

@@ -424,3 +424,150 @@ def test_search_bangumi_response_cached(monkeypatch, tmp_path):
     r1 = asyncio.run(eng._fetch_bangumi_search("芙莉莲", "芙莉莲"))
     r2 = asyncio.run(eng._fetch_bangumi_search("芙莉莲", "芙莉莲"))
     assert len(calls) == 1 and r1 == r2 and r1[0]["bgm"] == 10
+
+
+class _FakeAlist:
+    def __init__(self, folder: str, names: list[str]):
+        self.tree = {folder: [{"name": n, "is_dir": False} for n in names]}
+
+    async def fs_list(self, path: str):
+        return [dict(x) for x in self.tree[path]]
+
+    async def fs_rename(self, path: str, new_name: str):
+        directory, name = path.rsplit("/", 1)
+        for row in self.tree[directory]:
+            if row["name"] == name:
+                row["name"] = new_name
+                return
+        raise AssertionError(f"missing file: {path}")
+
+
+def _organize_entry():
+    return {
+        "folder": "anime/名侦探光之美少女",
+        "series": "名侦探光之美少女",
+        "season": 1,
+        "title": "[FSD粉雪社] 名侦探光之美少女 - 01 [1080p][CHS][ASS]",
+    }
+
+
+def test_organize_renames_single_external_subtitle_with_video(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+
+    async def no_flatten(_entry):
+        return []
+
+    monkeypatch.setattr(eng, "_flatten", no_flatten)
+    folder = "anime/名侦探光之美少女"
+    alist = _FakeAlist(
+        folder,
+        [
+            "[FSD粉雪社] 名侦探光之美少女 - 01 [1080p][CHS][ASS].mp4",
+            "[FSD粉雪社] 名侦探光之美少女 - 01 [CHS].ass",
+        ],
+    )
+    renamed = asyncio.run(eng.organize(_organize_entry(), alist))
+    names = sorted(x["name"] for x in alist.tree[folder])
+    base = "[FSD粉雪社] 名侦探光之美少女 - S01E01 [CHS-JP] [1080p]"
+    assert names == sorted([base + ".mp4", base + ".ass"])
+    assert set(renamed) == {base + ".mp4", base + ".ass"}
+    assert asyncio.run(eng.organize(_organize_entry(), alist)) == []
+
+
+def test_organize_keeps_distinct_tags_for_multiple_subtitles(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+
+    async def no_flatten(_entry):
+        return []
+
+    monkeypatch.setattr(eng, "_flatten", no_flatten)
+    folder = "anime/名侦探光之美少女"
+    alist = _FakeAlist(
+        folder,
+        [
+            "[FSD粉雪社] 名侦探光之美少女 - 01 [1080p][CHS][ASS].mp4",
+            "[FSD粉雪社] 名侦探光之美少女 - 01 [CHS].ass",
+            "[FSD粉雪社] 名侦探光之美少女 - 01 [CHT].ass",
+        ],
+    )
+    asyncio.run(eng.organize(_organize_entry(), alist))
+    names = sorted(x["name"] for x in alist.tree[folder])
+    base = "[FSD粉雪社] 名侦探光之美少女 - S01E01 [CHS-JP] [1080p]"
+    assert base + ".CHS.ass" in names
+    assert base + ".CHT.ass" in names
+
+
+def test_organize_matches_subtitle_without_episode_only_when_video_is_unique(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+
+    async def no_flatten(_entry):
+        return []
+
+    monkeypatch.setattr(eng, "_flatten", no_flatten)
+    folder = "anime/名侦探光之美少女"
+    alist = _FakeAlist(
+        folder,
+        [
+            "[FSD粉雪社] 名侦探光之美少女 - 01 [1080p][CHS][ASS].mp4",
+            "[FSD粉雪社] 名侦探光之美少女 [CHS].ass",
+        ],
+    )
+    asyncio.run(eng.organize(_organize_entry(), alist))
+    names = sorted(x["name"] for x in alist.tree[folder])
+    base = "[FSD粉雪社] 名侦探光之美少女 - S01E01 [CHS-JP] [1080p]"
+    assert base + ".ass" in names
+
+    alist2 = _FakeAlist(
+        folder,
+        [
+            "[FSD粉雪社] 名侦探光之美少女 - 01 [1080p][CHS][ASS].mp4",
+            "[FSD粉雪社] 名侦探光之美少女 - 02 [1080p][CHS][ASS].mp4",
+            "[FSD粉雪社] 名侦探光之美少女 [CHS].ass",
+        ],
+    )
+    asyncio.run(eng.organize(_organize_entry(), alist2))
+    assert "[FSD粉雪社] 名侦探光之美少女 [CHS].ass" in [x["name"] for x in alist2.tree[folder]]
+
+
+def test_organize_subtitle_rename_is_idempotent(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+
+    async def no_flatten(_entry):
+        return []
+
+    monkeypatch.setattr(eng, "_flatten", no_flatten)
+    folder = "anime/名侦探光之美少女"
+    base = "[FSD粉雪社] 名侦探光之美少女 - S01E01 [CHS-JP] [1080p]"
+    alist = _FakeAlist(folder, [base + ".mp4", base + ".ass"])
+    renamed = asyncio.run(eng.organize(_organize_entry(), alist))
+    assert renamed == []
+    assert sorted(x["name"] for x in alist.tree[folder]) == sorted([base + ".mp4", base + ".ass"])
+
+
+def test_organize_flsnow_external_subtitles_with_real_filenames(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+
+    async def no_flatten(_entry):
+        return []
+
+    monkeypatch.setattr(eng, "_flatten", no_flatten)
+    folder = "anime/名侦探光之美少女"
+    alist = _FakeAlist(
+        folder,
+        [
+            "[FLsnow][Star-Detective_Precure][45][TVer_1080p].mkv",
+            "[FLsnow][Star-Detective_Precure][45][TVer_1080p].chs&jpn.ass",
+            "[FLsnow][Star-Detective_Precure][45][TVer_1080p].cht&jpn.ass",
+        ],
+    )
+    entry = {
+        "folder": folder,
+        "series": "名侦探光之美少女",
+        "season": 1,
+        "title": "[FLsnow][Star-Detective_Precure][45][TVer_1080p]",
+    }
+    asyncio.run(eng.organize(entry, alist))
+    names = sorted(x["name"] for x in alist.tree[folder])
+    base = "[FLsnow] 名侦探光之美少女 - S01E45 [CHS-JP] [1080p]"
+    assert names == sorted([base + ".mkv", base + ".CHS&JP.ass", base + ".CHT&JP.ass"])
+    assert asyncio.run(eng.organize(entry, alist)) == []

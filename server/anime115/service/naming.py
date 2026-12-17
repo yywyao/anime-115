@@ -14,6 +14,7 @@ import re
 from dataclasses import dataclass, field
 
 VIDEO_EXT = {".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".flv", ".webm", ".rmvb", ".mov"}
+SUBTITLE_EXT = {".ass", ".ssa", ".srt", ".vtt", ".sub", ".idx", ".sup"}
 
 _GROUP_RE = re.compile(r"^\s*[\[【]([^\]】]{1,40})[\]】]")
 _RES_RE = re.compile(r"(?i)(\d{3,4})\s*[pP]\b")
@@ -38,15 +39,15 @@ def detect_subtitle_languages(text: str) -> list[str]:
     u = t.upper()
     langs: list[str] = []
     chs = re.search(
-        r"CHS|CHS-JP|CHS&JPN|(?<![A-Z])GB(?![A-Z])|(?<![A-Z])SC(?![A-Z])|简体|簡體|简中|簡中|简繁|簡繁|简日|簡日|简繁日|簡繁日",
+        r"CHS|CHS-JP|CHS&JPN|JPSC|ZH[-_]?(?:HANS|CN|SG)|ZHS|(?<![A-Z])GB(?![A-Z])|(?<![A-Z])SC(?![A-Z])|简体|簡體|简中|簡中|简繁|簡繁|简日|簡日|简繁日|簡繁日",
         u,
     )
     cht = re.search(
-        r"CHT|CHT-JP|CHT&JPN|BIG5|(?<![A-Z])TC(?![A-Z])|繁体|繁體|繁中|繁日|简繁|簡繁|简繁日|簡繁日",
+        r"CHT|CHT-JP|CHT&JPN|JPTC|ZH[-_]?(?:HANT|TW|HK)|ZHT|BIG5|(?<![A-Z])TC(?![A-Z])|繁体|繁體|繁中|繁日|简繁|簡繁|简繁日|簡繁日",
         u,
     )
     jp = re.search(
-        r"(?<![A-Z])JP(?![A-Z])|JPN|JAP|日语|日語|简日|簡日|繁日|简繁日|簡繁日|CHS-JP|CHS&JPN|CHT-JP|CHT&JPN|中日|日中",
+        r"(?<![A-Z])JP(?![A-Z])|JPN|JAP|JPSC|JPTC|日语|日語|简日|簡日|繁日|简繁日|簡繁日|CHS-JP|CHS&JPN|CHT-JP|CHT&JPN|中日|日中",
         u,
     )
     if chs:
@@ -157,7 +158,7 @@ def _split_ext(name: str) -> tuple[str, str]:
     if not stem or not dot:
         return name, ""
     suffix = "." + ext
-    if suffix.lower() in VIDEO_EXT:
+    if suffix.lower() in VIDEO_EXT or suffix.lower() in SUBTITLE_EXT:
         return stem, suffix.lower()
     return name, ""
 
@@ -313,6 +314,37 @@ def build_episode_name(series_title: str, info: ReleaseInfo, season: int | None 
 
 def is_video(name: str) -> bool:
     return any(name.lower().endswith(ext) for ext in VIDEO_EXT)
+
+
+def is_subtitle(name: str) -> bool:
+    return any(name.lower().endswith(ext) for ext in SUBTITLE_EXT)
+
+
+def subtitle_lang_tag(name: str) -> str:
+    """从字幕文件名提取简短语言标签，用于同一视频对应多条外挂字幕时区分。"""
+    langs = detect_subtitle_languages(name)
+    if "CHS" in langs and "CHT" in langs:
+        base = "CHS&CHT"
+    elif "CHS" in langs and "JP" in langs:
+        base = "CHS&JP"
+    elif "CHT" in langs and "JP" in langs:
+        base = "CHT&JP"
+    elif "CHS" in langs:
+        base = "CHS"
+    elif "CHT" in langs:
+        base = "CHT"
+    elif "JP" in langs:
+        base = "JP"
+    else:
+        base = ""
+    # 文件名可能带额外版本记号（如 特效 / v2 / 修正），保留下来减少冲突
+    extra = []
+    if re.search(r"特效", name or ""):
+        extra.append("特效")
+    m = re.search(r"(?i)(?<![A-Z0-9])v(\d)(?![A-Z0-9])", name or "")
+    if m:
+        extra.append(f"v{m.group(1)}")
+    return "&".join([x for x in [base, *extra] if x])
 
 
 def needs_rename(current: str, info: ReleaseInfo, series_title: str, season: int | None = None) -> str | None:

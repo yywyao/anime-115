@@ -1,23 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { artSrc, tmdbSrc } from '../api'
+import { artSrc } from '../api'
 import { useTint, type Tint } from '../useTint'
 import type { DiscoverItem } from '../types'
 import { pickGenres } from '../metaFormat'
 import RatingBadges from './RatingBadges'
 import MetaLine from './MetaLine'
+import TitleLogo from './TitleLogo'
 
 const AUTOPLAY_MS = 10000
+const desktopArtOf = (it: DiscoverItem) => it.backdrop_tl || it.backdrop || it.poster || it.poster_tl || ''
+const mobileArtOf = (it: DiscoverItem) => it.poster_tl || it.backdrop_tl || it.poster || it.backdrop || ''
 
 const MASK_BOTTOM =
   'linear-gradient(to bottom, #000 0%, #000 50%, rgba(0,0,0,0.55) 76%, transparent 100%)'
 const MASK_LEFT =
   'linear-gradient(to right, transparent 0%, rgba(0,0,0,0.35) 20%, #000 56%)'
 
-// 文案压暗：断点用固定像素——文字块左起 312px、右至约 984px，与视口宽度无关；
-// 百分比断点会让 768–1024 宽度下文案右半段落在亮图上（P23 修过的问题，不能回退）。
-// 320px 之后与 P23 的断点完全一致（.78 → .7@600 → .5@900 → 0@1150），可读性不变。
-// 左端从 0 渐入：侧栏区（0–68px）继续透出整页底色，保住原版的侧栏/图片过渡。
+// 文案压暗断点使用固定像素：文字块左起 312px、右至约 984px，与视口宽度无关，
+// 避免中等视口下文案右半段落在亮图上；左端从 0 渐入，侧栏区继续透出整页底色。
 const TEXT_SCRIM =
   'linear-gradient(to right, rgba(0,0,0,0) 0px, rgba(0,0,0,.5) 120px, rgba(0,0,0,.78) 320px, rgba(0,0,0,.7) 600px, rgba(0,0,0,.5) 900px, rgba(0,0,0,0) 1150px)'
 // 只在 Hero 底部 10%（= pb-14 的 56px 留白）内渐隐：文字底边仍在满强度区，底边不留横线。
@@ -39,7 +40,6 @@ export default function HeroCarousel({ items, compact = false, className = '', o
   const list = items.slice(0, 12)
   const [idx, setIdx] = useState(0)
   const [hover, setHover] = useState(false)
-  const [logoFailed, setLogoFailed] = useState(false)
   const [isDesktop, setIsDesktop] = useState(
     () => typeof window !== 'undefined' && window.matchMedia('(min-width: 768px)').matches,
   )
@@ -61,10 +61,6 @@ export default function HeroCarousel({ items, compact = false, className = '', o
     if (idx >= list.length) setIdx(0)
   }, [idx, list.length])
 
-  useEffect(() => {
-    setLogoFailed(false)
-  }, [idx])
-
   const go = useCallback(
     (i: number) => {
       if (!list.length) return
@@ -83,8 +79,8 @@ export default function HeroCarousel({ items, compact = false, className = '', o
 
   // 当前项与主色必须在提前 return 之前算好（Hooks 顺序固定）
   const cur = list[Math.min(idx, Math.max(0, list.length - 1))]
-  const mobileArt = cur ? cur.poster_tl || cur.poster || cur.backdrop : ''
-  const desktopArt = cur ? cur.backdrop || cur.poster || cur.poster_tl : ''
+  const mobileArt = cur ? mobileArtOf(cur) : ''
+  const desktopArt = cur ? desktopArtOf(cur) : ''
   const tintArt = isDesktop ? desktopArt : mobileArt
   const tint = useTint(tintArt ? artSrc(tintArt, 780) : '')
   useEffect(() => {
@@ -145,9 +141,9 @@ export default function HeroCarousel({ items, compact = false, className = '', o
                   i === idx ? 'opacity-100' : 'opacity-0'
                 }`}
               >
-                {near(i) && (it.backdrop || it.poster) ? (
+                {near(i) && desktopArtOf(it) ? (
                   <img
-                    src={artSrc(it.backdrop || it.poster, 1280)}
+                    src={artSrc(desktopArtOf(it), 1280)}
                     alt=""
                     loading={i === idx ? 'eager' : 'lazy'}
                     decoding="async"
@@ -197,11 +193,12 @@ export default function HeroCarousel({ items, compact = false, className = '', o
 
             <div className="min-w-0 flex-1 pb-0.5">
               <div className="anim-hero-slide max-w-2xl">
-                {title && (
-                  <h1 className="line-clamp-2 text-pretty text-[28px] font-bold leading-tight text-white [text-shadow:_0_1px_12px_rgb(0_0_0_/_45%)] lg:text-[32px]">
-                    {title}
-                  </h1>
-                )}
+                <TitleLogo
+                  logo={cur.logo}
+                  title={title}
+                  align="left"
+                  textClassName="line-clamp-2 text-pretty text-[28px] font-bold leading-tight text-white [text-shadow:_0_1px_12px_rgb(0_0_0_/_45%)] lg:text-[32px]"
+                />
                 {genres.length > 0 && (
                   <div className="anim-hero-text mt-2 flex flex-wrap gap-3 text-[12.5px] font-semibold text-white/85">
                     {genres.map((g) => (
@@ -246,9 +243,7 @@ export default function HeroCarousel({ items, compact = false, className = '', o
   }
 
   // ===== 移动端：竖版海报 Hero，图片底部用遮罩渐隐进整页底色（无独立底色块/无尾巴） =====
-  // 无字竖图 + 标题 LOGO → 用 LOGO 代替文字标题；带字图或 LOGO 加载失败 → 普通中文标题
-  const useLogo = !!cur.poster_tl && !!cur.logo && !logoFailed
-
+  // 移动端 Hero 只要存在标题 LOGO 就显示，无字封面优先作为背景；无 LOGO 或加载失败再回退中文标题
   return (
     <div
       className={`relative w-full cursor-pointer overflow-hidden ${className}`}
@@ -271,7 +266,7 @@ export default function HeroCarousel({ items, compact = false, className = '', o
         style={{ maskImage: MASK_BOTTOM, WebkitMaskImage: MASK_BOTTOM }}
       >
         {list.map((it, i) => {
-          const p = it.poster_tl || it.poster || it.backdrop
+          const p = mobileArtOf(it)
           if (!near(i) || !p) return null
           return (
             <div
@@ -301,23 +296,12 @@ export default function HeroCarousel({ items, compact = false, className = '', o
       <div className="relative z-10 flex h-full flex-col justify-end">
         <div key={idx} className="flex w-full flex-col items-center px-5 pb-3 text-center">
           <div className="anim-hero-slide flex w-full flex-col items-center">
-            {useLogo ? (
-              <>
-                <img
-                  src={tmdbSrc(cur.logo, 500)}
-                  alt={title}
-                  className="max-h-[64px] w-auto max-w-[78%] object-contain drop-shadow-[0_2px_14px_rgba(0,0,0,0.72)]"
-                  onError={() => setLogoFailed(true)}
-                />
-                {title && <h1 className="sr-only">{title}</h1>}
-              </>
-            ) : (
-              title && (
-                <h1 className="line-clamp-2 text-pretty text-[24px] font-bold leading-tight text-white [text-shadow:_0_1px_12px_rgb(0_0_0_/_45%)]">
-                  {title}
-                </h1>
-              )
-            )}
+            <TitleLogo
+              logo={cur.logo}
+              title={title}
+              mobile
+              textClassName="line-clamp-2 text-pretty text-[24px] font-bold leading-tight text-white [text-shadow:_0_1px_12px_rgb(0_0_0_/_45%)]"
+            />
           </div>
 
           <MetaLine className="anim-hero-text mt-2" date={cur.date} eps={cur.eps} weekday={cur.air_weekday} center />
