@@ -427,10 +427,11 @@ export default function MetaPage() {
     const anilistBackdrop = meta?.backdrop_anilist || ''
     const strictPoster = posterLang === 'none'
     const strictBackdrop = backdropLang === 'none'
+    const noLangBackdrop = btl || anilistBackdrop
     return {
-      // 严格无语言：只接受 TMDB 无字图，缺失时回退 AniList 或占位，不偷偷换带字封面
-      poster: preferredPoster || (strictPoster ? anilistPoster : (bgmCover || tmdbPoster || anilistPoster)),
-      backdrop: preferredBackdrop || (strictBackdrop ? anilistBackdrop : (bhit?.path || anilistBackdrop)),
+      // 严格无语言：只接受无字图，缺失时回退 AniList/无字横图/占位，不偷偷换带字封面
+      poster: preferredPoster || (strictPoster ? (anilistPoster || noLangBackdrop) : (bgmCover || tmdbPoster || anilistPoster)),
+      backdrop: preferredBackdrop || (strictBackdrop ? (btl || anilistBackdrop) : (bhit?.path || anilistBackdrop)),
       mobilePoster: strictPoster
         ? (ptl || btl || anilistPoster || '')
         : (ptl || btl || tmdbPoster || bgmCover || anilistPoster || (bhit ? bhit.path : '')),
@@ -723,8 +724,15 @@ export default function MetaPage() {
             }`}
           >
           <div className="flex items-end gap-6">
-            <div className="h-[132px] w-[92px] shrink-0 overflow-hidden rounded-xl bg-surface-2 shadow-card ring-1 ring-black/30 lg:h-[250px] lg:w-[172px]">
-              {poster && <img src={poster.startsWith('http') ? posterSrc(poster, 342) : artSrc(poster, 342)} alt="" className="h-full w-full object-cover" />}
+            <div className="h-[132px] w-[92px] shrink-0 overflow-hidden rounded-xl bg-gradient-to-br from-[#2a2633] via-[#17181d] to-[#0c0d10] shadow-card ring-1 ring-black/30 lg:h-[250px] lg:w-[172px]">
+              {poster ? (
+                <img src={poster.startsWith('http') ? posterSrc(poster, 342) : artSrc(poster, 342)} alt="" className="h-full w-full object-cover" />
+              ) : (
+                <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-3 text-center">
+                  <span className="text-[9px] font-semibold uppercase tracking-[0.24em] text-white/25">Anime115</span>
+                  <span className="line-clamp-4 text-[12px] font-medium leading-snug text-white/60">{title}</span>
+                </div>
+              )}
             </div>
             <div className="min-w-0 flex-1 pb-1">
               <TitleLogo

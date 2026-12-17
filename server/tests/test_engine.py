@@ -283,7 +283,7 @@ def test_discover_week_groups_airing_items(monkeypatch, tmp_path):
     )
 
     payload = eng._discover_build()
-    assert payload["ver"] == 5
+    assert payload["ver"] == 6
     assert [d["weekday"] for d in payload["week"]] == [1, 2, 3, 4, 5, 6, 7]
     by_day = {d["weekday"]: d["items"] for d in payload["week"]}
     assert [it["bgm"] for it in by_day[1]] == [103, 102]
@@ -304,7 +304,7 @@ def test_discover_week_groups_airing_items(monkeypatch, tmp_path):
 
     async def check_cache():
         cached_old = await eng.discover()
-        assert cached_old["ver"] == 5 and len(cached_old["week"]) == 7
+        assert cached_old["ver"] == 6 and len(cached_old["week"]) == 7
 
     asyncio.run(check_cache())
 
@@ -355,22 +355,35 @@ def test_image_prefs_none_is_strict(monkeypatch, tmp_path):
     out = eng._apply_image_prefs(item, prefs)
     assert out["poster"] == "/anilist-cover.jpg" and out["poster_from"] == "anilist"
     assert out["backdrop"] == "/anilist-banner.jpg" and out["backdrop_from"] == "anilist"
-    no_anilist = {"poster_langs": {"zh": "/pzh.jpg"}, "backdrop_langs": {}, "poster": "/fallback.jpg", "backdrop": "/b.jpg"}
+    no_anilist = {"poster_langs": {"zh": "/pzh.jpg"}, "backdrop_langs": {"zh": "/bzh.jpg"}, "poster": "/fallback.jpg", "backdrop": "/bzh.jpg"}
     out2 = eng._apply_image_prefs(no_anilist, prefs)
     assert out2["poster"] == "" and out2["poster_from"] is None
     assert out2["backdrop"] == "" and out2["backdrop_from"] is None
+    # 缺少无字竖图时使用同作品的无字横图裁切，避免空白，但绝不使用带字语言图
+    backdrop_fallback = {
+        "poster_langs": {"zh": "/pzh.jpg", "ja": "/pja.jpg"},
+        "backdrop_langs": {"": "/b0.jpg", "zh": "/bzh.jpg"},
+        "poster": "/bgm-cover.jpg",
+        "backdrop": "/bzh.jpg",
+    }
+    out3 = eng._apply_image_prefs(backdrop_fallback, prefs)
+    assert out3["poster"] == "/b0.jpg" and out3["poster_from"] == "backdrop"
+    assert out3["backdrop"] == "/b0.jpg" and out3["backdrop_from"] == "tmdb"
+    # 有 AniList 竖图时仍优先用 AniList
+    out4 = eng._apply_image_prefs({**backdrop_fallback, "poster_anilist": "/anilist-cover.jpg"}, prefs)
+    assert out4["poster"] == "/anilist-cover.jpg" and out4["poster_from"] == "anilist"
 
 
-def test_discover_cache_ver5_hit(monkeypatch, tmp_path):
+def test_discover_cache_ver6_hit(monkeypatch, tmp_path):
     eng = make_engine(tmp_path, monkeypatch)
     eng.DISCOVER_CACHE = tmp_path / "cache" / "discover.json"
     eng.DISCOVER_CACHE.parent.mkdir(parents=True, exist_ok=True)
-    eng.DISCOVER_CACHE.write_text('{"ver": 5, "hero": [], "week": []}', "utf-8")
+    eng.DISCOVER_CACHE.write_text('{"ver": 6, "hero": [], "week": []}', "utf-8")
     calls = []
     orig = eng._discover_build
     monkeypatch.setattr(eng, "_discover_build", lambda: calls.append(1) or orig())
     out = asyncio.run(eng.discover())
-    assert out["ver"] == 5 and not calls
+    assert out["ver"] == 6 and not calls
 
 
 def _write_search_index(eng, items):

@@ -184,11 +184,18 @@ export default function HeroCarousel({ items, compact = false, className = '', o
                 e.stopPropagation()
                 detail()
               }}
-              className={`anim-hero-poster hidden shrink-0 cursor-pointer overflow-hidden rounded-lg bg-surface-2 shadow-card md:block ${
+              className={`anim-hero-poster hidden shrink-0 cursor-pointer overflow-hidden rounded-lg bg-gradient-to-br from-[#2a2633] via-[#17181d] to-[#0c0d10] shadow-card md:block ${
                 compact ? 'h-[220px] w-[150px]' : 'h-[280px] w-[180px]'
               }`}
             >
-              {poster && <img src={poster} alt="" className="h-full w-full object-cover" loading="eager" />}
+              {poster ? (
+                <img src={poster} alt="" className="h-full w-full object-cover" loading="eager" />
+              ) : (
+                <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-4 text-center">
+                  <span className="text-[9px] font-semibold uppercase tracking-[0.24em] text-white/25">Anime115</span>
+                  <span className="line-clamp-4 text-[13px] font-medium leading-snug text-white/60">{title}</span>
+                </div>
+              )}
             </div>
 
             <div className="min-w-0 flex-1 pb-0.5">

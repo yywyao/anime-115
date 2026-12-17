@@ -219,7 +219,9 @@ export default function ReleaseSheet({
     if (strictPoster) {
       if (meta?.poster_anilist) return meta.poster_anilist
       const p = (meta?.images?.poster || []).find((x) => x.lang === '')
-      return p?.path ? `https://image.tmdb.org/t/p/w342${p.path}` : undefined
+      if (p?.path) return `https://image.tmdb.org/t/p/w342${p.path}`
+      const b = (meta?.images?.backdrop || []).find((x) => x.lang === '')
+      return b?.path ? `https://image.tmdb.org/t/p/w342${b.path}` : undefined
     }
     const simg: any = meta?.subject?.images || {}
     const bg = simg.large || simg.medium || simg.common || ''

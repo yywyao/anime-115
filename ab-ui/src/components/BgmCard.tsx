@@ -95,8 +95,9 @@ function BgmCard({ item, overlay, onOpen }: BgmCardProps) {
               }`}
             />
           ) : (
-            <div className="absolute inset-0 grid place-items-center bg-gradient-to-br from-brand-900/40 via-[#151515] to-[#0d0d0d] text-2xl font-medium text-brand-300/35">
-              {title.slice(0, 1)}
+            <div className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-gradient-to-br from-[#2a2633] via-[#17181d] to-[#0c0d10] p-4 text-center">
+              <span className="text-[9px] font-semibold uppercase tracking-[0.24em] text-white/25">Anime115</span>
+              <span className="line-clamp-3 text-[13px] font-medium leading-snug text-white/60">{title}</span>
             </div>
           )}
           <div className="pointer-events-none absolute inset-x-0 bottom-0 h-1/2 bg-gradient-to-t from-black/70 to-transparent" />

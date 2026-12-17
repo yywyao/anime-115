@@ -2189,9 +2189,30 @@ class Engine:
         return None
 
     def _apply_image_prefs(self, item: dict[str, Any], prefs: dict[str, str] | None = None) -> dict[str, Any]:
-        """按 TMDB 图片语言偏好选择竖图/横图；无语言为严格模式，仅使用无字图，缺失时回退 AniList/占位。"""
+        """按 TMDB 图片语言偏好选择竖图/横图；无语言为严格模式，仅使用无字图，缺失时回退 AniList/无字横图/占位。"""
         prefs = prefs or self._tmdb_prefs()
         out = dict(item)
+        # 同一作品没有无字竖图时，优先用无字横图裁切填充，避免卡片/海报出现空白占位；不会回退到带字语言图
+        nl_backdrop = (
+            self._pick_lang_art(item.get("backdrop_langs"), "none")
+            or (item.get("backdrop_tl") if isinstance(item.get("backdrop_tl"), str) else "")
+            or item.get("backdrop_anilist")
+            or ""
+        )
+        b = self._pick_lang_art(item.get("backdrop_langs"), prefs["backdrop_lang"])
+        if b:
+            out["backdrop"] = b
+            out["backdrop_from"] = "tmdb"
+        elif prefs["backdrop_lang"] == "none":
+            if nl_backdrop:
+                out["backdrop"] = nl_backdrop
+                out["backdrop_from"] = "tmdb" if self._pick_lang_art(item.get("backdrop_langs"), "none") or item.get("backdrop_tl") else "anilist"
+            else:
+                out["backdrop"] = ""
+                out["backdrop_from"] = None
+        elif not item.get("backdrop") and item.get("backdrop_anilist"):
+            out["backdrop"] = item["backdrop_anilist"]
+            out["backdrop_from"] = "anilist"
         p = self._pick_lang_art(item.get("poster_langs"), prefs["poster_lang"])
         if p:
             out["poster"] = p
@@ -2200,26 +2221,15 @@ class Engine:
             if item.get("poster_anilist"):
                 out["poster"] = item["poster_anilist"]
                 out["poster_from"] = "anilist"
+            elif nl_backdrop:
+                out["poster"] = nl_backdrop
+                out["poster_from"] = "backdrop"
             else:
                 out["poster"] = ""
                 out["poster_from"] = None
         elif not item.get("poster") and item.get("poster_anilist"):
             out["poster"] = item["poster_anilist"]
             out["poster_from"] = "anilist"
-        b = self._pick_lang_art(item.get("backdrop_langs"), prefs["backdrop_lang"])
-        if b:
-            out["backdrop"] = b
-            out["backdrop_from"] = "tmdb"
-        elif prefs["backdrop_lang"] == "none":
-            if item.get("backdrop_anilist"):
-                out["backdrop"] = item["backdrop_anilist"]
-                out["backdrop_from"] = "anilist"
-            else:
-                out["backdrop"] = ""
-                out["backdrop_from"] = None
-        elif not item.get("backdrop") and item.get("backdrop_anilist"):
-            out["backdrop"] = item["backdrop_anilist"]
-            out["backdrop_from"] = "anilist"
         return out
 
     async def tmdb_status(self) -> dict[str, Any]:
@@ -2333,17 +2343,28 @@ class Engine:
                 if it.get(k):
                     data[k] = it.get(k)
             prefs = self._tmdb_prefs()
+            images = data.get("images") if isinstance(data.get("images"), dict) else {}
             bp = self._pick_lang_art(it.get("poster_langs"), prefs["poster_lang"])
             bb = self._pick_lang_art(it.get("backdrop_langs"), prefs["backdrop_lang"])
-            images = data.get("images") if isinstance(data.get("images"), dict) else {}
+            # 严格无语言且没有无字竖图时，用无字横图裁切填充竖图位，避免详情/卡片出现空白封面
+            if not bp and prefs["poster_lang"] == "none":
+                blst = images.get("backdrop") if isinstance(images.get("backdrop"), list) else []
+                nl_backdrop = (
+                    self._pick_lang_art(it.get("backdrop_langs"), "none")
+                    or (it.get("backdrop_tl") if isinstance(it.get("backdrop_tl"), str) else "")
+                    or (data.get("backdrop_tl") if isinstance(data.get("backdrop_tl"), str) else "")
+                    or next((x.get("path") for x in blst if isinstance(x, dict) and (x.get("lang") or "") == "" and x.get("path")), "")
+                )
+                if nl_backdrop:
+                    bp = nl_backdrop
             for key, cat, chosen in (("preferred_poster", "poster", bp), ("preferred_backdrop", "backdrop", bb)):
                 if chosen:
                     data[key] = chosen
                 elif prefs[cat + "_lang"] == "none":
-                    # 严格无语言：只允许无字 TMDB 图；不再回退带字图或 Bangumi 封面
+                    # 严格无语言：只允许无字 TMDB 图/AniList 兜底；不再回退带字图或 Bangumi 封面
                     lst = images.get(cat) if isinstance(images.get(cat), list) else []
                     hit = next((x.get("path") for x in lst if isinstance(x, dict) and (x.get("lang") or "") == "" and x.get("path")), "")
-                    data[key] = hit or ""
+                    data[key] = hit or (it.get(cat + "_tl") if isinstance(it.get(cat + "_tl"), str) else "") or ""
                 else:
                     want = prefs[cat + "_lang"]
                     lst = images.get(cat) if isinstance(images.get(cat), list) else []
@@ -3141,7 +3162,7 @@ class Engine:
                         break
 
         return {
-            "ver": 5,
+            "ver": 6,
             "generated_at": int(time.time()),
             "weekday": wd,
             "hero": hero,
@@ -3159,7 +3180,7 @@ class Engine:
         try:
             if self.DISCOVER_CACHE.is_file() and now - self.DISCOVER_CACHE.stat().st_mtime < self.DISCOVER_TTL:
                 cached = json.loads(self.DISCOVER_CACHE.read_text("utf-8"))
-                if isinstance(cached, dict) and "hero" in cached and cached.get("ver") == 5:
+                if isinstance(cached, dict) and "hero" in cached and cached.get("ver") == 6:
                     return cached
         except (OSError, ValueError):
             pass
