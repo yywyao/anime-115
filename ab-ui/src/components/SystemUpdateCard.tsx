@@ -13,6 +13,14 @@ function fmtAge(ts?: number) {
   return `${Math.floor(diff / 86400)} 天前`
 }
 
+function fmtUntil(ts?: number) {
+  if (!ts) return ''
+  const diff = Math.max(0, ts - Date.now() / 1000)
+  if (diff < 60) return '不到 1 分钟'
+  if (diff < 3600) return `${Math.ceil(diff / 60)} 分钟`
+  return `${Math.ceil(diff / 3600)} 小时`
+}
+
 export default function SystemUpdateCard() {
   const toast = useToast()
   const [st, setSt] = useState<UpdateStatus | null>(null)
@@ -48,8 +56,13 @@ export default function SystemUpdateCard() {
     try {
       const r = await api.checkUpdate()
       setSt(r)
-      if (r.has_update) toast.push(`发现新版本 v${r.latest}`, 'ok')
-      else toast.push('当前已是最新版本', 'ok')
+      if (r.last_error) {
+        toast.push(`GitHub 暂不可达：${r.last_error}`, 'err')
+      } else if (r.has_update) {
+        toast.push(`发现新版本 v${r.latest}`, 'ok')
+      } else {
+        toast.push('当前已是最新版本', 'ok')
+      }
     } catch (e: any) {
       toast.push(e?.message || '检查更新失败', 'err')
     } finally {
@@ -113,8 +126,23 @@ export default function SystemUpdateCard() {
         <span className={helper ? 'text-state-ok' : 'text-fg-4'}>
           {helper ? '● 宿主机更新助手已连接' : '○ 未检测到宿主机更新助手（仅可检查更新）'}
         </span>
-        {st?.checked_at ? <span>上次检查：{fmtAge(st.checked_at)}</span> : null}
+        {st?.checked_at ? <span>上次成功检查：{fmtAge(st.checked_at)}</span> : null}
+        {st?.stale && st.latest ? <span className="text-amber-300">（结果可能已过期）</span> : null}
       </div>
+
+      {st?.last_error ? (
+        <div
+          data-testid="update-check-error"
+          className="mt-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11.5px] leading-5 text-amber-200"
+        >
+          <div className="font-medium">GitHub 当前不可用：{st.last_error}</div>
+          <div className="mt-1 text-amber-200/80">
+            这通常是网络限制或匿名 API 限流，不影响搜索、详情、收藏等核心功能。
+            {st.next_retry_at ? `将在约 ${fmtUntil(st.next_retry_at)}后自动重试。` : ''}
+            {st.latest ? ' 下方仍保留上次成功检查到的版本信息。' : ' 可稍后点击“检查更新”重试，或在环境中配置镜像/代理与 GitHub Token。'}
+          </div>
+        </div>
+      ) : null}
 
       {st?.latest ? (
         <div className="mt-3 rounded-xl bg-surface-0/60 p-3">
