@@ -58,14 +58,16 @@ PY
   exit 1
 fi
 if [ "$PREV" = "-" ]; then PREV=""; fi
-if [ -z "$PREV" ]; then
-  PREV="$(python3 - "$BACKUP_DIR/manifest.env" <<'PY'
-import sys
-for line in open(sys.argv[1], encoding="utf-8"):
-    if line.startswith("CUR_VERSION="): print(line.split("=", 1)[1].strip()); break
+MANIFEST_PREV="$(python3 - "$BACKUP_DIR/manifest.env" <<'PY' || true
+import os, sys
+p = sys.argv[1]
+if os.path.isfile(p):
+    for line in open(p, encoding="utf-8"):
+        if line.startswith("CUR_VERSION="):
+            print(line.split("=", 1)[1].strip()); break
 PY
 )"
-fi
+if [ -n "$MANIFEST_PREV" ]; then PREV="$MANIFEST_PREV"; fi
 if [ -z "$PREV" ]; then
   echo "备份中缺少上一个版本信息" >&2
   exit 1
