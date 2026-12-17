@@ -43,3 +43,11 @@ META_DIR = STATE_DIR / "meta"
 RELEASES_DIR = STATE_DIR / "releases"
 SCOPE_FILE = STATE_DIR / "scope.json"
 COLLECTOR_STATUS = META_DIR / "collector-status.json"
+
+# 内置更新：Web 与宿主机更新助手通过该目录交换请求/状态
+UPDATE_DIR = STATE_DIR / "update"
+UPDATE_PREFS_FILE = UPDATE_DIR / "prefs.json"
+UPDATE_CHECK_FILE = UPDATE_DIR / "check.json"
+UPDATE_STATUS_FILE = UPDATE_DIR / "status.json"
+UPDATE_REQUEST_FILE = UPDATE_DIR / "request.json"
+UPDATE_HELPER_FILE = UPDATE_DIR / "helper.json"

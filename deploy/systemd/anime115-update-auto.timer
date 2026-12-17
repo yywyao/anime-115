@@ -1,5 +1,5 @@
 [Unit]
-Description=Daily anime115 update check
+Description=Daily anime115 auto-update check
 
 [Timer]
 OnCalendar=*-*-* 04:30:00

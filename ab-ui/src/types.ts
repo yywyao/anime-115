@@ -429,6 +429,46 @@ export interface NotifyTestResult {
   error?: string
 }
 
+export interface FeedbackReport {
+  ok: boolean
+  repo: string
+  generated_at: string
+  title: string
+  issue_url: string
+  issue_body: string
+  full_markdown: string
+  full_json: string
+  truncated: boolean
+  redacted: boolean
+}
+
+export interface UpdateStatus {
+  ok: boolean
+  current: string
+  latest: string | null
+  has_update: boolean
+  release_name: string
+  release_notes: string
+  release_url: string
+  published_at: string
+  checked_at: number
+  auto_update: boolean
+  helper_installed: boolean
+  helper_updated_at: number
+  state: string
+  busy: boolean
+  action: string
+  message: string
+  error: string
+  request_id: string
+  target_version: string
+  previous_version: string
+  started_at: number
+  finished_at: number
+  log_tail: string
+  repo: string
+}
+
 export interface SetupStatus {
   need_setup: boolean
   user?: string

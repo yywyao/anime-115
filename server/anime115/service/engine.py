@@ -83,6 +83,11 @@ def _norm_name(v: Any) -> str:
 
 # ---------------------------------------------------------------- 受控模糊搜索
 _SEARCH_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_SEARCH_CACHE_MAX = 240
+_SEARCH_API_TTL = 600
+_SEARCH_API_EMPTY_TTL = 120
+_SEARCH_API_TIMEOUT = 2.2
+_SEARCH_LOCAL_ENOUGH = 6
 _NON_JP_TAGS = {"国产", "国漫", "中国大陆", "大陆", "欧美", "美国", "法国", "迪士尼", "漫威"}
 _JP_TAGS = {"日本", "日漫", "日本动画", "日本动漫"}
 _JP_REGIONS = {"jp", "cn", "us", "other"}
@@ -132,27 +137,33 @@ def _fuzzy_score(q: str, name: str) -> int:
     if len(q) < 3:
         return 0
     maxd = 1 if len(q) <= 5 else 2
-    if abs(len(name) - len(q)) <= maxd:
+    # 先做低成本字符重叠预筛：编辑距离 <= maxd 的必要条件是至少共享 len(q)-maxd 个字符。
+    # 这能跳过大盘里绝大多数无关长标题，避免逐窗口编辑距离/SequenceMatcher 拖慢搜索。
+    q_set = set(q)
+    shared = sum(min(q.count(ch), name.count(ch)) for ch in q_set)
+    if abs(len(name) - len(q)) <= maxd and shared >= len(q) - maxd:
         d = _lev(q, name)
         if d <= maxd:
             return 78 - d * 4
-    for wl in (len(q) - 1, len(q), len(q) + 1):
-        if wl < 2 or wl > len(name) or abs(wl - len(q)) > maxd:
-            continue
-        best_d = maxd + 1
-        for i in range(0, len(name) - wl + 1):
-            d = _lev(q, name[i:i + wl])
-            if d < best_d:
-                best_d = d
-            if best_d == 0:
-                break
-        if best_d <= maxd:
-            return 72 - best_d * 4
-    sm = difflib.SequenceMatcher(None, q, name)
-    matched = sum(b.size for b in sm.get_matching_blocks())
-    cov = matched / len(q)
-    if matched >= 2 and cov >= 0.8 and len(name) <= len(q) * 1.8:
-        return 60 + int(cov * 10)
+    if shared >= len(q) - maxd and len(name) <= len(q) * 3 + 8:
+        for wl in (len(q) - 1, len(q), len(q) + 1):
+            if wl < 2 or wl > len(name) or abs(wl - len(q)) > maxd:
+                continue
+            best_d = maxd + 1
+            for i in range(0, len(name) - wl + 1):
+                d = _lev(q, name[i:i + wl])
+                if d < best_d:
+                    best_d = d
+                if best_d == 0:
+                    break
+            if best_d <= maxd:
+                return 72 - best_d * 4
+    if len(name) <= len(q) * 1.8 and shared >= int(len(q) * 0.8):
+        sm = difflib.SequenceMatcher(None, q, name)
+        matched = sum(b.size for b in sm.get_matching_blocks())
+        cov = matched / len(q)
+        if matched >= 2 and cov >= 0.8:
+            return 60 + int(cov * 10)
     return 0
 
 
@@ -248,6 +259,8 @@ class Engine:
         self._secrets: dict[str, Any] | None = None
         self.panel_cache: str | None = None
         self._cookie_probe_at = 0.0
+        self._search_index_cache: tuple[tuple[int, int], list[dict[str, Any]], dict[int, dict[str, Any]]] | None = None
+        self._search_api_cache: dict[str, tuple[float, list[dict[str, Any]], float]] = {}
 
     # ---------------------------------------------------------------- 基础
     @property
@@ -2315,28 +2328,85 @@ class Engine:
         return {"ok": False, "action": "subscribed", "subscription_id": sid,
                 "message": f"订阅已创建，但首次转存失败：{tmsg}" if tmsg else "订阅已创建，但首次转存未成功"}
 
-    async def search_bgm(self, q: str) -> dict[str, Any]:
-        keyword = (q or "").strip()
-        if not keyword:
-            return {"items": []}
-        nq = _search_norm(keyword)
-        if not nq:
-            return {"items": []}
-        now = time.time()
-        hit_cache = _SEARCH_CACHE.get(nq)
-        if hit_cache and now - hit_cache[0] < 600:
-            return hit_cache[1]
-
-        url = "https://api.bgm.tv/search/subject/%s?type=2&responseGroup=medium&max_results=20" % quote(keyword)
-        api_rows: list[dict[str, Any]] = []
+    def _load_search_index(self) -> tuple[list[dict[str, Any]], dict[int, dict[str, Any]]]:
+        """按 index.json 的 mtime/size 缓存本地搜索索引，避免每次请求重新解析大 JSON。"""
+        path = self.META_DIR / "index.json"
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(15.0), follow_redirects=True) as client:
+            st = path.stat()
+        except OSError:
+            return [], {}
+        stamp = (st.st_mtime_ns, st.st_size)
+        if self._search_index_cache and self._search_index_cache[0] == stamp:
+            return self._search_index_cache[1], self._search_index_cache[2]
+        entries: list[dict[str, Any]] = []
+        by: dict[int, dict[str, Any]] = {}
+        try:
+            data = json.loads(path.read_text("utf-8"))
+            items = data.get("items") or {}
+        except (OSError, ValueError):
+            items = {}
+        if isinstance(items, dict):
+            for it in items.values():
+                if not isinstance(it, dict) or not it.get("bgm"):
+                    continue
+                try:
+                    bid = int(it.get("bgm"))
+                except (TypeError, ValueError):
+                    continue
+                if bid <= 0:
+                    continue
+                tags = _str_tags(it.get("tags"))
+                names = [it.get("name"), it.get("name_cn")]
+                row = {
+                    "bgm": bid,
+                    "name": it.get("name"),
+                    "name_cn": it.get("name_cn"),
+                    "date": it.get("date"),
+                    "score": it.get("score"),
+                    "poster": it.get("poster"),
+                    "summary": (it.get("summary") or "")[:200],
+                    "tags": tags,
+                }
+                if isinstance(it.get("ratings"), dict):
+                    row["ratings"] = it["ratings"]
+                elif row.get("score"):
+                    row["ratings"] = {"bgm": row["score"], "tmdb": None, "mal": None, "anilist": None}
+                entries.append(
+                    {
+                        "bid": bid,
+                        "row": row,
+                        "tags": tags,
+                        "name_norms": tuple(_search_norm(n) for n in names if n),
+                        "tag_set": frozenset(_search_norm(t) for t in tags if t),
+                    }
+                )
+                by[bid] = row
+        self._search_index_cache = (stamp, entries, by)
+        return entries, by
+
+    def _remember_search(self, nq: str, result: dict[str, Any]) -> None:
+        if len(_SEARCH_CACHE) >= _SEARCH_CACHE_MAX and nq not in _SEARCH_CACHE:
+            oldest = min(_SEARCH_CACHE, key=lambda k: _SEARCH_CACHE[k][0])
+            _SEARCH_CACHE.pop(oldest, None)
+        _SEARCH_CACHE[nq] = (time.time(), result)
+
+    async def _fetch_bangumi_search(self, keyword: str, nq: str) -> list[dict[str, Any]]:
+        now = time.time()
+        cached = self._search_api_cache.get(nq)
+        if cached and now - cached[0] < cached[2]:
+            return [dict(x) for x in cached[1]]
+        url = "https://api.bgm.tv/search/subject/%s?type=2&responseGroup=medium&max_results=20" % quote(keyword)
+        rows: list[dict[str, Any]] = []
+        ok = False
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(_SEARCH_API_TIMEOUT), follow_redirects=True) as client:
                 resp = await client.get(url, headers={"User-Agent": "anime115-console/2.0"})
             if resp.status_code < 400:
+                ok = True
                 data = resp.json()
                 for it in data.get("list") or []:
                     images = it.get("images") or {}
-                    api_rows.append(
+                    rows.append(
                         {
                             "bgm": it.get("id"),
                             "name": it.get("name"),
@@ -2348,63 +2418,68 @@ class Engine:
                             "tags": _str_tags(it.get("tags")),
                         }
                     )
-        except httpx.HTTPError:
-            api_rows = []
+        except (httpx.HTTPError, ValueError):
+            ok = False
+        if ok:
+            ttl = _SEARCH_API_TTL if rows else _SEARCH_API_EMPTY_TTL
+            if len(self._search_api_cache) >= _SEARCH_CACHE_MAX and nq not in self._search_api_cache:
+                oldest = min(self._search_api_cache, key=lambda k: self._search_api_cache[k][0])
+                self._search_api_cache.pop(oldest, None)
+            self._search_api_cache[nq] = (now, rows, ttl)
+        return [dict(x) for x in rows]
 
-        try:
-            idx = json.loads((self.META_DIR / "index.json").read_text("utf-8"))
-            by = idx.get("items") or {}
-        except (OSError, ValueError):
-            by = {}
+    async def search_bgm(self, q: str) -> dict[str, Any]:
+        keyword = (q or "").strip()
+        if not keyword:
+            return {"items": []}
+        nq = _search_norm(keyword)
+        if not nq:
+            return {"items": []}
+        now = time.time()
+        hit_cache = _SEARCH_CACHE.get(nq)
+        if hit_cache and now - hit_cache[0] < _SEARCH_API_TTL:
+            return hit_cache[1]
 
+        entries, by = self._load_search_index()
         merged: dict[int, dict[str, Any]] = {}
-        for row in api_rows:
-            try:
-                bid = int(row.get("bgm") or 0)
-            except (TypeError, ValueError):
+        local_hits = 0
+        for ent in entries:
+            sc = max((_fuzzy_score(nq, n) for n in ent["name_norms"]), default=0)
+            if sc <= 0 and nq not in ent["tag_set"]:
                 continue
-            if bid <= 0:
-                continue
-            hit = by.get(str(bid)) or {}
-            if isinstance(hit, dict):
-                if isinstance(hit.get("ratings"), dict):
-                    row["ratings"] = hit["ratings"]
-                if hit.get("tags"):
-                    row["tags"] = _str_tags(hit.get("tags"))
-                if hit.get("poster"):
-                    row["poster"] = row.get("poster") or hit.get("poster")
-            if "ratings" not in row and row.get("score"):
-                row["ratings"] = {"bgm": row.get("score"), "tmdb": None, "mal": None, "anilist": None}
-            merged[bid] = row
+            row = dict(ent["row"])
+            row["tags"] = list(ent["tags"])
+            merged[ent["bid"]] = row
+            local_hits += 1
 
-        # 本地 index 也是候选：API 搜不到/返回不全时补充，并支持已有番剧别名
-        for k, it in by.items():
-            if not isinstance(it, dict) or not it.get("bgm"):
-                continue
+        # 本地命中充足时直接返回，不等待外部接口；不足时短暂等待 API 补充，失败/超时仅用本地结果。
+        if local_hits < _SEARCH_LOCAL_ENOUGH:
             try:
-                bid = int(it.get("bgm"))
-            except (TypeError, ValueError):
-                continue
-            if bid <= 0 or bid in merged:
-                continue
-            names = [it.get("name"), it.get("name_cn")]
-            if not any(_fuzzy_score(nq, _search_norm(n)) > 0 for n in names if n):
-                continue
-            row = {
-                "bgm": bid,
-                "name": it.get("name"),
-                "name_cn": it.get("name_cn"),
-                "date": it.get("date"),
-                "score": it.get("score"),
-                "poster": it.get("poster"),
-                "summary": (it.get("summary") or "")[:200],
-                "tags": _str_tags(it.get("tags")),
-            }
-            if isinstance(it.get("ratings"), dict):
-                row["ratings"] = it["ratings"]
-            elif row.get("score"):
-                row["ratings"] = {"bgm": row["score"], "tmdb": None, "mal": None, "anilist": None}
-            merged[bid] = row
+                api_rows = await asyncio.wait_for(
+                    self._fetch_bangumi_search(keyword, nq),
+                    timeout=_SEARCH_API_TIMEOUT + 0.4,
+                )
+            except (asyncio.TimeoutError, httpx.HTTPError, ValueError):
+                api_rows = []
+            for row in api_rows:
+                try:
+                    bid = int(row.get("bgm") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if bid <= 0:
+                    continue
+                hit = by.get(bid)
+                if hit:
+                    if isinstance(hit.get("ratings"), dict):
+                        row["ratings"] = hit["ratings"]
+                    if hit.get("tags"):
+                        row["tags"] = _str_tags(hit.get("tags"))
+                    if hit.get("poster"):
+                        row["poster"] = row.get("poster") or hit.get("poster")
+                if "ratings" not in row and row.get("score"):
+                    row["ratings"] = {"bgm": row.get("score"), "tmdb": None, "mal": None, "anilist": None}
+                if bid not in merged:
+                    merged[bid] = row
 
         scored: list[tuple[int, float, dict[str, Any]]] = []
         for row in merged.values():
@@ -2415,8 +2490,7 @@ class Engine:
             sc = max((_fuzzy_score(nq, _search_norm(n)) for n in names if n), default=0)
             if sc <= 0:
                 # 别名/常见称呼在 Bangumi 标签里（如 航海王 的「海贼王」标签）：仅在精确命中标签时采纳
-                tsc = max((_fuzzy_score(nq, _search_norm(t)) for t in row_tags if t), default=0)
-                if tsc >= 100:
+                if any(_search_norm(t) == nq for t in row_tags if t):
                     sc = 66
             if sc <= 0:
                 continue
@@ -2428,7 +2502,7 @@ class Engine:
             scored.append((sc, score, row))
         scored.sort(key=lambda x: (-x[0], -x[1], int(x[2].get("bgm") or 0)))
         result = {"items": [x[2] for x in scored[:24]], "query": keyword}
-        _SEARCH_CACHE[nq] = (now, result)
+        self._remember_search(nq, result)
         return result
 
     # ---------------------------------------------------------------- 全局订阅规则

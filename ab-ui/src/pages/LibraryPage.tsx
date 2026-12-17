@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api } from '../api'
 import type { BgmItem, DiscoverItem } from '../types'
 import BgmCard from '../components/BgmCard'
@@ -45,6 +45,26 @@ export default function LibraryPage() {
   const [done, setDone] = useState(false)
   const [err, setErr] = useState('')
   const inputRef = useRef<HTMLInputElement>(null)
+  const abortRef = useRef<AbortController | null>(null)
+  const seqRef = useRef(0)
+  const debounceRef = useRef<number | null>(null)
+
+  function cancelPending() {
+    if (debounceRef.current !== null) {
+      window.clearTimeout(debounceRef.current)
+      debounceRef.current = null
+    }
+    abortRef.current?.abort()
+    abortRef.current = null
+    seqRef.current += 1
+  }
+
+  useEffect(() => {
+    return () => {
+      if (debounceRef.current !== null) window.clearTimeout(debounceRef.current)
+      abortRef.current?.abort()
+    }
+  }, [])
 
   async function run(kwArg?: string) {
     const kw = (kwArg ?? q).trim()
@@ -52,17 +72,27 @@ export default function LibraryPage() {
       inputRef.current?.focus()
       return
     }
+    if (debounceRef.current !== null) {
+      window.clearTimeout(debounceRef.current)
+      debounceRef.current = null
+    }
+    abortRef.current?.abort()
+    const seq = ++seqRef.current
     setQ(kw)
     setErr('')
     const cached = readCache(kw)
     if (cached) {
       setItems(cached)
       setDone(true)
+      setBusy(false)
       return
     }
+    const ctrl = new AbortController()
+    abortRef.current = ctrl
     setBusy(true)
     try {
-      const r = await api.searchBgm(kw)
+      const r = await api.searchBgm(kw, ctrl.signal)
+      if (seq !== seqRef.current) return
       const list = r.items || []
       setItems(list)
       try {
@@ -72,12 +102,31 @@ export default function LibraryPage() {
       }
       setDone(true)
     } catch (e: any) {
+      if (seq !== seqRef.current || e?.name === 'AbortError') return
       setItems([])
       setDone(true)
       setErr(e?.message || '搜索失败，请稍后重试')
     } finally {
-      setBusy(false)
+      if (seq === seqRef.current) setBusy(false)
     }
+  }
+
+  function onQueryChange(value: string) {
+    setQ(value)
+    if (debounceRef.current !== null) window.clearTimeout(debounceRef.current)
+    const kw = value.trim()
+    if (!kw) {
+      cancelPending()
+      setBusy(false)
+      setDone(false)
+      setItems([])
+      setErr('')
+      return
+    }
+    debounceRef.current = window.setTimeout(() => {
+      debounceRef.current = null
+      run(value)
+    }, 280)
   }
 
   return (
@@ -101,7 +150,7 @@ export default function LibraryPage() {
             <input
               ref={inputRef}
               value={q}
-              onChange={(e) => setQ(e.target.value)}
+              onChange={(e) => onQueryChange(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') run()
               }}
@@ -112,10 +161,12 @@ export default function LibraryPage() {
             {q && (
               <button
                 onClick={() => {
+                  cancelPending()
                   setQ('')
                   setDone(false)
                   setItems([])
                   setErr('')
+                  setBusy(false)
                   inputRef.current?.focus()
                 }}
                 className="grid h-6 w-6 shrink-0 place-items-center rounded-full text-fg-4 transition-colors hover:bg-surface-4 hover:text-fg-1"
@@ -178,9 +229,12 @@ export default function LibraryPage() {
               <button
                 className="btn-secondary btn-sm"
                 onClick={() => {
+                  cancelPending()
                   setQ('')
                   setDone(false)
                   setItems([])
+                  setErr('')
+                  setBusy(false)
                   inputRef.current?.focus()
                 }}
               >

@@ -27,7 +27,7 @@ if str(BASE_DIR) not in sys.path:
 from fastapi import Depends, FastAPI, HTTPException, Request  # noqa: E402
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse  # noqa: E402
 
-from anime115 import __version__, auth, paths  # noqa: E402
+from anime115 import __version__, auth, logbuf, paths  # noqa: E402
 from anime115.bangumi import BangumiError, BangumiService  # noqa: E402
 from anime115.runtime import Ctx, Settings  # noqa: E402
 from anime115.service.bangumi_router import build_bangumi_router  # noqa: E402
@@ -37,6 +37,7 @@ from anime115.store import FileKV  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("anime115")
+logbuf.install(logging.getLogger())
 
 auth.init(paths.ACCOUNT_DIR)
 

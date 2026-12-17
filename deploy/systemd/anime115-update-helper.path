@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch anime115 update request file
+
+[Path]
+PathChanged=/data/state/update/request.json
+PathExists=/data/state/update/request.json
+Unit=anime115-update-helper.service
+
+[Install]
+WantedBy=paths.target

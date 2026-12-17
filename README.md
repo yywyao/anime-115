@@ -22,7 +22,9 @@ docker compose -f compose.example.yaml up -d web collector
 curl -sS http://127.0.0.1:7897/healthz
 ```
 
-首次启动 collector 会自动导入随包映射 seed，之后自动抓取新番元数据、蜜柑 RSS 与 AniList 兜底信息；未配置 TMDB Key 时使用 Bangumi 封面与 AniList 横幅，在设置页配置 TMDB Key 后自动升级为多语言 TMDB 图片。长期无人值守升级可参考 `deploy/update.sh` 与 `deploy/systemd/`。
+首次启动 collector 会自动导入随包映射 seed，之后自动抓取新番元数据、蜜柑 RSS 与 AniList 兜底信息；未配置 TMDB Key 时使用 Bangumi 封面与 AniList 横幅，在设置页配置 TMDB Key 后自动升级为多语言 TMDB 图片。
+
+设置页内置「系统更新」（GitHub Releases 检查、一键更新/回退/自动更新开关，需安装 `deploy/update-helper.sh` 宿主机助手，默认关闭自动更新）与「帮助与反馈」（自动脱敏诊断报告，一键打开预填 GitHub Issue 页面）。
 
 前端构建产物需放入 `web/`（或把 `ab-ui/dist/` 复制为 `web/`），反向代理参考 `deploy/Caddyfile.example`。详细说明见 `deploy/README.md` 与 `server/README.md`。
 

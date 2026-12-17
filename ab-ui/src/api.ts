@@ -25,6 +25,8 @@ import type {
   SubscriptionResponse,
   TasksResponse,
   TransferResponse,
+  UpdateStatus,
+  FeedbackReport,
 } from './types'
 
 const API = '/api/v1'
@@ -153,8 +155,51 @@ export const api = {
     })
   },
 
-  searchBgm(q: string): Promise<{ items: BgmItem[] }> {
-    return request(`${APP}/search2?q=${encodeURIComponent(q)}`)
+  searchBgm(q: string, signal?: AbortSignal): Promise<{ items: BgmItem[] }> {
+    return request(`${APP}/search2?q=${encodeURIComponent(q)}`, { signal })
+  },
+
+  systemUpdate(): Promise<UpdateStatus> {
+    return request(`${APP}/system/update`)
+  },
+
+  checkUpdate(): Promise<UpdateStatus> {
+    return request(`${APP}/system/update/check`, { method: 'POST', body: '{}' })
+  },
+
+  saveUpdatePrefs(auto_update: boolean): Promise<UpdateStatus> {
+    return request(`${APP}/system/update/prefs`, {
+      method: 'POST',
+      body: JSON.stringify({ auto_update }),
+    })
+  },
+
+  applyUpdate(target_version?: string): Promise<UpdateStatus> {
+    return request(`${APP}/system/update/apply`, {
+      method: 'POST',
+      body: JSON.stringify({ target_version: target_version || null }),
+    })
+  },
+
+  rollbackUpdate(): Promise<UpdateStatus> {
+    return request(`${APP}/system/update/rollback`, { method: 'POST', body: '{}' })
+  },
+
+  createFeedback(payload: {
+    category: string
+    title: string
+    description: string
+    steps?: string
+    expected?: string
+    contact?: string
+    page_url?: string
+    user_agent?: string
+    browser_errors?: string[]
+  }): Promise<FeedbackReport> {
+    return request(`${APP}/feedback`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
   },
 
   discover(): Promise<DiscoverResponse> {

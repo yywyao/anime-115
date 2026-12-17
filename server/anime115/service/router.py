@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from .clients import ServiceError
+from . import feedback, maintenance
 
 
 def describe(exc: Exception) -> str:
@@ -120,6 +121,26 @@ class SuggestBody(BaseModel):
 
 class TmdbBody(BaseModel):
     key: str
+
+
+class UpdatePrefsBody(BaseModel):
+    auto_update: bool = False
+
+
+class UpdateApplyBody(BaseModel):
+    target_version: str | None = None
+
+
+class FeedbackBody(BaseModel):
+    category: str = "bug"
+    title: str = ""
+    description: str = ""
+    steps: str = ""
+    expected: str = ""
+    contact: str = ""
+    page_url: str = ""
+    user_agent: str = ""
+    browser_errors: list[str] = Field(default_factory=list)
 
 
 def build_router(engine) -> APIRouter:
@@ -429,6 +450,39 @@ def build_router(engine) -> APIRouter:
             return await engine.retry_task(body.tid)
         except ServiceError as exc:
             raise HTTPException(status_code=400, detail=describe(exc)) from exc
+
+    @router.get("/system/update")
+    async def system_update() -> dict[str, Any]:
+        return await maintenance.update_status()
+
+    @router.post("/system/update/check")
+    async def system_update_check() -> dict[str, Any]:
+        try:
+            return await maintenance.check_update(force=True)
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/system/update/prefs")
+    async def system_update_prefs(body: UpdatePrefsBody) -> dict[str, Any]:
+        return await maintenance.set_update_prefs(body.auto_update)
+
+    @router.post("/system/update/apply")
+    async def system_update_apply(body: UpdateApplyBody | None = None) -> dict[str, Any]:
+        try:
+            return await maintenance.request_update("update", body.target_version if body else None)
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/system/update/rollback")
+    async def system_update_rollback() -> dict[str, Any]:
+        try:
+            return await maintenance.request_update("rollback")
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/feedback")
+    async def feedback_create(body: FeedbackBody) -> dict[str, Any]:
+        return await feedback.build_feedback(engine, body.model_dump())
 
     @router.post("/poll")
     async def poll() -> dict[str, Any]:

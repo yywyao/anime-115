@@ -1,0 +1,10 @@
+[Unit]
+Description=anime115 automatic update check
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/anime115-update.env
+ExecStart=/opt/anime115-update/update-helper.sh --auto
+Nice=10

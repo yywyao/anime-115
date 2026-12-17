@@ -345,3 +345,82 @@ def test_discover_cache_ver5_hit(monkeypatch, tmp_path):
     monkeypatch.setattr(eng, "_discover_build", lambda: calls.append(1) or orig())
     out = asyncio.run(eng.discover())
     assert out["ver"] == 5 and not calls
+
+
+def _write_search_index(eng, items):
+    eng.META_DIR.mkdir(parents=True, exist_ok=True)
+    (eng.META_DIR / "index.json").write_text(
+        json.dumps({"items": {str(x["bgm"]): x for x in items}}, ensure_ascii=False), "utf-8"
+    )
+
+
+def test_search_local_enough_skips_external_and_caches_index(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+    engine_mod._SEARCH_CACHE.clear()
+    items = [
+        {"bgm": i, "name": f"葬送的芙莉莲 {i}", "name_cn": "葬送的芙莉莲", "poster": "/p.jpg", "score": 9.0 - i * 0.1}
+        for i in range(1, 8)
+    ]
+    items.append({"bgm": 99, "name": "国产动画", "name_cn": "国产动画", "tags": ["国产"]})
+    _write_search_index(eng, items)
+    entries1, _ = eng._load_search_index()
+    entries2, _ = eng._load_search_index()
+    assert entries1 is entries2
+
+    async def should_not_call(keyword, nq):
+        raise AssertionError("local results enough should not call Bangumi API")
+
+    monkeypatch.setattr(eng, "_fetch_bangumi_search", should_not_call)
+    out = asyncio.run(eng.search_bgm("芙莉莲"))
+    assert len(out["items"]) == 7
+    assert all(not x["name"].startswith("国产") for x in out["items"])
+
+    # 索引文件 mtime 变化后缓存失效
+    time.sleep(0.01)
+    _write_search_index(eng, items[:2])
+    entries3, _ = eng._load_search_index()
+    assert entries3 is not entries1 and len(entries3) == 2
+
+
+def test_search_external_timeout_falls_back_to_local(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+    engine_mod._SEARCH_CACHE.clear()
+    _write_search_index(eng, [{"bgm": 1, "name": "芙莉莲", "name_cn": "葬送的芙莉莲", "poster": "/p.jpg"}])
+
+    async def slow_api(keyword, nq):
+        await asyncio.sleep(1.0)
+        return []
+
+    monkeypatch.setattr(eng, "_fetch_bangumi_search", slow_api)
+    monkeypatch.setattr(engine_mod, "_SEARCH_API_TIMEOUT", 0.05)
+    t0 = time.monotonic()
+    out = asyncio.run(eng.search_bgm("芙莉莲"))
+    assert time.monotonic() - t0 < 0.7
+    assert len(out["items"]) == 1 and out["items"][0]["bgm"] == 1
+
+
+def test_search_bangumi_response_cached(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+    calls = []
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"list": [{"id": 10, "name": "葬送的芙莉莲", "name_cn": "葬送的芙莉莲", "rating": {"score": 9.2}}]}
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, headers=None):
+            calls.append(url)
+            return FakeResp()
+
+    monkeypatch.setattr(engine_mod.httpx, "AsyncClient", lambda *a, **k: FakeClient())
+    r1 = asyncio.run(eng._fetch_bangumi_search("芙莉莲", "芙莉莲"))
+    r2 = asyncio.run(eng._fetch_bangumi_search("芙莉莲", "芙莉莲"))
+    assert len(calls) == 1 and r1 == r2 and r1[0]["bgm"] == 10

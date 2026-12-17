@@ -3,6 +3,7 @@ p29-work/
 p30-work/
 release/
 artifacts/
+dist/
 *.tgz
 *.zip
 *.bak

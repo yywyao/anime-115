@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api'
 import { useToast } from '../App'
 import BangumiCard from '../components/BangumiCard'
+import SystemUpdateCard from '../components/SystemUpdateCard'
+import FeedbackCard from '../components/FeedbackCard'
 import type { NotifyStatus, PluginStatus } from '../types'
 
 function StepList({ status }: { status: PluginStatus }) {
@@ -570,6 +572,10 @@ export default function SettingsPage() {
           </div>
         </form>
       </section>
+
+      {/* 系统更新 / 日志反馈 */}
+      <SystemUpdateCard />
+      <FeedbackCard />
 
       {/* 面板二选一 */}
       <section className="card mb-4">

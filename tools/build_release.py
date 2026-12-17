@@ -2,7 +2,7 @@
 """构建可对外分发的 anime115 发布包（只含公开代码、构建产物、测试与脱敏模板）。
 
 用法：
-  python tools/build_release.py [--version 2.6.0] [--out p34-work/release]
+  python tools/build_release.py [--version 2.7.0] [--out dist/release]
 产出：
   <out>/anime115-<version>/...（干净目录）
   <out>/anime115-<version>.tar.gz
@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # 根目录白名单（只收这些公开文件/目录）
 ROOT_FILES = [".gitignore", "README.md", "CHANGELOG.md"]
-ROOT_DIRS = ["server", "ab-ui", "collector", "deploy"]
+ROOT_DIRS = [".github", "server", "ab-ui", "collector", "deploy"]
 TOOLS_FILES = ["ci.sh", "ci.ps1", "build_release.py"]
 
 # 所有目录通用排除
@@ -133,8 +133,8 @@ def build(version: str, out: Path) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--version", default="2.6.0")
-    ap.add_argument("--out", default="p34-work/release")
+    ap.add_argument("--version", default="2.7.0")
+    ap.add_argument("--out", default="dist/release")
     args = ap.parse_args()
     build(args.version, (ROOT / args.out) if not Path(args.out).is_absolute() else Path(args.out))
     return 0

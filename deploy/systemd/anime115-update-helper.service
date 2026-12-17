@@ -1,0 +1,10 @@
+[Unit]
+Description=anime115 host update helper (process panel requests)
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/anime115-update.env
+ExecStart=/opt/anime115-update/update-helper.sh
+Nice=10

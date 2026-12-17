@@ -1,4 +1,4 @@
-# anime115 服务端（v2.6）
+# anime115 服务端（v2.7）
 
 anime115 门户的自有后端：FastAPI 单进程同时提供 Web 页面、账号系统、REST 接口、Bangumi 集成与后台转存引擎。
 
@@ -27,7 +27,10 @@ server/
       bangumi_router.py Bangumi 业务路由（/api/v1/anime115/bangumi/*）
       clients.py        Pan115 / PanClient（alist、openlist）
       naming.py         文件名解析与规范化（含中文季标 / 集范围）
+      maintenance.py    内置更新状态、GitHub 版本检查与更新助手请求队列
+      feedback.py       日志反馈脱敏与 GitHub Issue 报告
       bencode.py        .torrent → 磁力链
+    logbuf.py           最近告警/错误环形缓冲（供反馈摘要使用）
       notify.py         Telegram 通知（配置存 kv.notify_cfg）
 ```
 
