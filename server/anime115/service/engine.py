@@ -2210,7 +2210,8 @@ class Engine:
         return None
 
     def _cover_prefs_file(self) -> Path:
-        return self.META_DIR / "cover-prefs.json"
+        # 状态根目录由 Web 容器可写（meta 目录归采集器所有，权限隔离）
+        return self.TMDB_PREFS_FILE.parent / "cover-prefs.json"
 
     @staticmethod
     def _cover_prefs_default() -> dict[str, Any]:
