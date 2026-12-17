@@ -139,7 +139,7 @@ cd ab-ui && npm ci && npm run build
 
 ## 致谢
 
-感谢 [AutoBangumi](https://github.com/EstrellaXD/Auto_Bangumi)、[Seanime](https://github.com/5rahim/seanime) 及各数据来源项目。
+感谢 [AutoBangumi](https://github.com/EstrellaXD/Auto_Bangumi)及各数据来源项目。
 
 ## 免责声明
 
