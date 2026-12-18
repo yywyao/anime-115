@@ -12,6 +12,7 @@ import asyncio
 import difflib
 import hashlib
 import json
+import logging
 import os
 import random
 from urllib.parse import quote
@@ -3286,8 +3287,11 @@ class Engine:
                             "tags": _str_tags(it.get("tags")),
                         }
                     )
-        except (httpx.HTTPError, ValueError, OSError):
+        except Exception as exc:  # noqa: BLE001
             ok = False
+            logging.getLogger("anime115").warning(
+                "Bangumi 搜索接口失败（%s）：%s", type(exc).__name__, str(exc)[:160]
+            )
         if ok:
             ttl = _SEARCH_API_TTL if rows else _SEARCH_API_EMPTY_TTL
             if len(self._search_api_cache) >= _SEARCH_CACHE_MAX and nq not in self._search_api_cache:
