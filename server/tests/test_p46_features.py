@@ -370,3 +370,23 @@ def test_meta_missing_returns_pending_200_instead_of_404():
     r = TestClient(app).get("/api/meta/611077")
     assert r.status_code == 200
     assert r.json() == {"bgm": 611077, "pending": True}
+
+def test_update_check_bypasses_generic_http_cache(monkeypatch):
+    from anime115.service import maintenance
+
+    calls = []
+    class _Resp:
+        status_code = 200
+        headers = {}
+        def json(self):
+            return {"tag_name": "v4.4.1", "name": "anime115 v4.4.1", "body": "fix", "html_url": "https://example.invalid/r"}
+    class _Hub:
+        async def get(self, source, url, **kwargs):
+            calls.append({"source": source, "url": url, **kwargs})
+            return _Resp()
+    monkeypatch.setattr(maintenance.net, "get_hub", lambda: _Hub())
+    data = asyncio.run(maintenance._fetch_latest_release())
+    assert data["latest"] == "4.4.1"
+    assert calls and calls[0]["source"] == "github"
+    assert calls[0].get("use_cache") is False
+    assert "cache_ttl" not in calls[0]

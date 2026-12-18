@@ -88,8 +88,9 @@ def _classify_github_error(message: str) -> str:
 async def _github_json(url: str) -> Any:
     headers = _github_headers()
     try:
-        resp = await net.get_hub().get("github", url, headers=headers, cache_ttl=6 * 3600,
-                                       negative_ttl=1800, stale_ttl=7 * 86400)
+        # 更新检查不能复用通用 GitHub 长缓存（6 小时）：新版本刚发布时，旧的 release/latest
+        # 响应会让「检查更新」误报已是最新。频控由本地 update/check.json 的 10 分钟 TTL 负责。
+        resp = await net.get_hub().get("github", url, headers=headers, use_cache=False)
     except httpx.HTTPError as exc:
         raise ServiceError("无法连接 GitHub（网络超时或连接被重置）") from exc
     if resp.status_code in (403, 429):
