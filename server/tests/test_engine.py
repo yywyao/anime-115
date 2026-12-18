@@ -203,6 +203,41 @@ def test_subscribe_rejects_bad_rss_url(monkeypatch, tmp_path):
     asyncio.run(run())
 
 
+def test_bgm_finished_unreleased_upcoming_not_ended(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+    meta_dir = eng.META_DIR
+    meta_dir.mkdir(parents=True, exist_ok=True)
+
+    def put(bgm, subject):
+        (meta_dir / f"{bgm}.json").write_text(
+            json.dumps({"bgm": bgm, "subject": subject}, ensure_ascii=False), "utf-8"
+        )
+
+    put(1, {"date": None, "eps": 0, "infobox": [{"key": "放送开始", "value": "2099年10月"}]})
+    put(2, {"date": None, "eps": 0, "infobox": [{"key": "放送开始", "value": "*"}]})
+    put(3, {"date": "1999-09-29", "eps": 28})
+    put(4, {"date": None, "eps": 10})
+    (meta_dir / "index.json").write_text(
+        json.dumps(
+            {
+                "items": {
+                    "1": {"air_weekday": None},
+                    "2": {"air_weekday": None},
+                    "3": {"air_weekday": None},
+                    "4": {"air_weekday": 1},
+                }
+            }
+        ),
+        "utf-8",
+    )
+
+    assert eng._meta_premiere_date({"subject": {"infobox": [{"key": "放送开始", "value": "2027年10月"}]}}) == "2027-10-01"
+    assert eng._bgm_finished(1) is None
+    assert eng._bgm_finished(2) is None
+    assert eng._bgm_finished(3) is True
+    assert eng._bgm_finished(4) is False
+
+
 def test_bangumi_follow_fallback_search_rss(monkeypatch, tmp_path):
     eng = make_engine(tmp_path, monkeypatch)
     meta_dir = tmp_path / "meta"
