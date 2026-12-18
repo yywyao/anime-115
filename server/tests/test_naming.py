@@ -96,3 +96,11 @@ def test_subtitle_detection_and_language_tag():
     assert naming.subtitle_lang_tag("Show - 01 [CHT].ass") == "CHT"
     assert naming.subtitle_lang_tag("Show - 01 [JPSC].ass") == "CHS&JP"
     assert naming.subtitle_lang_tag("Show - 01 [zh-Hant].ass") == "CHT"
+
+def test_season_from_title_without_episode_marker():
+    """标题里只有「第二季」、集号在独立括号里时也要识别季数（采集器与服务端一致）。"""
+    info = naming.parse_release("【幻樱字幕组】【4月新番】【间谍过家家 第二季】【01】【BIG5_MP4】【1280X720】")
+    assert info.season == 2
+    assert info.episode == 1
+    assert naming.season_from_title("药屋少女的呢喃 第2季") == 2
+    assert naming.season_from_title("Spy x Family Season 2") == 2
