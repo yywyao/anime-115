@@ -1288,8 +1288,33 @@ class Engine:
         except (OSError, ValueError):
             return None
 
+    @staticmethod
+    def _meta_premiere_date(meta: dict[str, Any]) -> str:
+        subject = meta.get("subject") if isinstance(meta.get("subject"), dict) else {}
+        direct = str(subject.get("date") or "").strip()
+        if direct:
+            return direct[:10]
+        for item in subject.get("infobox") or []:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("key") or "").strip() not in ("放送开始", "放送日期", "首播", "上映日", "上映日期"):
+                continue
+            m = re.search(
+                r"(\d{4})\s*(?:年|[./-])\s*(\d{1,2})(?:\s*(?:月|[./-])\s*(\d{1,2}))?",
+                str(item.get("value") or ""),
+            )
+            if not m:
+                continue
+            try:
+                year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3) or 1)
+            except ValueError:
+                continue
+            if 1 <= month <= 12 and 1 <= day <= 31:
+                return f"{year:04d}-{month:02d}-{day:02d}"
+        return ""
+
     def _bgm_finished(self, bgm: Any) -> bool | None:
-        """True=已完结（不在放送日历）；False=在播；None=未知（没 bgm 或 meta 未导出）。"""
+        """True=已完结（不在放送日历且已开播）；False=在播；None=未知或未开播。"""
         try:
             n = int(bgm)
         except (TypeError, ValueError):
@@ -1306,7 +1331,19 @@ class Engine:
             wd = meta.get("air_weekday")
         else:
             return None
-        return not bool(wd)
+        if wd:
+            return False
+        premiere = self._meta_premiere_date(meta)
+        if premiere:
+            from datetime import date
+
+            if premiere > date.today().isoformat():
+                return None
+            return True
+        subject = meta.get("subject") if isinstance(meta.get("subject"), dict) else {}
+        if subject and not subject.get("eps") and not subject.get("total_episodes"):
+            return None
+        return True
 
     async def group_rank(self, limit: int = 120) -> dict[str, Any]:
         try:
