@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { api, artSrc } from '../api'
+import { fetchCollections, patchCollectionsCache, peekCollections } from '../collectionCache'
 import { useToast } from '../App'
 import { CardSkeleton } from '../components/Skeleton'
 import StateBlock from '../components/StateBlock'
@@ -20,6 +21,17 @@ const PAGE_SIZE = 48
 const STATUS_NAMES: Record<number, string> = { 1: '想看', 2: '看过', 3: '在看', 4: '搁置', 5: '抛弃' }
 
 type SortKey = 'recent' | 'rate' | 'title'
+
+/** 跨路由保留筛选、分页与滚动位置；配合 collectionCache 让详情页返回时无感恢复 */
+const viewState: { tab: string; query: string; sort: SortKey; page: number; scrollTop: number } = {
+  tab: 'all',
+  query: '',
+  sort: 'recent',
+  page: 1,
+  scrollTop: 0,
+}
+
+const loadedPosters = new Set<string>()
 
 const ACTION_NAMES: Record<string, string> = {
   scope: '加入追番范围',
@@ -43,9 +55,9 @@ function CollectionCard({
   onPatch: (bgm: number, patch: { type?: number; rate?: number }) => void
 }) {
   const nav = useNavigate()
-  const [loaded, setLoaded] = useState(false)
   const title = titleOf(item)
   const poster = artSrc(item.poster, 342)
+  const [loaded, setLoaded] = useState(() => Boolean(poster && loadedPosters.has(poster)))
 
   return (
     <div className="group/card">
@@ -67,7 +79,10 @@ function CollectionCard({
               alt=""
               loading="lazy"
               decoding="async"
-              onLoad={() => setLoaded(true)}
+              onLoad={() => {
+                loadedPosters.add(poster)
+                setLoaded(true)
+              }}
               className={`absolute inset-0 h-full w-full object-cover transition-[transform,opacity] duration-[400ms] ease-out group-hover/card:scale-[1.04] ${
                 loaded ? 'opacity-100' : 'opacity-0 scale-[0.97]'
               }`}
@@ -132,28 +147,63 @@ function CollectionCard({
 
 export default function CollectionPage() {
   const toast = useToast()
-  const [items, setItems] = useState<CollectionItem[]>([])
-  const [bound, setBound] = useState<boolean>(true)
-  const [loading, setLoading] = useState(true)
+  const [initial] = useState(() => peekCollections(true))
+  const [items, setItems] = useState<CollectionItem[]>(() => initial?.items || [])
+  const [bound, setBound] = useState<boolean>(() => (initial ? initial.bound !== false : true))
+  const [loading, setLoading] = useState(!initial)
   const [err, setErr] = useState('')
-  const [tab, setTab] = useState('all')
+  const [tab, setTab] = useState(viewState.tab)
   const [busyBgm, setBusyBgm] = useState<number | null>(null)
-  const [query, setQuery] = useState('')
-  const [sort, setSort] = useState<SortKey>('recent')
-  const [page, setPage] = useState(1)
+  const [query, setQuery] = useState(viewState.query)
+  const [sort, setSort] = useState<SortKey>(viewState.sort)
+  const [page, setPage] = useState(viewState.page)
+
+  const filterKey = `${tab}\u0000${query}\u0000${sort}`
+  const prevFilterKey = useRef(filterKey)
+  useEffect(() => {
+    if (prevFilterKey.current === filterKey) return
+    prevFilterKey.current = filterKey
+    setPage(1)
+  }, [filterKey])
 
   useEffect(() => {
-    setPage(1)
-  }, [tab, query, sort])
+    viewState.tab = tab
+    viewState.query = query
+    viewState.sort = sort
+    viewState.page = page
+  }, [tab, query, sort, page])
 
-  const load = useCallback(async () => {
+  useEffect(() => {
+    const scroller = document.querySelector('main')
+    if (!scroller) return
+    const onScroll = () => {
+      viewState.scrollTop = scroller.scrollTop
+    }
+    scroller.addEventListener('scroll', onScroll, { passive: true })
+    let raf1 = 0
+    let raf2 = 0
+    raf1 = requestAnimationFrame(() => {
+      if (viewState.scrollTop > 0) scroller.scrollTop = viewState.scrollTop
+      raf2 = requestAnimationFrame(() => {
+        if (viewState.scrollTop > 0) scroller.scrollTop = viewState.scrollTop
+      })
+    })
+    return () => {
+      cancelAnimationFrame(raf1)
+      cancelAnimationFrame(raf2)
+      scroller.removeEventListener('scroll', onScroll)
+    }
+  }, [])
+
+  const load = useCallback(async (force = false) => {
     setErr('')
+    if (force) setLoading(true)
     try {
-      const res = await api.bangumiCollections()
+      const res = await fetchCollections(force)
       setItems(res.items || [])
       setBound(res.bound !== false)
     } catch (e: any) {
-      setErr(e?.message || '加载收藏失败')
+      if (force || !peekCollections(true)) setErr(e?.message || '加载收藏失败')
     } finally {
       setLoading(false)
     }
@@ -205,7 +255,9 @@ export default function CollectionPage() {
     setBusyBgm(bgm)
     try {
       const res = await api.bangumiSetCollection({ bgm, ...p })
-      setItems((list) => list.map((it) => (it.bgm === bgm ? { ...it, ...res.item } : it)))
+      const nextItem = res.item || null
+      setItems((list) => list.map((it) => (it.bgm === bgm ? { ...it, ...nextItem } : it)))
+      patchCollectionsCache(bgm, nextItem)
       if (res.push_error) {
         toast.push(`已保存到本地，Bangumi 同步失败：${res.push_error}`, 'err')
       } else if (res.action && res.action.action && res.action.action !== 'none') {
@@ -250,7 +302,7 @@ export default function CollectionPage() {
         <div className="page-sticky-inner">
           <div className="flex items-center justify-between gap-3">
             <h1 className="page-title">我的收藏</h1>
-            <button className="btn-ghost btn-sm" onClick={() => load()} disabled={loading}>
+            <button className="btn-ghost btn-sm" onClick={() => load(true)} disabled={loading}>
               刷新
             </button>
           </div>
@@ -307,7 +359,7 @@ export default function CollectionPage() {
             title="收藏列表没加载出来"
             desc={err}
             action={
-              <button className="btn-secondary btn-sm" onClick={() => load()}>
+              <button className="btn-secondary btn-sm" onClick={() => load(true)}>
                 重试
               </button>
             }

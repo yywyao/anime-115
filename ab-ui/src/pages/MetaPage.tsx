@@ -14,7 +14,7 @@ import CollectionBar from '../components/CollectionBar'
 import TitleLogo from '../components/TitleLogo'
 import StateBlock from '../components/StateBlock'
 import Icon from '../components/Icon'
-import { pickGenres } from '../metaFormat'
+import { pickGenres, subjectPremiereDate } from '../metaFormat'
 import { releaseSpan } from '../releaseUtils'
 
 type TabId = 'groups' | 'characters' | 'relations'
@@ -501,6 +501,7 @@ export default function MetaPage() {
   }
 
   const s = meta.subject || {}
+  const premiereDate = subjectPremiereDate(s)
   const title = meta.name_cn || meta.name || '…'
   const score = Number(s?.rating?.score) || 0
   const eps = s.eps || s.total_episodes || 0
@@ -663,7 +664,7 @@ export default function MetaPage() {
       </div>
 
       <div className="mx-auto max-w-[860px] px-5 pt-2 text-center sm:px-8">
-        <MetaLine date={s.date} eps={eps} weekday={wd} center />
+        <MetaLine date={premiereDate} eps={eps} weekday={wd} center />
 
         {genres.length > 0 && (
           <div className="mt-2 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-[12px] text-fg-3">
@@ -747,7 +748,7 @@ export default function MetaPage() {
                 align="left"
                 textClassName="line-clamp-2 text-pretty text-[24px] font-bold leading-tight text-white lg:text-[32px]"
               />
-              <MetaLine className="mt-2.5" date={s.date} eps={eps} weekday={wd} />
+              <MetaLine className="mt-2.5" date={premiereDate} eps={eps} weekday={wd} />
               <div className="mt-2.5">
                 <RatingBadges ratings={meta.ratings} score={score} />
               </div>
