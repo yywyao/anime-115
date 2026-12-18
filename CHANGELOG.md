@@ -1,5 +1,14 @@
 # Changelog
 
+## 4.4.4 - 2026-12-18
+
+### 修复
+- 修复 Bangumi 取消收藏导致同步持续 HTTP 400（`JSON Error Unmarshal type error: expected=collection.SubjectCollection, got=0`）：Bangumi API 的收藏类型只允许 1–5，不支持用 `type=0` 取消收藏。
+- 本地取消收藏不再写入 `outbox` 的 `type=0` 推送项，改为记录 `uncollect_pending`；界面提示需到 bgm.tv 网页手动取消，不再反复请求失败。
+- 自动迁移旧版本遗留的无效 `type=0` outbox 项（不发起网络请求）并清除对应的反序列化错误；拉取远端收藏时尊重本地已取消状态，不会把远端条目重新写回本地，用户网页取消后自动清理待取消标记。
+- 新增回归测试覆盖本地取消不入 outbox、遗留 type=0 自动清理、拉取跳过待取消条目与远端取消后清理。
+- 版本号升级为 `4.4.4`，Service Worker 缓存升级为 `anime115-shell-v51`。
+
 ## 4.4.3 - 2026-12-18
 
 ### 修复

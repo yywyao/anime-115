@@ -87,6 +87,7 @@ def _default() -> dict[str, Any]:
         },
         "collections": {},
         "outbox": {},
+        "uncollect_pending": {},
         "pending_follow": [],
         "last_auto": {},
         "actions_log": [],
@@ -610,6 +611,45 @@ class BangumiService:
                 break
         return title, name_cn, poster
 
+    def _sanitize_outbox(self) -> bool:
+        """清理 outbox 中 Bangumi API 不接受的类型（尤其是取消收藏 type=0）。
+
+        Bangumi v0 的 SubjectCollection 只允许 1-5，POST type=0 会返回 HTTP 400
+        JSON Unmarshal error；取消收藏没有对应 API，只能记录本地待取消标记，等用户在
+        bgm.tv 网页取消后由 pull 自动清理。
+        """
+        outbox = self._data.get("outbox")
+        if not isinstance(outbox, dict):
+            self._data["outbox"] = {}
+            return False
+        pending = self._data.setdefault("uncollect_pending", {})
+        changed = False
+        for key in list(outbox.keys()):
+            item = outbox.get(key)
+            if not isinstance(item, dict):
+                outbox.pop(key, None)
+                changed = True
+                continue
+            try:
+                typ = int(item.get("type")) if item.get("type") is not None else None
+            except (TypeError, ValueError):
+                typ = None
+            if typ in TYPE_LABELS:
+                continue
+            outbox.pop(key, None)
+            if typ == 0:
+                pending.setdefault(str(key), {
+                    "since": float(item.get("since") or time.time()),
+                    "reason": "Bangumi API 不支持取消条目收藏",
+                })
+            changed = True
+        if changed:
+            last_err = str((self._data.get("sync") or {}).get("last_error") or "")
+            if "collection.SubjectCollection" in last_err or "Unmarshal type error" in last_err or "invalid type" in last_err:
+                self._data["sync"]["last_error"] = ""
+            self._flush()
+        return changed
+
     async def set_collection(self, bgm: int, *, type: int | None = None, rate: int | None = None) -> dict[str, Any]:
         """本站修改收藏状态/评分：先写本地 → 推 Bangumi → 按需触发追番/弃番动作。"""
         try:
@@ -654,14 +694,26 @@ class BangumiService:
                 })
                 cols[str(bgm)] = rec
             bound = self.is_bound()
+            pending_uncollect = self._data.setdefault("uncollect_pending", {})
             if bound:
-                self._data["outbox"][str(bgm)] = {"type": new_type, "rate": new_rate, "since": now}
+                if new_type == 0:
+                    self._data["outbox"].pop(str(bgm), None)
+                    pending_uncollect[str(bgm)] = {
+                        "since": now,
+                        "reason": "Bangumi API 不支持取消条目收藏",
+                    }
+                else:
+                    self._data["outbox"][str(bgm)] = {"type": new_type, "rate": new_rate, "since": now}
+                    pending_uncollect.pop(str(bgm), None)
             self._flush()
             row = self._row(bgm, self._data["collections"].get(str(bgm))) if rec else None
         pushed = False
         push_error: str | None = None
         if bound:
-            pushed, push_error = await self._push_one(bgm)
+            if new_type == 0:
+                pushed, push_error = False, "Bangumi API 不支持取消条目收藏，请到 bgm.tv 网页手动取消（本地已取消收藏）"
+            else:
+                pushed, push_error = await self._push_one(bgm)
             async with self._lock:
                 cur = self._data["collections"].get(str(bgm))
                 row = self._row(bgm, cur) if cur else None
@@ -676,15 +728,30 @@ class BangumiService:
     async def _push_one(self, bgm: int) -> tuple[bool, str | None]:
         if not self.is_bound():
             return False, None
+        self._sanitize_outbox()
         key = str(bgm)
         item = (self._data.get("outbox") or {}).get(key)
         if not item:
             return True, None
         if (self._data.get("token") or {}).get("needs_reauth"):
             return False, "Bangumi 授权已失效，请重新绑定"
+        try:
+            item_type = int(item.get("type")) if item.get("type") is not None else None
+        except (TypeError, ValueError):
+            item_type = None
+        if item_type not in TYPE_LABELS:
+            async with self._lock:
+                self._data["outbox"].pop(key, None)
+                if item_type == 0:
+                    self._data.setdefault("uncollect_pending", {})[key] = {
+                        "since": float(item.get("since") or time.time()),
+                        "reason": "Bangumi API 不支持取消条目收藏",
+                    }
+                self._flush()
+            return False, None
         body: dict[str, Any] = {}
         if item.get("type") is not None:
-            body["type"] = int(item["type"])
+            body["type"] = item_type
         if item.get("rate") is not None:
             body["rate"] = int(item["rate"])
         try:
@@ -718,6 +785,7 @@ class BangumiService:
         self._flush()
 
     async def sync_outbox(self) -> tuple[int, int]:
+        self._sanitize_outbox()
         keys = list((self._data.get("outbox") or {}).keys())
         ok = 0
         for key in keys:
@@ -739,6 +807,7 @@ class BangumiService:
         username = str((self._data.get("account") or {}).get("username") or "").strip()
         if not username:
             return {"ok": False, "message": "缺少 Bangumi 用户名"}
+        self._sanitize_outbox()
         rows: list[dict[str, Any]] = []
         offset = 0
         limit = PULL_LIMIT
@@ -777,6 +846,7 @@ class BangumiService:
         async with self._lock:
             cols = self._data["collections"]
             outbox = self._data["outbox"]
+            pending_uncollect = self._data.setdefault("uncollect_pending", {})
             seen: set[str] = set()
             for it in rows:
                 try:
@@ -794,6 +864,10 @@ class BangumiService:
                     rrate = 0
                 key = str(sid)
                 seen.add(key)
+                if key in pending_uncollect:
+                    # 本地已取消但 Bangumi 远端仍存在：保持本地移除，不把远端重新写回
+                    cols.pop(key, None)
+                    continue
                 subj = it.get("subject") if isinstance(it.get("subject"), dict) else {}
                 t, nc, poster = self._meta_summary(sid)
                 rec = dict(cols.get(key) or {})
@@ -845,6 +919,10 @@ class BangumiService:
                         "title": rec.get("name_cn") or rec.get("title") or str(sid),
                     })
                 cols[key] = rec
+            # 远端已不存在（用户已在 bgm.tv 取消）→ 清理本地待取消标记
+            for key in list(pending_uncollect.keys()):
+                if key not in seen:
+                    pending_uncollect.pop(key, None)
             # 绑定前本地已有、远端还没有的收藏 → 进 outbox 推上去
             if self.is_bound():
                 for key, rec in cols.items():
@@ -1108,6 +1186,7 @@ class BangumiService:
             return
         if (self._data.get("token") or {}).get("needs_reauth"):
             return
+        self._sanitize_outbox()
         if self._data.get("outbox"):
             await self.sync_outbox()
         if self._data.get("pending_follow"):

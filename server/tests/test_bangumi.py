@@ -287,3 +287,81 @@ def test_pull_400_keeps_local_collections_and_error(tmp_path, monkeypatch):
     assert res["ok"] is False and "HTTP 400" in res["message"]
     assert "HTTP 400" in svc._data["sync"]["last_error"]
     assert svc._data["collections"]["100"]["title"] == "保留"
+
+def test_uncollect_does_not_enqueue_type_zero_outbox(tmp_path, monkeypatch):
+    svc, _ = make_svc(tmp_path)
+    svc._data["account"] = {"user_id": 1, "username": "tester"}
+    svc._data["token"] = {"access_token": "a", "expires_at": time.time() + 2 * 86400}
+    svc._data["collections"] = {"654294": {"type": 3, "rate": 0, "title": "T"}}
+    calls = []
+
+    async def fail_api(*a, **k):
+        calls.append((a, k))
+        raise AssertionError("取消收藏不应调用 Bangumi API")
+
+    monkeypatch.setattr(svc, "_api", fail_api)
+    res = asyncio.run(svc.set_collection(654294, type=0))
+    assert res["item"] is None
+    assert "654294" not in svc._data["collections"]
+    assert "654294" not in svc._data["outbox"]
+    assert "654294" in svc._data["uncollect_pending"]
+    assert res["push_error"] and "不支持取消" in res["push_error"]
+    assert calls == []
+
+
+def test_legacy_type_zero_outbox_is_sanitized_without_network(tmp_path, monkeypatch):
+    svc, _ = make_svc(tmp_path)
+    svc._data["account"] = {"user_id": 1, "username": "tester"}
+    svc._data["token"] = {"access_token": "a", "expires_at": time.time() + 2 * 86400}
+    svc._data["outbox"] = {"654294": {"type": 0, "rate": 0, "since": 1}}
+    svc._data["sync"]["last_error"] = (
+        "HTTP 400：JSON Error Unmarshal type error: expected=collection.SubjectCollection, got=0, field=, offset=0"
+    )
+    calls = []
+
+    async def fail_api(*a, **k):
+        calls.append((a, k))
+        raise AssertionError("无效 outbox 不应调用 Bangumi API")
+
+    monkeypatch.setattr(svc, "_api", fail_api)
+    ok, total = asyncio.run(svc.sync_outbox())
+    assert (ok, total) == (0, 0)
+    assert svc._data["outbox"] == {}
+    assert "654294" in svc._data["uncollect_pending"]
+    assert svc._data["sync"]["last_error"] == ""
+    assert calls == []
+
+
+def test_pull_respects_local_uncollect_pending(tmp_path, monkeypatch):
+    svc, _ = make_svc(tmp_path)
+    svc._data["account"] = {"user_id": 1, "username": "tester"}
+    svc._data["token"] = {"access_token": "a", "expires_at": time.time() + 2 * 86400}
+    svc._data["uncollect_pending"] = {"100": {"since": 1, "reason": "Bangumi API 不支持取消条目收藏"}}
+    batches = [
+        [{"subject_id": 100, "type": 3, "rate": 0, "subject": {"name": "T100"}},
+         {"subject_id": 200, "type": 2, "rate": 8, "subject": {"name": "T200"}}],
+        [{"subject_id": 200, "type": 2, "rate": 8, "subject": {"name": "T200"}}],
+    ]
+
+    async def fake_api(method, path, *, json_body=None, params=None):
+        return Resp({"data": batches[0], "total": len(batches[0])})
+
+    monkeypatch.setattr(svc, "_api", fake_api)
+
+    async def noop_auto(*a, **k):
+        return None
+
+    monkeypatch.setattr(svc, "_maybe_auto", noop_auto)
+    res = asyncio.run(svc.pull())
+    assert res["ok"] is True
+    assert "100" not in svc._data["collections"]
+    assert "100" in svc._data["uncollect_pending"]
+    assert svc._data["collections"]["200"]["type"] == 2
+
+    async def fake_api_after(method, path, *, json_body=None, params=None):
+        return Resp({"data": batches[1], "total": len(batches[1])})
+
+    monkeypatch.setattr(svc, "_api", fake_api_after)
+    res2 = asyncio.run(svc.pull())
+    assert res2["ok"] is True
+    assert "100" not in svc._data["uncollect_pending"]
