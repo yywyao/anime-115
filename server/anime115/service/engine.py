@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import asyncio
-import difflib
 import hashlib
 import json
 import logging
@@ -18,7 +17,6 @@ import random
 from urllib.parse import quote
 import re
 import time
-import unicodedata
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
@@ -28,14 +26,28 @@ import httpx
 from .. import net, paths
 from .. import rss as rss_mod
 from .. import urlguard
-from . import bencode, naming
+from . import bencode, naming, textmatch
+from .episodes import ep_spans
+from .pan115_util import classify_offline_state, describe_light, pick_115_driver, split_root
 from .jobs import JobStore
+from .rules_service import RuleService
 from .clients import (
     Pan115,
     PanClient,
     ServiceError,
     normalize_cookie,
 )
+
+# 纯函数外提后的兼容别名：保持既有调用点与测试引用不变
+_lev = textmatch.levenshtein
+_fuzzy_score = textmatch.fuzzy_score
+_search_norm = textmatch.search_norm
+_norm_name = textmatch.norm_name
+_is_jp_anime = textmatch.is_jp_anime
+_str_tags = textmatch.str_tags
+_looks_non_jp = textmatch.looks_non_jp
+_same_group = textmatch.same_group
+sanitize = textmatch.sanitize
 
 MOUNT_PATH = "/115"          # alist/openlist 里 115 的挂载点
 OFFLINE_TOOL = "115 Cloud"   # alist 115 驱动的云下载工具名
@@ -64,11 +76,6 @@ _ILLEGAL = re.compile(r"[\\/:*?\"<>|\x00-\x1f]")
 VIDEO_EXTS = (".mp4", ".mkv", ".avi", ".ts", ".rmvb", ".flv", ".mov", ".wmv", ".m4v", ".webm", ".mpg", ".mpeg")
 
 
-def describe_light(exc: Exception) -> str:
-    text = str(exc).strip()
-    return text or type(exc).__name__
-
-
 class _RawHTTP:
     """给 urlguard.safe_get 用的适配器：保留统一网络层治理，但由调用方自己管理缓存。"""
 
@@ -80,26 +87,6 @@ class _RawHTTP:
         return await self.upstream.request("GET", url, **kwargs)
 
 
-def sanitize(name: str) -> str:
-    name = _ILLEGAL.sub(" ", name or "")
-    name = re.sub(r"\s{2,}", " ", name).strip(" .")
-    return name[:150] or "Unknown"
-
-
-def _same_group(want: str, title: str) -> bool:
-    """RSS 标题解析出的字幕组是否等于订阅指定的字幕组（忽略空白与大小写）。"""
-    try:
-        got = naming.parse_release(title or "").group or ""
-    except Exception:  # noqa: BLE001
-        got = ""
-    norm = lambda v: "".join(str(v or "").split()).lower()  # noqa: E731
-    return norm(got) == norm(want)
-
-
-def _norm_name(v: Any) -> str:
-    return "".join(ch for ch in str(v or "").lower() if ch.isalnum())
-
-
 # ---------------------------------------------------------------- 受控模糊搜索
 _SEARCH_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _SEARCH_CACHE_MAX = 240
@@ -107,101 +94,6 @@ _SEARCH_API_TTL = 600
 _SEARCH_API_EMPTY_TTL = 120
 _SEARCH_API_TIMEOUT = 2.2
 _SEARCH_LOCAL_ENOUGH = 6
-_NON_JP_TAGS = {"国产", "国漫", "中国大陆", "大陆", "欧美", "美国", "法国", "迪士尼", "漫威"}
-_JP_TAGS = {"日本", "日漫", "日本动画", "日本动漫"}
-_JP_REGIONS = {"jp", "cn", "us", "other"}
-
-
-def _is_jp_anime(it: dict[str, Any]) -> bool:
-    region = str(it.get("region") or "").lower()
-    if region in _JP_REGIONS:
-        return region == "jp"
-    tags = _str_tags(it.get("tags"))
-    if _looks_non_jp(tags):
-        return False
-    return True
-
-
-def _search_norm(v: Any) -> str:
-    s = unicodedata.normalize("NFKC", str(v or "")).lower()
-    return re.sub(r"[\s\W_]+", "", s, flags=re.UNICODE)
-
-
-def _lev(a: str, b: str) -> int:
-    if a == b:
-        return 0
-    if len(a) < len(b):
-        a, b = b, a
-    prev = list(range(len(b) + 1))
-    for i, ca in enumerate(a, 1):
-        cur = [i] + [0] * len(b)
-        for j, cb in enumerate(b, 1):
-            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb))
-        prev = cur
-    return prev[-1]
-
-
-def _fuzzy_score(q: str, name: str) -> int:
-    """受控匹配：精确/前缀/子串优先；模糊只允许极小的编辑距离或高覆盖率，宁缺毋滥。"""
-    if not q or not name:
-        return 0
-    if name == q:
-        return 100
-    if name.startswith(q):
-        return 92
-    if q in name:
-        return 84 - min(10, (len(name) - len(q)) // 2)
-    if len(q) >= 3 and name in q:
-        return 70
-    if len(q) < 3:
-        return 0
-    maxd = 1 if len(q) <= 5 else 2
-    # 先做低成本字符重叠预筛：编辑距离 <= maxd 的必要条件是至少共享 len(q)-maxd 个字符。
-    # 这能跳过大盘里绝大多数无关长标题，避免逐窗口编辑距离/SequenceMatcher 拖慢搜索。
-    q_set = set(q)
-    shared = sum(min(q.count(ch), name.count(ch)) for ch in q_set)
-    if abs(len(name) - len(q)) <= maxd and shared >= len(q) - maxd:
-        d = _lev(q, name)
-        if d <= maxd:
-            return 78 - d * 4
-    if shared >= len(q) - maxd and len(name) <= len(q) * 3 + 8:
-        for wl in (len(q) - 1, len(q), len(q) + 1):
-            if wl < 2 or wl > len(name) or abs(wl - len(q)) > maxd:
-                continue
-            best_d = maxd + 1
-            for i in range(0, len(name) - wl + 1):
-                d = _lev(q, name[i:i + wl])
-                if d < best_d:
-                    best_d = d
-                if best_d == 0:
-                    break
-            if best_d <= maxd:
-                return 72 - best_d * 4
-    if len(name) <= len(q) * 1.8 and shared >= int(len(q) * 0.8):
-        sm = difflib.SequenceMatcher(None, q, name)
-        matched = sum(b.size for b in sm.get_matching_blocks())
-        cov = matched / len(q)
-        if matched >= 2 and cov >= 0.8:
-            return 60 + int(cov * 10)
-    return 0
-
-
-def _str_tags(v: Any) -> list[str]:
-    out: list[str] = []
-    if isinstance(v, list):
-        for t in v:
-            if isinstance(t, str) and t.strip():
-                out.append(t.strip())
-            elif isinstance(t, dict) and t.get("name"):
-                out.append(str(t["name"]).strip())
-    return out
-
-
-def _looks_non_jp(tags: list[str]) -> bool:
-    s = set(tags)
-    return bool(s & _NON_JP_TAGS) and not bool(s & _JP_TAGS)
-
-
 COOKIE_PROBE_GAP = 1800   # 115 CK 主动探活间隔（秒）：低频，避免触发风控
 
 
@@ -213,43 +105,6 @@ def _cookie_auth_error(msg: str) -> bool:
         any(k in text for k in ("拒绝了这次 CK", "CK 可能已失效", "重新登录", "CK 与 115", "UID 不匹配"))
         or "errno=401" in low
     )
-
-
-def classify_offline_state(raw: Any, text: str) -> str:
-    """alist 的云下载 state 是数字枚举，status 才是人话，两个都认。"""
-    if raw in (2, "2"):
-        return "done"
-    if raw in (3, "3"):
-        return "failed"
-    if raw in (4, "4"):
-        return "canceled"
-    if raw in (0, "0"):
-        return "pending"
-    if raw in (1, "1"):
-        return "downloading"
-    low = (text or "").lower()
-    if any(k in low for k in ("完成", "成功", "succeed", "success", "completed")):
-        return "done"
-    if any(k in low for k in ("失败", "错误", "error", "failed")):
-        return "failed"
-    if any(k in low for k in ("取消", "cancel")):
-        return "canceled"
-    return "pending"
-
-
-def pick_115_driver(names: list[str]) -> str:
-    """挑出基于 Cookie 的 115 驱动（115 Open 需要开放平台授权，不适用）。"""
-    for candidate in ("115 Cloud", "115Cloud", "115"):
-        if candidate in names:
-            return candidate
-    for name in names:
-        if "115" in name and "Open" not in name and "Share" not in name:
-            return name
-    return ""
-
-
-def split_root(root_path: str) -> list[str]:
-    return [p for p in re.split(r"[\\/]+", (root_path or "anime").strip()) if p and p != "."]
 
 
 ALLOWED_POSTER_HOSTS = ("image.tmdb.org", "lain.bgm.tv", "mikanani.me", "api.bgm.tv", "anilist.co")
@@ -276,6 +131,7 @@ class Engine:
         self._size_task = None
         self._ep_lock = asyncio.Lock()     # 集号索引的读改写串行化
         self._secrets: dict[str, Any] | None = None
+        self.rules = RuleService(self.kv)
         self.panel_cache: str | None = None
         self._cookie_probe_at = 0.0
         self._search_index_cache: tuple[tuple[int, int], list[dict[str, Any]], dict[int, dict[str, Any]]] | None = None
@@ -1082,17 +938,8 @@ class Engine:
         return await self._submit_targets(targets, series=series, season=season, allow_retry=retry, priority=priority)
 
     def _ep_spans(self, title: str, season: int | None) -> tuple[int, set[int]]:
-        """从一个发布标题里取出「季 + 集号集合」，合集（E02-E03 / [14-22]）展开成区间。"""
-        info = naming.parse_release(title)
-        sn = info.season or season or 1
-        eps: set[int] = set()
-        if info.episode is not None:
-            end = info.episode_end or info.episode
-            if end >= info.episode and end - info.episode <= 200:
-                eps = set(range(info.episode, end + 1))
-            else:
-                eps = {info.episode}
-        return sn, eps
+        """季 + 集号集合（合集展开成区间）；实现见 episodes.ep_spans。"""
+        return ep_spans(title, season)
 
     async def _ep_index_unlocked(self) -> dict[str, list[int]]:
         idx = await self.kv.get("ep_index")
@@ -3415,186 +3262,32 @@ class Engine:
         return result
 
     # ---------------------------------------------------------------- 全局订阅规则
+    # ---------------------------------------------------------------- 全局订阅规则
+    # 规则实现见 rules_service.RuleService；这里只保留薄委托，避免调用方改动。
+
     @staticmethod
     def _norm_rule(raw: dict[str, Any], idx: int = 0) -> dict[str, Any]:
-        def str_list(v):
-            if isinstance(v, str):
-                v = [x.strip() for x in v.split(",") if x.strip()]
-            if not isinstance(v, list):
-                return []
-            out: list[str] = []
-            for x in v:
-                t = str(x).strip()
-                if t and t not in out:
-                    out.append(t)
-            return out
-
-        def pattern_list(v):
-            if isinstance(v, str):
-                v = v.splitlines()
-            if not isinstance(v, list):
-                return []
-            out: list[str] = []
-            for x in v:
-                t = str(x).strip()
-                if t and len(t) <= 200 and t not in out:
-                    out.append(t)
-                if len(out) >= 50:
-                    break
-            return out
-
-        name = str(raw.get("name") or "").strip() or "未命名规则"
-        mode = raw.get("limit_mode") if raw.get("limit_mode") in ("new", "recent_n") else "new"
-        try:
-            recent_n = max(1, min(int(raw.get("recent_n") or 1), 30))
-        except (TypeError, ValueError):
-            recent_n = 1
-        try:
-            priority = int(raw.get("priority") if raw.get("priority") is not None else idx + 1)
-        except (TypeError, ValueError):
-            priority = idx + 1
-        rid = str(raw.get("id") or "").strip() or hashlib.sha1(f"{name}|{time.time()}".encode()).hexdigest()[:10]
-        # 规则分辨率只保留 1080p / 720p（移除 2160p、480p 等）
-        res_canon = {"1080p": "1080p", "720p": "720p"}
-        resolutions = []
-        for x in str_list(raw.get("resolutions")):
-            c = res_canon.get(x.lower())
-            if c and c not in resolutions:
-                resolutions.append(c)
-        return {
-            "id": rid,
-            "name": name[:40],
-            "enabled": bool(raw.get("enabled", True)),
-            "priority": priority,
-            "airing_only": bool(raw.get("airing_only", False)),
-            "groups": str_list(raw.get("groups")),
-            "resolutions": resolutions,
-            "subtitles": [x.upper() for x in str_list(raw.get("subtitles"))],
-            "subtitle_tags": [x for x in str_list(raw.get("subtitle_tags")) if x in naming.SUBTITLE_ALL_TAGS],
-            "subtitle_effect": "ass" if str(raw.get("subtitle_effect") or "").lower() == "ass" else "",
-            "include": pattern_list(raw.get("include")),
-            "exclude": pattern_list(raw.get("exclude")),
-            "limit_mode": mode,
-            "recent_n": recent_n,
-            "auto_subscribe": bool(raw.get("auto_subscribe", True)),
-        }
-
-    async def get_rules(self) -> list[dict[str, Any]]:
-        raw = await self.kv.get("rules") or []
-        if not isinstance(raw, list):
-            return []
-        rules = [self._norm_rule(r, i) for i, r in enumerate(raw) if isinstance(r, dict)]
-        rules.sort(key=lambda r: (int(r.get("priority") or 0), r.get("name") or ""))
-        return rules
+        return RuleService.norm_rule(raw, idx)
 
     @staticmethod
     def _validate_rule_patterns(rec: dict[str, Any]) -> None:
-        for label, key in (("包含", "include"), ("排除", "exclude")):
-            for pattern in rec.get(key) or []:
-                try:
-                    re.compile(str(pattern), re.IGNORECASE)
-                except re.error as exc:
-                    raise ServiceError(f"{label}正则无效「{pattern}」：{exc.msg}") from exc
-
-    async def save_rule(self, body: dict[str, Any]) -> dict[str, Any]:
-        rules = await self.get_rules()
-        rid = str(body.get("id") or "").strip()
-        rec = self._norm_rule(dict(body), len(rules))
-        self._validate_rule_patterns(rec)
-        hit = next((i for i, r in enumerate(rules) if r.get("id") == rid), None) if rid else None
-        if hit is None:
-            base = rec["priority"]
-            if any(r.get("priority") == base for r in rules):
-                base = max([int(r.get("priority") or 0) for r in rules] + [0]) + 1
-                rec["priority"] = base
-            rules.append(rec)
-        else:
-            rec["priority"] = int(body.get("priority") if body.get("priority") is not None else rules[hit].get("priority") or rec["priority"])
-            rules[hit] = rec
-        rules.sort(key=lambda r: (int(r.get("priority") or 0), r.get("name") or ""))
-        await self.kv.set("rules", rules)
-        return {"ok": True, "rule": rec, "items": rules}
-
-    async def delete_rule(self, rid: str) -> dict[str, Any]:
-        rules = await self.get_rules()
-        keep = [r for r in rules if r.get("id") != rid]
-        await self.kv.set("rules", keep)
-        return {"ok": len(keep) != len(rules), "items": keep}
-
-    async def reorder_rules(self, ids: list[str]) -> dict[str, Any]:
-        rules = await self.get_rules()
-        order = {str(x): i + 1 for i, x in enumerate(ids or [])}
-        for r in rules:
-            if r.get("id") in order:
-                r["priority"] = order[r["id"]]
-        rules.sort(key=lambda r: (int(r.get("priority") or 0), r.get("name") or ""))
-        await self.kv.set("rules", rules)
-        return {"ok": True, "items": rules}
+        RuleService.validate_patterns(rec)
 
     @staticmethod
     def _pick_from_rule(items: list[dict[str, Any]], rule: dict[str, Any]) -> tuple[str, str] | None:
-        groups = [str(g).strip() for g in (rule.get("groups") or []) if str(g).strip()]
-        resolutions = [str(r).strip() for r in (rule.get("resolutions") or []) if str(r).strip()]
-        subs = [str(x).upper() for x in (rule.get("subtitles") or []) if str(x).strip()]
-        sub_tags = [str(x) for x in (rule.get("subtitle_tags") or []) if str(x).strip()]
-        sub_effect = str(rule.get("subtitle_effect") or "").lower()
+        return RuleService.pick_from_rule(items, rule)
 
-        def compiled(values) -> list[re.Pattern[str]]:
-            out: list[re.Pattern[str]] = []
-            for value in values or []:
-                try:
-                    out.append(re.compile(str(value), re.IGNORECASE))
-                except re.error:
-                    continue
-            return out
+    async def get_rules(self) -> list[dict[str, Any]]:
+        return await self.rules.get_rules()
 
-        includes = compiled(rule.get("include"))
-        excludes = compiled(rule.get("exclude"))
-        low_res = [r.lower() for r in resolutions]
+    async def save_rule(self, body: dict[str, Any]) -> dict[str, Any]:
+        return await self.rules.save_rule(body)
 
-        def ok(it: dict[str, Any]) -> bool:
-            title = str(it.get("title") or "")
-            if includes and not any(rx.search(title) for rx in includes):
-                return False
-            if excludes and any(rx.search(title) for rx in excludes):
-                return False
-            if resolutions and str(it.get("resolution") or "").lower() not in low_res:
-                return False
-            rtags = it.get("subtitle_tags")
-            if not isinstance(rtags, list):
-                rtags = naming.classify_subtitles(title)
-            if sub_tags and not any(t in rtags for t in sub_tags):
-                return False
-            if sub_effect == "ass" and "ASS" not in rtags:
-                return False
-            if subs:
-                got = [x.strip().upper() for x in str(it.get("subtitle") or "").split(",") if x.strip()]
-                if not any(x in got for x in subs):
-                    return False
-            return True
+    async def delete_rule(self, rid: str) -> dict[str, Any]:
+        return await self.rules.delete_rule(rid)
 
-        def pick_res(rows: list[dict[str, Any]]) -> str:
-            have = [str(x.get("resolution") or "") for x in rows if x.get("resolution")]
-            have_low = {h.lower(): h for h in have}
-            for want in resolutions:
-                if want.lower() in have_low:
-                    return have_low[want.lower()]
-            if resolutions:
-                return resolutions[0]
-            return have[0] if have else ""
-
-        pool = [it for it in items if ok(it)]
-        if not pool:
-            return None
-        if groups:
-            for g in groups:
-                gn = g.lower()
-                gs = [it for it in pool if str(it.get("group") or "").strip().lower() == gn]
-                if gs:
-                    return str(gs[0].get("group") or g), pick_res(gs)
-            return None
-        top = sorted(pool, key=lambda x: (str(x.get("pub") or ""), int(x.get("episode") or 0)), reverse=True)[0]
-        return str(top.get("group") or ""), pick_res(pool)
+    async def reorder_rules(self, ids: list[str]) -> dict[str, Any]:
+        return await self.rules.reorder_rules(ids)
 
     async def suggest(self, bgm: int) -> dict[str, Any]:
         """按全局订阅规则给这部剧推荐字幕组 / 分辨率（供订阅抽屉默认预选 / 一键按规则订阅）。
