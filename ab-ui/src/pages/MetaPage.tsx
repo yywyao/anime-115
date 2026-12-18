@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { api, artSrc, posterSrc } from '../api'
 import { useToast } from '../App'
@@ -48,7 +48,17 @@ interface GroupRow {
   batches: string[]
 }
 
-function GroupsTab({ rel, onPick }: { rel: ReleasesResponse | null; onPick: (group: string) => void }) {
+function GroupsTab({
+  rel,
+  onPick,
+  syncing = false,
+  onReload,
+}: {
+  rel: ReleasesResponse | null
+  onPick: (group: string) => void
+  syncing?: boolean
+  onReload?: () => void
+}) {
   const rows = useMemo<GroupRow[]>(() => {
     const items = rel?.items || []
     const map = new Map<string, GroupRow>()
@@ -88,17 +98,35 @@ function GroupsTab({ rel, onPick }: { rel: ReleasesResponse | null; onPick: (gro
   }, [rel])
 
   if (!rel) {
-    return (
-      <div className="flex flex-col gap-2 py-2">
-        {Array.from({ length: 4 }).map((_, i) => (
-          <Skeleton key={i} className="h-16 w-full rounded-xl" />
-        ))}
-      </div>
-    )
+    if (syncing) {
+      return (
+        <div className="flex flex-col gap-2 py-2">
+          {Array.from({ length: 4 }).map((_, i) => (
+            <Skeleton key={i} className="h-16 w-full rounded-xl" />
+          ))}
+        </div>
+      )
+    }
+    return <div className="py-10 text-[13px] text-fg-4">暂无字幕组</div>
   }
 
   if (!rows.length) {
-    return <div className="py-10 text-[13px] text-fg-4">暂无字幕组</div>
+    if (syncing) {
+      return <div className="py-10 text-center text-[13px] text-fg-4">正在同步字幕组…</div>
+    }
+    return (
+      <div className="flex flex-col items-center gap-3 py-10 text-[13px] text-fg-4">
+        <div>暂无字幕组</div>
+        {onReload && (
+          <button
+            onClick={onReload}
+            className="inline-flex h-8 items-center rounded-full bg-surface-2 px-4 text-[12.5px] font-medium text-fg-2 ring-1 ring-white/10 transition-colors hover:bg-surface-3"
+          >
+            重新加载字幕组
+          </button>
+        )}
+      </div>
+    )
   }
 
   return (
@@ -261,17 +289,83 @@ export default function MetaPage() {
   const [subsBusy, setSubsBusy] = useState('')
   const [subEdit, setSubEdit] = useState<{ id: string; limit: number; season: number } | null>(null)
   const [subDrop, setSubDrop] = useState<MetaSub | null>(null)
+  const [relSyncing, setRelSyncing] = useState(false)
+  const relReq = useRef(0)
+  const relTimer = useRef(0)
   // 桌面端取横图（backdrop）主色，移动端取竖版海报主色；两套布局的页面长底色都来自图片主色
   const [isDesktop, setIsDesktop] = useState(
     () => typeof window !== 'undefined' && window.matchMedia('(min-width: 768px)').matches,
   )
   const nonJapanese = !!meta?.region && meta.region !== 'jp'
-  const tabs = nonJapanese ? NON_JP_TABS : TABS
+  const hasGroups =
+    !nonJapanese &&
+    ((meta?.mikan?.length ?? 0) > 0 ||
+      (rel?.groups?.length ?? 0) > 0 ||
+      (rel?.items?.length ?? 0) > 0 ||
+      (!!meta?.air_weekday && rel === null))
+  const tabs = useMemo(() => (nonJapanese || !hasGroups ? NON_JP_TABS : TABS), [nonJapanese, hasGroups])
+
+  // 字幕组延迟到达时自动退避重试（1.5s/3s/6s/12s/12s，约 35s），避免元数据已导出但 releases 尚未落盘的竞态
+  const loadReleases = useCallback((targetId: number) => {
+    const req = ++relReq.current
+    if (relTimer.current) {
+      window.clearTimeout(relTimer.current)
+      relTimer.current = 0
+    }
+    const delays = [1500, 3000, 6000, 12000, 12000]
+    setRelSyncing(true)
+    function schedule(attempt: number) {
+      if (req !== relReq.current) return
+      if (attempt >= delays.length) {
+        setRelSyncing(false)
+        return
+      }
+      relTimer.current = window.setTimeout(() => run(attempt + 1), delays[attempt] || 12000)
+    }
+    function run(attempt: number) {
+      if (req !== relReq.current) return
+      api
+        .releases(targetId)
+        .then((r) => {
+          if (req !== relReq.current) return
+          setRel(r)
+          const count = (r.items || []).length
+          if (count > 0 || r.pending !== true) {
+            setRelSyncing(false)
+            return
+          }
+          schedule(attempt)
+        })
+        .catch(() => {
+          if (req !== relReq.current) return
+          schedule(attempt)
+        })
+    }
+    run(0)
+  }, [])
 
   useEffect(() => {
     if (!meta) return
     if (!tabs.some((t) => t.id === tab)) setTab(tabs[0].id)
-  }, [meta, nonJapanese, tab])
+  }, [meta, tabs, tab])
+
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && id) loadReleases(id)
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => document.removeEventListener('visibilitychange', onVisible)
+  }, [id, loadReleases])
+
+  useEffect(() => {
+    return () => {
+      relReq.current += 1
+      if (relTimer.current) {
+        window.clearTimeout(relTimer.current)
+        relTimer.current = 0
+      }
+    }
+  }, [id])
 
   useEffect(() => {
     const mq = window.matchMedia('(min-width: 768px)')
@@ -356,6 +450,7 @@ export default function MetaPage() {
     setRel(null)
     setError('')
     setPreparing(false)
+    setRelSyncing(false)
     setTab('groups')
     setSheet(null)
     api.pushScope(id).catch(() => {})
@@ -369,12 +464,7 @@ export default function MetaPage() {
         }
         setMeta(m)
         if (!(m.region && m.region !== 'jp')) {
-          api
-            .releases(id)
-            .then((r) => {
-              if (alive) setRel(r)
-            })
-            .catch(() => {})
+          loadReleases(id)
         }
       })
       .catch((e: any) => {
@@ -389,7 +479,7 @@ export default function MetaPage() {
     return () => {
       alive = false
     }
-  }, [id])
+  }, [id, loadReleases])
 
   // 准备态：先快后慢轮询（0.6s 起，逐步退到 2s），最长 90 秒
   useEffect(() => {
@@ -409,12 +499,7 @@ export default function MetaPage() {
           setMeta(m)
           setPreparing(false)
           if (!(m.region && m.region !== 'jp')) {
-            api
-              .releases(id)
-              .then((r) => {
-                if (alive) setRel(r)
-              })
-              .catch(() => {})
+            loadReleases(id)
           }
           return
         }
@@ -436,7 +521,7 @@ export default function MetaPage() {
       alive = false
       window.clearTimeout(timer)
     }
-  }, [preparing, id])
+  }, [preparing, id, loadReleases])
 
   const { poster, backdrop, mobilePoster } = useMemo(() => {
     // 服务端统一解析：同类型/同尺寸回退，不再在前端用横图或错误语言兜底
@@ -714,7 +799,7 @@ export default function MetaPage() {
       </div>
 
       <div className="mx-auto max-w-[1100px] px-5 pt-1 sm:px-8">
-        {!nonJapanese && tab === 'groups' && <GroupsTab rel={rel} onPick={(group) => setSheet({ bgm: id, group })} />}
+        {!nonJapanese && tab === 'groups' && <GroupsTab rel={rel} syncing={relSyncing} onReload={() => loadReleases(id)} onPick={(group) => setSheet({ bgm: id, group })} />}
         {tab === 'characters' && <CharactersTab characters={meta.characters || []} />}
         {tab === 'relations' && <RelationsTab relations={meta.relations || []} />}
       </div>
@@ -799,7 +884,7 @@ export default function MetaPage() {
         </div>
 
         <div className="mx-auto max-w-[1600px] px-5 pt-1 sm:px-8 lg:px-10">
-          {!nonJapanese && tab === 'groups' && <GroupsTab rel={rel} onPick={(group) => setSheet({ bgm: id, group })} />}
+          {!nonJapanese && tab === 'groups' && <GroupsTab rel={rel} syncing={relSyncing} onReload={() => loadReleases(id)} onPick={(group) => setSheet({ bgm: id, group })} />}
           {tab === 'characters' && <CharactersTab characters={meta.characters || []} />}
           {tab === 'relations' && <RelationsTab relations={meta.relations || []} />}
         </div>

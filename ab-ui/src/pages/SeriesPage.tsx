@@ -151,6 +151,8 @@ export default function SeriesPage() {
                   src={posterSrc(sub.poster, 342)}
                   alt=""
                   className="absolute inset-0 h-full w-full object-cover transition-opacity duration-300"
+                  loading="lazy"
+                  decoding="async"
                   style={{ opacity: 0 }}
                   onLoad={(e) => ((e.currentTarget as HTMLImageElement).style.opacity = '1')}
                   onError={(e) => {

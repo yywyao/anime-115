@@ -405,6 +405,8 @@ export interface ReleasesResponse {
   groups: string[]
   mikan: number[]
   title: string
+  pending?: boolean
+  cached?: boolean
 }
 
 export interface GroupRankItem {
@@ -581,6 +583,16 @@ export interface CollectionItem {
   updated_at?: string
   changed_at?: string
   sync_state?: 'synced' | 'pending' | 'local'
+}
+
+export interface CollectionStatusItem {
+  type: number
+  rate: number
+}
+
+export interface CollectionStatusMapResponse {
+  bound: boolean
+  items: Record<string, CollectionStatusItem>
 }
 
 export interface BangumiCollectionsResponse {

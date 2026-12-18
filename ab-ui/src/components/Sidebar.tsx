@@ -1,6 +1,8 @@
+import { useState } from 'react'
 import { NavLink } from 'react-router-dom'
 import { useAuth } from '../App'
 import Icon, { type IconName } from './Icon'
+import HelpGuideModal from './HelpGuideModal'
 
 const nav: { to: string; label: string; icon: IconName }[] = [
   { to: '/discover', label: '发现', icon: 'discover' },
@@ -24,6 +26,7 @@ function Tip({ text }: { text: string }) {
 
 export default function Sidebar() {
   const { logout } = useAuth()
+  const [guideOpen, setGuideOpen] = useState(false)
   return (
     <aside className="flex h-full w-[68px] shrink-0 flex-col items-center bg-transparent py-3">
       <a
@@ -54,6 +57,16 @@ export default function Sidebar() {
 
       <div className="flex flex-col items-center gap-1.5">
         <button
+          type="button"
+          onClick={() => setGuideOpen(true)}
+          aria-label="使用指南"
+          title="使用指南"
+          className="group relative grid h-11 w-11 place-items-center rounded-[10px] text-fg-3 transition-colors duration-150 hover:bg-surface-2 hover:text-white"
+        >
+          <Icon name="help" size={21} />
+          <Tip text="使用指南" />
+        </button>
+        <button
           onClick={logout}
           title="退出登录"
           className="group relative grid h-11 w-11 place-items-center rounded-[10px] text-fg-3 transition-colors duration-150 hover:text-red-300"
@@ -62,6 +75,7 @@ export default function Sidebar() {
           <Tip text="退出登录" />
         </button>
       </div>
+      <HelpGuideModal open={guideOpen} onClose={() => setGuideOpen(false)} />
     </aside>
   )
 }

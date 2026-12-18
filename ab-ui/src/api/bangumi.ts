@@ -6,6 +6,7 @@ import type {
   BangumiCollectionsResponse,
   BangumiPublicStatus,
   BangumiSetResult,
+  CollectionStatusMapResponse,
   CollectionItem,
 } from '../types'
 
@@ -34,6 +35,11 @@ export const bangumiApi = {
 
   bangumiCollection(bgm: number): Promise<{ item: CollectionItem | null; bound: boolean }> {
     return request(`${APP}/bangumi/collections/${bgm}`)
+  },
+
+  /** 首页卡片共用：一次获取全部收藏状态，避免每张卡片各发一次请求 */
+  bangumiCollectionStatusMap(): Promise<CollectionStatusMapResponse> {
+    return request(`${APP}/bangumi/collections/status-map`)
   },
 
   bangumiSetCollection(payload: { bgm: number; type?: number; rate?: number }): Promise<BangumiSetResult> {

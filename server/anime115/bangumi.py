@@ -568,6 +568,21 @@ class BangumiService:
         self._apply_collection_posters(items)
         return {"items": items, "counts": counts}
 
+    def collection_status_map(self) -> dict[str, Any]:
+        """首页卡片用的轻量收藏状态映射：只含 bgm -> type/rate，不含封面标题。"""
+        items: dict[str, dict[str, int]] = {}
+        for key, rec in (self._data.get("collections") or {}).items():
+            if not isinstance(rec, dict):
+                continue
+            try:
+                bgm = int(key)
+            except (TypeError, ValueError):
+                continue
+            t = rec.get("type")
+            if t in TYPE_LABELS:
+                items[str(bgm)] = {"type": int(t), "rate": int(rec.get("rate") or 0)}
+        return {"items": items}
+
     def get_collection(self, bgm: int) -> dict[str, Any]:
         rec = (self._data.get("collections") or {}).get(str(bgm))
         item = self._row(bgm, rec) if rec else None

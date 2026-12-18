@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { NavLink, useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from '../App'
 import Icon, { type IconName } from './Icon'
+import HelpGuideModal from './HelpGuideModal'
 
 const tabs: { to: string; label: string; icon: IconName }[] = [
   { to: '/discover', label: '发现', icon: 'discover' },
@@ -20,6 +21,7 @@ const moreItems: { to: string; label: string; icon: IconName }[] = [
 /** 手机端悬浮胶囊 Dock（发现 / 搜索 / RSS / 设置 / 更多）；更多保留日历、收藏、任务与规则 */
 export default function MobileTabBar() {
   const [open, setOpen] = useState(false)
+  const [guideOpen, setGuideOpen] = useState(false)
   const loc = useLocation()
   const nav = useNavigate()
   const { logout } = useAuth()
@@ -100,6 +102,20 @@ export default function MobileTabBar() {
                 type="button"
                 onClick={() => {
                   setOpen(false)
+                  setGuideOpen(true)
+                }}
+                className="flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left transition-colors active:bg-surface-3"
+              >
+                <span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-surface-3 text-fg-2">
+                  <Icon name="help" size={20} />
+                </span>
+                <span className="min-w-0 flex-1 truncate text-[14px] font-medium text-white">使用指南</span>
+                <Icon name="chevron-right" size={16} className="text-fg-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setOpen(false)
                   logout()
                 }}
                 className="mt-1 flex w-full items-center justify-center gap-2 rounded-xl px-3 py-3 text-[13.5px] text-red-300/85 transition-colors active:bg-surface-3"
@@ -110,6 +126,7 @@ export default function MobileTabBar() {
           </div>
         </div>
       )}
+      <HelpGuideModal open={guideOpen} onClose={() => setGuideOpen(false)} />
     </>
   )
 }

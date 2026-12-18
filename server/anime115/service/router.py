@@ -3,9 +3,10 @@
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from .clients import ServiceError
@@ -16,6 +17,14 @@ from .. import observability
 def describe(exc: Exception) -> str:
     text = str(exc).strip()
     return text or f"{type(exc).__name__}"
+
+
+class PosterCacheLimitBody(BaseModel):
+    limit_mb: Any = Field(description="缓存上限 MB；0 表示不限制，其余 64-20480")
+
+
+class PosterCacheCleanupBody(BaseModel):
+    mode: str = Field(default="lru", description="lru 按上限清理到 80%，all 清空缓存")
 
 
 class CookieBody(BaseModel):
@@ -473,16 +482,39 @@ def build_router(engine) -> APIRouter:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.get("/poster")
-    async def poster(url: str, w: int = 780) -> Response:
+    async def poster(url: str, w: int = 780, request: Request = None) -> Response:
         try:
             data, mime = await engine.fetch_poster(url, w)
         except ServiceError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return Response(
-            content=data,
-            media_type=mime,
-            headers={"Cache-Control": "public, max-age=604800", "X-Content-Type-Options": "nosniff"},
-        )
+        etag = '"%s"' % hashlib.sha1(data).hexdigest()
+        headers = {
+            "Cache-Control": "public, max-age=604800, stale-while-revalidate=86400",
+            "ETag": etag,
+            "X-Content-Type-Options": "nosniff",
+        }
+        if request is not None and request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers=headers)
+        return Response(content=data, media_type=mime, headers=headers)
+
+    @router.get("/cache/poster/status")
+    async def poster_cache_status() -> dict[str, Any]:
+        return await engine.poster_cache_status()
+
+    @router.put("/cache/poster/limit")
+    async def poster_cache_limit(body: PosterCacheLimitBody) -> dict[str, Any]:
+        try:
+            return await engine.set_poster_cache_limit(body.limit_mb)
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=describe(exc)) from exc
+
+    @router.post("/cache/poster/cleanup")
+    async def poster_cache_cleanup(body: PosterCacheCleanupBody | None = None) -> dict[str, Any]:
+        mode = (body.mode if body else "lru") or "lru"
+        try:
+            return await engine.cleanup_poster_cache(mode)
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=describe(exc)) from exc
 
     @router.post("/subscriptions/poster")
     async def subscriptions_poster(body: SubscriptionPosterBody) -> dict[str, Any]:

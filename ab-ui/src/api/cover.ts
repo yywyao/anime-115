@@ -6,6 +6,19 @@ import type {
 } from '../types'
 
 export const coverApi = {
+
+  posterCacheStatus(): Promise<any> {
+    return request(`${APP}/cache/poster/status`)
+  },
+
+  setPosterCacheLimit(limit_mb: number): Promise<any> {
+    return request(`${APP}/cache/poster/limit`, { method: 'PUT', body: JSON.stringify({ limit_mb }) })
+  },
+
+  cleanupPosterCache(mode: 'lru' | 'all' = 'lru'): Promise<any> {
+    return request(`${APP}/cache/poster/cleanup`, { method: 'POST', body: JSON.stringify({ mode }) })
+  },
+
   coverPrefs(): Promise<{ ok: boolean; prefs: CoverPrefs }> {
     return request(`${APP}/covers/prefs`)
   },

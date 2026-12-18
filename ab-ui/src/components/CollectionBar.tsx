@@ -1,6 +1,11 @@
 import { useEffect, useState } from 'react'
 import { api } from '../api'
-import { patchCollectionsCache } from '../collectionCache'
+import {
+  ensureCollectionStatusMap,
+  patchCollectionsCache,
+  peekCollectionStatus,
+  subscribeCollectionStatus,
+} from '../collectionCache'
 import { useToast } from '../App'
 import type { CollectionItem } from '../types'
 import Icon from './Icon'
@@ -25,15 +30,6 @@ const ACTION_NAMES: Record<string, string> = {
 }
 
 const COLLECTION_EVENT = 'anime115:collection-updated'
-const CACHE_TTL = 30_000
-
-interface CollectionState {
-  bound: boolean
-  item: CollectionItem | null
-  at: number
-}
-
-const cache = new Map<number, CollectionState>()
 
 interface Props {
   bgm: number
@@ -46,7 +42,7 @@ interface Props {
 export default function CollectionBar({ bgm, className = '', variant = 'full' }: Props) {
   const toast = useToast()
   const [bound, setBound] = useState<boolean | null>(null)
-  const [item, setItem] = useState<CollectionItem | null>(null)
+  const [item, setItem] = useState<{ type?: number; rate?: number } | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [rateOpen, setRateOpen] = useState(false)
 
@@ -63,28 +59,25 @@ export default function CollectionBar({ bgm, className = '', variant = 'full' }:
     }
     window.addEventListener(COLLECTION_EVENT, onUpdated)
 
-    const hit = cache.get(bgm)
-    if (hit && Date.now() - hit.at < CACHE_TTL) {
+    const syncFromCache = () => {
+      const hit = peekCollectionStatus(bgm)
+      if (!hit) return
       setBound(hit.bound)
       setItem(hit.item)
-    } else {
-      api
-        .bangumiCollection(bgm)
-        .then((res) => {
-          if (!alive) return
-          const nextBound = !!res.bound
-          const nextItem = res.item || null
-          if (nextBound) cache.set(bgm, { bound: true, item: nextItem, at: Date.now() })
-          setBound(nextBound)
-          setItem(nextItem)
-        })
-        .catch(() => {
-          if (alive) setBound(false)
-        })
     }
+    const unsubStatus = subscribeCollectionStatus(syncFromCache)
+    syncFromCache()
+    ensureCollectionStatusMap()
+      .then(() => {
+        if (alive) syncFromCache()
+      })
+      .catch(() => {
+        if (alive && !peekCollectionStatus(bgm)) setBound(false)
+      })
 
     return () => {
       alive = false
+      unsubStatus()
       window.removeEventListener(COLLECTION_EVENT, onUpdated)
     }
   }, [bgm])
@@ -108,7 +101,6 @@ export default function CollectionBar({ bgm, className = '', variant = 'full' }:
       const res = await api.bangumiSetCollection({ bgm, ...patch })
       const nextItem = res.item || null
       setItem(nextItem)
-      cache.set(bgm, { bound: true, item: nextItem, at: Date.now() })
       patchCollectionsCache(bgm, nextItem)
       window.dispatchEvent(
         new CustomEvent(COLLECTION_EVENT, { detail: { bgm, bound: true, item: nextItem } }),

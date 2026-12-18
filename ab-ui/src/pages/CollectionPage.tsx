@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom'
 import { api, artSrc } from '../api'
 import { fetchCollections, patchCollectionsCache, peekCollections } from '../collectionCache'
 import { useToast } from '../App'
+import HelpTip from '../components/HelpTip'
 import { CardSkeleton } from '../components/Skeleton'
 import StateBlock from '../components/StateBlock'
 import type { CollectionItem } from '../types'
@@ -280,7 +281,10 @@ export default function CollectionPage() {
     return (
       <div className="page-shell">
         <header className="page-head">
-          <h1 className="page-title">我的收藏</h1>
+          <div className="flex items-center gap-1">
+            <h1 className="page-title">我的收藏</h1>
+            <HelpTip topic="collection" />
+          </div>
         </header>
         <StateBlock
           kind="empty"
@@ -301,7 +305,10 @@ export default function CollectionPage() {
       <header className="page-sticky-head">
         <div className="page-sticky-inner">
           <div className="flex items-center justify-between gap-3">
-            <h1 className="page-title">我的收藏</h1>
+            <div className="flex items-center gap-1">
+              <h1 className="page-title">我的收藏</h1>
+              <HelpTip topic="collection" />
+            </div>
             <button className="btn-ghost btn-sm" onClick={() => load(true)} disabled={loading}>
               刷新
             </button>

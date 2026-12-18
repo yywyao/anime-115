@@ -5,6 +5,7 @@ import type { TaskItem, TasksResponse } from '../types'
 import ConfirmDialog from '../components/ConfirmDialog'
 import StateBlock from '../components/StateBlock'
 import Icon from '../components/Icon'
+import HelpTip from '../components/HelpTip'
 
 const STATE_META: Record<string, { text: string; cls: string }> = {
   submitted: { text: '已提交', cls: 'text-state-info' },
@@ -151,7 +152,10 @@ export default function TasksPage() {
   return (
     <div className="page-shell">
       <header className="page-head">
-        <h1 className="page-title">转存任务</h1>
+        <div className="flex items-center gap-1">
+          <h1 className="page-title">转存任务</h1>
+          <HelpTip topic="tasks" />
+        </div>
         <div className="flex items-center gap-2">
           {groupFilter && (
             <button

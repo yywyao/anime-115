@@ -16,6 +16,7 @@ export type IconName =
   | 'play'
   | 'star'
   | 'warning'
+  | 'help'
   | 'inbox'
   | 'close'
   | 'chevron-right'
@@ -131,6 +132,13 @@ const GLYPHS: Record<IconName, ReactNode> = {
     <>
       <path d="M12 4.5 3.8 18.3a1.7 1.7 0 0 0 1.47 2.5h13.46a1.7 1.7 0 0 0 1.47-2.5L12 4.5Z" />
       <path d="M12 9.5v4.2M12 17h.01" />
+    </>
+  ),
+  help: (
+    <>
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M9.6 9.4a2.6 2.6 0 1 1 4 2.2c-.8.5-1.6 1-1.6 2" />
+      <path d="M12 16.8h.01" />
     </>
   ),
   inbox: (

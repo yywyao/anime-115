@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { api, posterSrc } from '../api'
 import { invalidateCollectionsCache } from '../collectionCache'
 import { useToast } from '../App'
+import HelpTip from './HelpTip'
 import type { BangumiAccount, BangumiAction, BangumiAutoMode } from '../types'
 
 type ActionKey = 'wish' | 'doing' | 'done' | 'on_hold' | 'dropped'
@@ -230,8 +231,11 @@ export default function BangumiCard() {
 
   return (
     <section className="card mb-4">
-      <div className="mb-4 flex items-center justify-between gap-2">
-        <h2 className="section-title">Bangumi</h2>
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1">
+          <h2 className="section-title">Bangumi</h2>
+          <HelpTip topic="bangumi" />
+        </div>
         <span className={`text-[11px] ${bound ? 'text-state-ok' : configured ? 'text-brand-300' : 'text-fg-4'}`}>
           {bound ? '已绑定' : configured ? '已配置，未绑定' : '未配置'}
         </span>

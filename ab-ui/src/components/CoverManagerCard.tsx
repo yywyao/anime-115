@@ -12,6 +12,7 @@ import type {
 } from '../types'
 import Modal from './Modal'
 import Icon from './Icon'
+import HelpTip from './HelpTip'
 
 const LANGS: { key: CoverLang; label: string }[] = [
   { key: 'none', label: '无语言' },
@@ -20,6 +21,11 @@ const LANGS: { key: CoverLang; label: string }[] = [
   { key: 'en', label: 'English' },
 ]
 const LANGS_KEYS: Record<CoverLang, string> = { none: '', zh: 'zh', ja: 'ja', en: 'en' }
+const LANG_LABELS: Record<CoverLang, string> = { none: '无语言', zh: '中文', ja: '日本語', en: 'English' }
+
+function normalizeLang(value: string | undefined): CoverLang {
+  return value === 'zh' || value === 'ja' || value === 'en' ? value : 'none'
+}
 const CATS: { key: CoverCat; label: string }[] = [
   { key: 'poster', label: '竖封面' },
   { key: 'backdrop', label: '横图' },
@@ -54,7 +60,13 @@ function thumbsFor(cand: any, cat: CoverCat, lang: CoverLang): { path: string; v
     .filter((x) => x.path)
 }
 
-export default function CoverManagerCard() {
+export default function CoverManagerCard({
+  posterLang = 'none',
+  backdropLang = 'none',
+}: {
+  posterLang?: string
+  backdropLang?: string
+}) {
   const toast = useToast()
   const [prefs, setPrefs] = useState<CoverPrefs | null>(null)
   const [selection, setSelection] = useState<CoverSelection | null>(null)
@@ -188,6 +200,25 @@ export default function CoverManagerCard() {
     if (r) setCand((cur: any) => (cur ? { ...cur, override: r.override || {}, prefs: r.prefs } : cur))
   }
 
+  async function toggleQuickRandom(cat: CoverCat, lang: CoverLang, top: number) {
+    if (!selection || busy) return
+    const cur = selection[cat][lang]
+    if (!cur) return
+    const enabled = cur.mode === 'top_random'
+    const nextCell: CoverSelectionCell = enabled
+      ? { ...cur, mode: 'fixed' }
+      : { ...cur, mode: 'top_random', top }
+    const nextSelection: CoverSelection = {
+      ...selection,
+      [cat]: { ...selection[cat], [lang]: nextCell },
+    }
+    const label = cat === 'poster' ? '竖封面随机' : '横图随机'
+    await run(
+      () => api.saveCoverSelection(nextSelection),
+      enabled ? `${label}已关闭` : `${label}已开启`,
+    )
+  }
+
   async function toggleCollectionTmdb() {
     if (!prefs) return
     const next = !prefs.collection_use_tmdb
@@ -252,13 +283,87 @@ export default function CoverManagerCard() {
   return (
     <section className="card">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-        <h2 className="section-title">封面管理与方案</h2>
+        <div className="flex items-center gap-1">
+          <h2 className="section-title">封面管理与方案</h2>
+          <HelpTip topic="coverManager" />
+        </div>
         <span className="text-[11px] text-fg-4">{prefs.active_scheme ? `当前方案：${prefs.active_scheme}` : '默认配置'}</span>
       </div>
       <p className="mb-4 text-[11.5px] leading-5 text-fg-3">
         采集器为中文、日文、英文、无语言分别保留票数/尺寸排名前 10 的候选图。可固定某一张、在前 N 张中随机，或自选多张随机；
         随机按作品稳定分配，同一作品各页面保持一致。同类型同尺寸回退，不裁切。
       </p>
+
+      {/* 随机封面快捷开关：使用当前 TMDB 语言 */}
+      {(() => {
+        const pLang = normalizeLang(posterLang)
+        const bLang = normalizeLang(backdropLang)
+        const posterRandom = selection.poster?.[pLang]?.mode === 'top_random'
+        const backdropRandom = selection.backdrop?.[bLang]?.mode === 'top_random'
+        return (
+          <div className="mb-3 rounded-xl bg-surface-0/50 p-3">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="text-[12.5px] font-medium text-fg-1">随机封面</div>
+              <span className="text-[11px] text-fg-4">按当前语言立即生效</span>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div className="flex items-center justify-between gap-3 rounded-lg bg-surface-1 p-2.5">
+                <div className="min-w-0">
+                  <div className="text-[12px] font-medium text-fg-2">竖封面随机</div>
+                  <div className="mt-0.5 text-[11px] text-fg-4">
+                    当前语言：{LANG_LABELS[pLang]} · 前 3 张随机
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={posterRandom}
+                  aria-label="竖封面随机"
+                  disabled={busy}
+                  onClick={() => toggleQuickRandom('poster', pLang, 3)}
+                  className={`relative inline-flex h-8 w-12 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 ${
+                    posterRandom ? 'bg-brand-500' : 'bg-surface-4'
+                  }`}
+                >
+                  <span
+                    className={`absolute left-0 top-1 h-6 w-6 rounded-full bg-white shadow transition-transform ${
+                      posterRandom ? 'translate-x-[20px]' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+              <div className="flex items-center justify-between gap-3 rounded-lg bg-surface-1 p-2.5">
+                <div className="min-w-0">
+                  <div className="text-[12px] font-medium text-fg-2">横图随机</div>
+                  <div className="mt-0.5 text-[11px] text-fg-4">
+                    当前语言：{LANG_LABELS[bLang]} · 前 10 张随机
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={backdropRandom}
+                  aria-label="横图随机"
+                  disabled={busy}
+                  onClick={() => toggleQuickRandom('backdrop', bLang, 10)}
+                  className={`relative inline-flex h-8 w-12 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 ${
+                    backdropRandom ? 'bg-brand-500' : 'bg-surface-4'
+                  }`}
+                >
+                  <span
+                    className={`absolute left-0 top-1 h-6 w-6 rounded-full bg-white shadow transition-transform ${
+                      backdropRandom ? 'translate-x-[20px]' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+            <p className="mt-2 text-[11px] leading-5 text-fg-3">
+              竖封面取当前语言前 3 张随机，横图取当前语言前 10 张随机；随机按作品稳定分配，只有 1 张候选图的作品不会变化。
+            </p>
+          </div>
+        )
+      })()}
 
       {/* 收藏页封面来源 */}
       <div className="mb-3 rounded-xl bg-surface-0/50 p-3">
@@ -281,8 +386,8 @@ export default function CoverManagerCard() {
             }`}
           >
             <span
-              className={`absolute h-6 w-6 rounded-full transition-transform ${
-                prefs.collection_use_tmdb ? 'translate-x-[22px] bg-black' : 'translate-x-1 bg-white/80'
+              className={`absolute left-0 top-1 h-6 w-6 rounded-full transition-transform ${
+                prefs.collection_use_tmdb ? 'translate-x-[20px] bg-black' : 'translate-x-1 bg-white/80'
               }`}
             />
           </button>
@@ -307,6 +412,9 @@ export default function CoverManagerCard() {
           </div>
         </div>
 
+        <p className="mb-3 text-[11px] leading-5 text-fg-4">
+          只需简单随机可直接使用上方「随机封面」开关；下方可按语言精细设置固定排名、随机或自选多张。
+        </p>
         <div className="space-y-2.5">
           {LANGS.map((l) => {
             const cell = selection[cat][l.key]

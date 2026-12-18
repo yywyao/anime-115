@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { ensureCollectionStatusMap } from '../collectionCache'
 import type { ReactNode } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import type { DiscoverItem, DiscoverResponse } from '../types'
@@ -10,6 +11,7 @@ import Rail from '../components/Rail'
 import StateBlock from '../components/StateBlock'
 import { RowSkeleton, Skeleton } from '../components/Skeleton'
 import Icon from '../components/Icon'
+import OnboardingCard from '../components/OnboardingCard'
 
 const CARD_W = 'w-[148px] sm:w-[168px] md:w-[188px] lg:w-[212px] xl:w-[232px]'
 
@@ -39,6 +41,10 @@ export default function DiscoverPage() {
   const [reloadKey, setReloadKey] = useState(0)
   // 当前 Hero 图片主色的深色版：整页（含向下滚动后的卡片带）都铺这层底色
   const [tint, setTint] = useState<Tint>(BASE_TINT)
+
+  useEffect(() => {
+    ensureCollectionStatusMap().catch(() => {})
+  }, [])
 
   useEffect(() => {
     let alive = true
@@ -115,15 +121,20 @@ export default function DiscoverPage() {
       {hero.length > 0 && <HeroCarousel key={location.key} items={hero} onTint={setTint} />}
       <div className="relative z-10 mx-auto max-w-[1600px] px-5 sm:px-8 lg:px-10">
         {empty ? (
-          <StateBlock
-            kind="empty"
-            title="还没有可展示的番剧"
-            desc="采集器跑完一轮后这里会出内容，通常几分钟内完成。"
-            action={
-              <button className="btn-secondary btn-sm" onClick={() => setReloadKey((v) => v + 1)}>
-                重新加载
-              </button>
+          <OnboardingCard
+            fallback={
+              <StateBlock
+                kind="empty"
+                title="还没有可展示的番剧"
+                desc="采集器跑完一轮后这里会出内容，通常几分钟内完成。"
+                action={
+                  <button className="btn-secondary btn-sm" onClick={() => setReloadKey((v) => v + 1)}>
+                    重新加载
+                  </button>
+                }
+              />
             }
+            onReload={() => setReloadKey((v) => v + 1)}
           />
         ) : (
           <div className={`space-y-6 ${hero.length ? 'pt-2' : 'pt-7'}`}>

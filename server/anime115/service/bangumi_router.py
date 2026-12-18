@@ -55,6 +55,12 @@ def build_bangumi_router(svc) -> APIRouter:
         out["bound"] = svc.is_bound()
         return out
 
+    @router.get("/collections/status-map")
+    async def collection_status_map() -> dict[str, Any]:
+        out = svc.collection_status_map()
+        out["bound"] = svc.is_bound()
+        return out
+
     @router.get("/collections/{bgm}")
     async def collection(bgm: int) -> dict[str, Any]:
         return svc.get_collection(bgm)

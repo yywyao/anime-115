@@ -6,6 +6,9 @@ import BangumiCard from '../components/BangumiCard'
 import SystemUpdateCard from '../components/SystemUpdateCard'
 import FeedbackCard from '../components/FeedbackCard'
 import CoverManagerCard from '../components/CoverManagerCard'
+import HelpTip from '../components/HelpTip'
+import OnboardingCard from '../components/OnboardingCard'
+import PosterCacheCard from '../components/PosterCacheCard'
 import Icon, { type IconName } from '../components/Icon'
 import type { NotifyStatus, PluginStatus } from '../types'
 
@@ -340,9 +343,13 @@ export default function SettingsPage() {
         <div role="tabpanel" className="min-w-0">
           {tab === 'account' && (
             <>
+      <OnboardingCard variant="compact" />
       {/* CK */}
       <section className="card mb-4">
-        <h2 className="section-title mb-4">115 账号</h2>
+        <div className="mb-4 flex items-center justify-between gap-2">
+          <h2 className="section-title">115 账号</h2>
+          <HelpTip topic="account115" />
+        </div>
 
         <label className="label" htmlFor="set-ck">
           115 Cookie
@@ -413,8 +420,11 @@ export default function SettingsPage() {
 
       {/* 面板二选一 */}
       <section className="card mb-4">
-        <div className="mb-4 flex items-center justify-between">
-          <h2 className="section-title">存储面板</h2>
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1">
+            <h2 className="section-title">存储面板</h2>
+            <HelpTip topic="storage" />
+          </div>
           {status?.hint === false && (
             <button className="inline-flex min-h-[36px] items-center text-xs text-brand-300 hover:underline" onClick={unmute}>
               重新开启暂停提醒
@@ -462,8 +472,11 @@ export default function SettingsPage() {
             <>
       {/* TMDB */}
       <section className="card mb-4">
-        <div className="mb-4 flex items-center justify-between">
-          <h2 className="section-title">TMDB</h2>
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1">
+            <h2 className="section-title">TMDB</h2>
+            <HelpTip topic="tmdb" />
+          </div>
           <span className={`text-[11px] ${tmdbSet ? 'text-state-ok' : 'text-fg-4'}`}>
             {tmdbSet ? '已配置' : '未配置'}
           </span>
@@ -533,7 +546,8 @@ export default function SettingsPage() {
         </div>
       </section>
 
-      <CoverManagerCard />
+      <PosterCacheCard />
+      <CoverManagerCard posterLang={posterLang} backdropLang={backdropLang} />
             </>
           )}
 
@@ -541,8 +555,11 @@ export default function SettingsPage() {
             <>
       {/* Telegram 通知 */}
       <section className="card mb-4">
-        <div className="flex items-center justify-between">
-          <h2 className="section-title">Telegram 通知</h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1">
+            <h2 className="section-title">Telegram 通知</h2>
+            <HelpTip topic="notify" />
+          </div>
           <span className={`text-[11px] ${notify?.configured ? 'text-state-ok' : 'text-fg-4'}`}>
             {notify?.configured ? '已配置' : '未配置'}
           </span>

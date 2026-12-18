@@ -72,6 +72,9 @@ WEEK_SECONDS = 7 * 86400
 WINDOW_SECONDS = 72 * 3600       # 放送日起 72 小时窗口
 POLL_BASE = 15 * 60              # 窗口内首次轮询间隔
 POLL_MAX = 120 * 60
+MAP_RETRY_SECONDS = 1800          # 在播/按需作品缺少 Mikan 映射时的重试冷却
+ENRICH_RETRY_SECONDS = 1800       # 按需补全已有 meta 的冷却
+BACKFILL_RETRY_SECONDS = 7 * 86400  # 元数据完整性回填同一作品的冷却
 REFRESH_BUDGET = 0.45            # 每轮最多 45% 时间用于刷新，其余给首次入库
 
 SCHEMA = """
@@ -357,6 +360,30 @@ def _set_watch(db: sqlite3.Connection, bgm: int, **fields) -> None:
             "VALUES(?,?,?,?,?,?,?,?,?)",
             (bgm,) + tuple(cur[k] for k in _WATCH_KEYS),
         )
+
+
+def _attempt_due(db: sqlite3.Connection, key: str, cooldown: int, now: int) -> bool:
+    """基于 sync_progress.updated_at 的冷却判断；首次调用即记录本次尝试时间。"""
+    try:
+        row = db.execute("SELECT updated_at FROM sync_progress WHERE key=?", (key,)).fetchone()
+        if row and now - int(row[0] or 0) < cooldown:
+            return False
+        with db:
+            db.execute(
+                "INSERT INTO sync_progress(key,value,updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                (key, str(now), now),
+            )
+    except sqlite3.OperationalError:
+        return False
+    return True
+
+
+def _rss_synced(res: dict | None, ids: list[int] | None) -> bool:
+    """无字幕组映射或没有实际写出/抓到条目时，不应把本轮 RSS 记为成功。"""
+    if not res or not ids:
+        return False
+    return bool(res.get("wrote") or int(res.get("newest") or 0))
 
 
 def _air_cycle(weekday: int, now: int) -> int:
@@ -1619,22 +1646,40 @@ def _pick_art(db: sqlite3.Connection, targets: list[dict]) -> tuple[str | None, 
 
 
 def _subject_region(subject: dict) -> str:
+    """按 Bangumi 标签/信息框判断作品地区。
+
+    注意「中国风 / 中华风」是题材风格标签，不代表国产；同时部分非日漫条目会同时带
+    用户误加的「国产」标签（如成龙历险记），因此按 日本 > 欧美 > 国产 的明确标签
+    优先级判断，且使用精确标签而非子串匹配，避免误伤 / 误判。
+    """
     names: set[str] = set()
     for t in subject.get("tags") or []:
         if isinstance(t, dict) and t.get("name"):
             names.add(str(t["name"]).strip())
         elif isinstance(t, str):
             names.add(t.strip())
-    joined = " ".join(names).lower()
-    cn = ("国产", "国漫", "中国大陆", "大陆", "中国动画", "中国")
-    other = ("欧美", "美国", "法国", "迪士尼", "漫威", "英国", "加拿大", "韩国")
-    jp = ("日本", "日漫", "日本动画", "日本动漫")
-    if any(k in joined for k in cn):
-        return "cn"
-    if any(k in joined for k in other):
-        return "us"
-    if any(k in joined for k in jp):
+    jp = {"日本", "日漫", "日本动画", "日本动漫", "日本动画片"}
+    other = {"欧美", "美国", "美国动画", "美漫", "欧美动画", "西方剧集", "英国", "法国", "加拿大", "韩国", "迪士尼", "漫威"}
+    cn = {"国产", "国漫", "国产动画", "中国大陆", "大陆", "中国动画", "中国"}
+    info_texts: list[str] = []
+    for item in subject.get("infobox") or []:
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("key") or "").strip()
+        if not any(k in key for k in ("地区", "国家", "制作公司", "动画制作")):
+            continue
+        val = item.get("value")
+        if isinstance(val, list):
+            info_texts.extend(str(x.get("v") if isinstance(x, dict) else x) for x in val)
+        elif val is not None:
+            info_texts.append(str(val))
+    joined_info = " ".join(info_texts)
+    if names & jp or any(k in joined_info for k in ("日本",)):
         return "jp"
+    if names & other or any(k in joined_info for k in ("美国", "欧美", "英国", "法国", "加拿大")):
+        return "us"
+    if names & cn or any(k in joined_info for k in ("中国", "国产")):
+        return "cn"
     return ""
 
 
@@ -1659,6 +1704,8 @@ def export_index(db: sqlite3.Connection) -> None:
         if not (META_DIR / ("%d.json" % bgm)).is_file():
             continue
         subject = load_meta_payload(db, bgm, "subject") or {}
+        chars_count = len(load_meta_payload(db, bgm, "characters") or [])
+        rels_count = len(load_meta_payload(db, bgm, "relations") or [])
         targets = tmdb_targets(db, bgm)
         art_targets = _primary_art_targets(targets, subject)
         poster, backdrop, poster_tl, backdrop_tl = _pick_art(db, art_targets)
@@ -1740,6 +1787,8 @@ def export_index(db: sqlite3.Connection) -> None:
             "tmdb": targets,
             "mikan": mikan_ids(db, bgm),
             "has_res": bool(mikan_ids(db, bgm)),
+            "characters_count": chars_count,
+            "relations_count": rels_count,
             "logo": (_pick_logos(db, art_targets) or [{}])[0].get("path"),
             "updated_at": now,
         }
@@ -1956,12 +2005,25 @@ def _title_variants(subject: dict, amedia: dict) -> list[str]:
         s = str(v or "").strip()
         if s and s not in out:
             out.append(s)
+    # Bangumi 信息框里的别名/英文名/日文名/中文名常含 TMDB 使用的正式标题（尤其非日漫）
+    for item in subject.get("infobox") or []:
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("key") or "").strip().lower()
+        if not any(k in key for k in ("中文名", "别名", "英文名", "日文名", "罗马字", "外文名", "原名", "英文标题")):
+            continue
+        val = item.get("value")
+        vals = val if isinstance(val, list) else [val]
+        for x in vals:
+            s = str(x.get("v") if isinstance(x, dict) else (x or "")).strip()
+            if s and len(s) <= 120 and s not in out:
+                out.append(s)
     extra: list[str] = []
     for s in out:
-        stripped = re.sub(r"(第\s*\d+\s*[期季]|Season\s*\d+|S\d{1,2})\s*$", "", s).strip()
+        stripped = re.sub(r"(第\s*[\d一二三四五六七八九十百零〇]+\s*[期季]|Season\s*\d+|S\d{1,2})\s*$", "", s, flags=re.I).strip()
         if stripped and stripped not in out and stripped not in extra:
             extra.append(stripped)
-    return (out + extra)[:6]
+    return (out + extra)[:10]
 
 
 _SEASON_CN = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
@@ -2172,13 +2234,167 @@ def enrich_initial(db: sqlite3.Connection, bgm: int, suffix: str, headers: dict,
             print("art %s failed: %s" % (bgm, type(exc).__name__), flush=True)
     title = subject.get("name_cn") or ""
     newest = 0
+    rss_ok = False
     try:
         res = export_releases(db, bgm, title or str(bgm), ttl=0)
         newest = int(res.get("newest") or 0)
+        rss_ok = _rss_synced(res, mikan_ids(db, bgm))
     except Exception as exc:  # noqa: BLE001
         print("releases %s failed: %s" % (bgm, type(exc).__name__), flush=True)
     export_one(db, bgm)
-    _set_watch(db, bgm, exported_at=now, meta_at=now, art_at=now, last_rss_at=now, last_pub_ts=newest)
+    _set_watch(db, bgm, exported_at=now, meta_at=now, art_at=now, last_rss_at=now if rss_ok else 0, last_pub_ts=newest)
+
+
+def _read_exported_meta(bgm: int) -> dict | None:
+    try:
+        data = json.loads((META_DIR / ("%d.json" % bgm)).read_text("utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def meta_needs_completion(db: sqlite3.Connection, bgm: int, payload: dict | None) -> bool:
+    """已导出的 meta 是否缺少可补齐的字段（角色/关联、TMDB 映射或评分、在播字幕组）。"""
+    if not isinstance(payload, dict) or not payload:
+        return False
+    if not (payload.get("characters") or []) or not (payload.get("relations") or []):
+        return True
+    targets = payload.get("tmdb") or []
+    ratings = payload.get("ratings") or {}
+    if not targets:
+        return True
+    if not ratings.get("tmdb"):
+        return True
+    try:
+        airing = db.execute("SELECT 1 FROM airing WHERE bgm=?", (bgm,)).fetchone() is not None
+    except sqlite3.OperationalError:
+        airing = False
+    if airing and not (payload.get("mikan") or []):
+        return True
+    return False
+
+
+def complete_meta_one(db: sqlite3.Connection, bgm: int, suffix: str, headers: dict, now: int) -> bool:
+    """为单个已导出作品补齐角色/关联、TMDB 映射与评分、图片和在播字幕组；返回是否完成导出。"""
+    payload = _read_exported_meta(bgm)
+    if payload is None:
+        return False
+    subject = load_meta_payload(db, bgm, "subject") or payload.get("subject") or {}
+    if not isinstance(subject, dict) or not subject:
+        return False
+    chars = payload.get("characters") or []
+    rels = payload.get("relations") or []
+    if not chars or not rels or not payload.get("persons"):
+        try:
+            _fetch_meta(db, bgm, 0, now, kinds=("characters", "persons", "relations"))
+        except Exception as exc:  # noqa: BLE001
+            print("meta completion %s characters/relations failed: %s" % (bgm, type(exc).__name__), flush=True)
+    try:
+        airing = db.execute("SELECT 1 FROM airing WHERE bgm=?", (bgm,)).fetchone() is not None
+    except sqlite3.OperationalError:
+        airing = False
+    targets = tmdb_targets(db, bgm)
+    if (not targets or (airing and not mikan_ids(db, bgm))) and (suffix or headers):
+        try:
+            auto_resolve_mapping(db, bgm, subject, suffix, headers)
+        except Exception as exc:  # noqa: BLE001
+            print("meta completion %s mapping failed: %s" % (bgm, type(exc).__name__), flush=True)
+    targets = tmdb_targets(db, bgm)
+    if targets and (suffix or headers):
+        try:
+            collect_ratings(db, bgm, suffix, headers, now, ttl=0)
+        except Exception as exc:  # noqa: BLE001
+            print("meta completion %s ratings failed: %s" % (bgm, type(exc).__name__), flush=True)
+        imgs = payload.get("images") if isinstance(payload.get("images"), dict) else {}
+        if not imgs.get("poster") or not imgs.get("backdrop"):
+            try:
+                tmdb_images(db, bgm, targets, suffix, headers)
+            except Exception as exc:  # noqa: BLE001
+                print("meta completion %s art failed: %s" % (bgm, type(exc).__name__), flush=True)
+    if airing and mikan_ids(db, bgm):
+        try:
+            export_releases(db, bgm, subject.get("name_cn") or "", ttl=0)
+        except Exception as exc:  # noqa: BLE001
+            print("meta completion %s releases failed: %s" % (bgm, type(exc).__name__), flush=True)
+    export_one(db, bgm, fetch_summary=False)
+    return True
+
+
+def _ordered_scope_ids(db: sqlite3.Connection) -> list[int]:
+    ordered: list[int] = []
+    seen: set[int] = set()
+
+    def add(v) -> None:
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            return
+        if n > 0 and n not in seen:
+            seen.add(n)
+            ordered.append(n)
+
+    try:
+        raw = json.loads(SCOPE_FILE.read_text("utf-8"))
+        if isinstance(raw, dict):
+            raw = raw.get("bgm") or raw.get("items") or []
+        for v in raw if isinstance(raw, list) else []:
+            add(v)
+    except (OSError, ValueError):
+        pass
+    try:
+        for (v,) in db.execute("SELECT bgm FROM airing ORDER BY weekday, bgm").fetchall():
+            add(v)
+        for (v,) in db.execute("SELECT bgm FROM scope ORDER BY bgm").fetchall():
+            add(v)
+    except sqlite3.OperationalError:
+        pass
+    return ordered
+
+
+def backfill_meta(db: sqlite3.Connection, suffix: str, headers: dict, *, limit: int = 8,
+                  deadline: float | None = None, force: bool = False) -> int:
+    """元数据完整性回填：角色/关联为空、缺 TMDB 映射或评分、在播缺 Mikan 的旧作品。"""
+    if not (suffix or headers):
+        # 没有 TMDB/TMDB key 时仍可补 Bangumi 角色/关联，但无法完成 TMDB 映射；这里允许继续
+        pass
+    try:
+        idx = json.loads((META_DIR / "index.json").read_text("utf-8"))
+        items = idx.get("items") or {}
+    except (OSError, ValueError):
+        items = {}
+    now = int(time.time())
+    done = checked = 0
+    for bgm in _ordered_scope_ids(db):
+        if deadline is not None and time.monotonic() > deadline:
+            break
+        if limit and done >= limit:
+            break
+        it = items.get(str(bgm))
+        payload = _read_exported_meta(bgm)
+        if payload is None:
+            continue
+        # 先看轻量字段（index 存在时），否则直接检查 meta 内容
+        suspect = True
+        if isinstance(it, dict):
+            suspect = (
+                int(it.get("characters_count") or 0) == 0
+                or int(it.get("relations_count") or 0) == 0
+                or not (it.get("tmdb") or [])
+                or not ((it.get("ratings") or {}).get("tmdb"))
+                or (bool(it.get("air_weekday")) and not (it.get("mikan") or []))
+            )
+        if not suspect and not force:
+            continue
+        checked += 1
+        if not force and not _attempt_due(db, "completeness:%d" % bgm, BACKFILL_RETRY_SECONDS, now):
+            continue
+        try:
+            if complete_meta_one(db, bgm, suffix, headers, now):
+                done += 1
+                print("meta completion %s ok" % bgm, flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print("meta completion %s failed: %s" % (bgm, type(exc).__name__), flush=True)
+    return done
 
 
 def refresh_airing_meta(db: sqlite3.Connection, bgm: int, suffix: str, headers: dict, now: int) -> None:
@@ -2497,11 +2713,33 @@ def process_requests(limit: int = 8, ignore_lock: bool = False) -> int:
                     except OSError:
                         pass
                     continue
-                if bgm in exported or (META_DIR / ("%d.json" % bgm)).is_file():
+                meta_path = META_DIR / ("%d.json" % bgm)
+                if bgm in exported or meta_path.is_file():
+                    payload = _read_exported_meta(bgm)
+                    if payload is None or not meta_needs_completion(db, bgm, payload):
+                        try:
+                            req.unlink()
+                        except OSError:
+                            pass
+                        continue
+                    now_ts = int(time.time())
+                    if not _attempt_due(db, "ondemand_enrich:%d" % bgm, ENRICH_RETRY_SECONDS, now_ts):
+                        try:
+                            req.unlink()
+                        except OSError:
+                            pass
+                        continue
                     try:
+                        if complete_meta_one(db, bgm, suffix, headers, now_ts):
+                            export_index(db)
+                            handled += 1
                         req.unlink()
-                    except OSError:
-                        pass
+                    except Exception as exc:  # noqa: BLE001
+                        print("ondemand enrich %s failed: %s" % (bgm, type(exc).__name__), flush=True)
+                        try:
+                            req.replace(req.with_suffix(".failed"))
+                        except OSError:
+                            pass
                     continue
                 t0 = time.monotonic()
                 try:
@@ -2618,6 +2856,23 @@ def run(seconds: int, wait_lock: int = 0) -> None:
                     _set_watch(db, bgm, exported_at=ts, meta_at=ts, art_at=ts, last_rss_at=ts,
                                last_pub_ts=_releases_newest(path) if path.is_file() else 0)
                     watch = _watch(db, bgm)
+                if not mikan_ids(db, bgm) and _attempt_due(db, "map_retry:%d" % bgm, MAP_RETRY_SECONDS, now):
+                    try:
+                        title = (load_meta_payload(db, bgm, "subject") or {}).get("name_cn") or ""
+                        auto_resolve_mapping(db, bgm, load_meta_payload(db, bgm, "subject") or {}, suffix, headers)
+                        if mikan_ids(db, bgm):
+                            res_map = export_releases(db, bgm, title or str(bgm), ttl=0)
+                            export_one(db, bgm, fetch_summary=False)
+                            newest_map = int(res_map.get("newest") or 0)
+                            _set_watch(
+                                db, bgm,
+                                last_rss_at=now if (res_map.get("wrote") or newest_map) else watch["last_rss_at"],
+                                last_pub_ts=max(newest_map, watch["last_pub_ts"]),
+                            )
+                            watch = _watch(db, bgm) or watch
+                            print("auto map %s -> %s" % (bgm, mikan_ids(db, bgm)), flush=True)
+                    except Exception as exc:  # noqa: BLE001
+                        print("auto map %s failed: %s" % (bgm, type(exc).__name__), flush=True)
                 cycle = _air_cycle(wd, now)
                 if watch["cycle_ts"] != cycle:
                     watch.update({"cycle_ts": cycle, "attempts": 0, "found_at": 0})
@@ -2636,11 +2891,12 @@ def run(seconds: int, wait_lock: int = 0) -> None:
                     res = export_releases(db, bgm, title or str(bgm), ttl=0)
                     polled += 1
                     newest = int(res.get("newest") or 0)
+                    rss_ok = _rss_synced(res, mikan_ids(db, bgm))
                     threshold = max(watch["last_pub_ts"], cycle - 3600 if in_window else watch["last_pub_ts"])
                     found = bool(newest and newest > threshold)
                     _set_watch(
                         db, bgm,
-                        last_rss_at=now,
+                        last_rss_at=now if rss_ok else watch["last_rss_at"],
                         last_pub_ts=max(newest, watch["last_pub_ts"]),
                         attempts=watch["attempts"] + 1 if in_window else watch["attempts"],
                         found_at=now if found else watch["found_at"],
@@ -2690,6 +2946,12 @@ def run(seconds: int, wait_lock: int = 0) -> None:
                 print("summary backfill %d" % changed_summaries, flush=True)
         except Exception as exc:  # noqa: BLE001
             print("summary backfill failed: %s" % type(exc).__name__, flush=True)
+        try:
+            meta_done = backfill_meta(db, suffix, headers, limit=8, deadline=bg_stop)
+            if meta_done:
+                print("meta backfill %d" % meta_done, flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print("meta backfill failed: %s" % type(exc).__name__, flush=True)
         export_index(db)
         try:
             build_group_rank(db)
@@ -2756,7 +3018,7 @@ def status() -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["run", "serve", "once", "status", "export", "reindex", "reart", "ratings", "seed", "calendar", "logos", "grouprank", "rebuild", "catchup"])
+    ap.add_argument("cmd", choices=["run", "serve", "once", "status", "export", "reindex", "reart", "ratings", "seed", "calendar", "logos", "grouprank", "rebuild", "catchup", "complete"])
     ap.add_argument("--seconds", type=int, default=300)
     ap.add_argument("--interval", type=int, default=600)
     ap.add_argument("--wait-lock", type=int, default=0)
@@ -2904,6 +3166,24 @@ def main() -> None:
                 print("ratings %s failed: %s" % (bgm, type(exc).__name__), flush=True)
         export_index(db)
         print("ratings done", n, "of", len(exported))
+        return
+    if args.cmd == "complete":
+        db = db_rw()
+        bootstrap_mapping(db)
+        ensure_legacy_import(db)
+        suffix, headers = tmdb_auth()
+        total = 0
+        while True:
+            cap = 20 if not args.limit else min(20, max(0, args.limit - total))
+            if cap <= 0:
+                break
+            n_done = backfill_meta(db, suffix, headers, limit=cap, deadline=None, force=bool(args.force))
+            if not n_done:
+                break
+            total += n_done
+            print("complete", total, flush=True)
+        export_index(db)
+        print("complete done", total)
         return
     if args.cmd == "rebuild":
         db = db_rw()

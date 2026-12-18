@@ -5,6 +5,7 @@ import { useToast } from '../App'
 import type { PluginStatus, Subscription } from '../types'
 import Modal from '../components/Modal'
 import ConfirmDialog from '../components/ConfirmDialog'
+import HelpTip from '../components/HelpTip'
 import StateBlock from '../components/StateBlock'
 import Icon from '../components/Icon'
 
@@ -186,8 +187,9 @@ export default function RssPage() {
   return (
     <div className="page-shell">
       <header className="page-head">
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1">
           <h1 className="page-title">RSS 管理</h1>
+          <HelpTip topic="rss" />
           {status?.ck_ok === false && (
             <span className="rounded-full bg-state-warn/10 px-2 py-0.5 text-[11px] text-state-warn">Cookie 失效</span>
           )}

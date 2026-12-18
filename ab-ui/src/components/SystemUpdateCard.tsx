@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api'
 import { useToast } from '../App'
 import ConfirmDialog from './ConfirmDialog'
+import HelpTip from './HelpTip'
 import type { UpdateStatus } from '../types'
 
 function fmtAge(ts?: number) {
@@ -115,8 +116,11 @@ export default function SystemUpdateCard() {
 
   return (
     <section className="card mb-4" data-testid="system-update-card">
-      <div className="mb-3 flex items-center justify-between gap-3">
-        <h2 className="section-title">系统更新</h2>
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-1">
+          <h2 className="section-title">系统更新</h2>
+          <HelpTip topic="systemUpdate" />
+        </div>
         <span className="rounded-md bg-surface-3 px-2 py-1 font-mono text-[11px] text-fg-2">
           v{st?.current || '…'}
         </span>
@@ -227,13 +231,13 @@ export default function SystemUpdateCard() {
           aria-label="自动更新"
           disabled={savingPref || !st}
           onClick={toggleAuto}
-          className={`relative h-8 w-12 shrink-0 rounded-full transition-colors ${
+          className={`relative inline-flex h-8 w-12 shrink-0 items-center rounded-full transition-colors ${
             st?.auto_update ? 'bg-brand-500' : 'bg-surface-4'
           } disabled:opacity-50`}
         >
           <span
-            className={`absolute top-1 h-6 w-6 rounded-full bg-white shadow transition-transform ${
-              st?.auto_update ? 'translate-x-[22px]' : 'translate-x-1'
+            className={`absolute left-0 top-1 h-6 w-6 rounded-full bg-white shadow transition-transform ${
+              st?.auto_update ? 'translate-x-[20px]' : 'translate-x-1'
             }`}
           />
         </button>
