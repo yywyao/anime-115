@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { api } from './api'
+import { invalidateCollectionsCache } from './collectionCache'
 import LoginPage from './pages/LoginPage'
 import DiscoverPage from './pages/DiscoverPage'
 import CalendarPage from './pages/CalendarPage'
@@ -65,12 +66,14 @@ export default function App() {
 
   const login = useCallback(async (u: string, p: string) => {
     await api.login(u, p)
+    invalidateCollectionsCache()
     setAuthed(true)
   }, [])
 
   const logout = useCallback(() => {
     // 通知服务端作废会话（失败也照样退回登录页，避免卡住）
     api.logout().catch(() => {})
+    invalidateCollectionsCache()
     setAuthed(false)
   }, [])
 
