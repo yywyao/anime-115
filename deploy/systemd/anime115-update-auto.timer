@@ -2,8 +2,9 @@
 Description=Daily anime115 auto-update check
 
 [Timer]
-OnCalendar=*-*-* 04:30:00
-RandomizedDelaySec=20min
+# 每小时触发一次；helper 成功后 20 小时内跳过，失败后 1 小时再重试
+OnCalendar=*-*-* *:17:00
+RandomizedDelaySec=5min
 Persistent=true
 
 [Install]
