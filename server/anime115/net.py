@@ -7,13 +7,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import random
 import sqlite3
 import threading
 import time
 from collections import Counter, defaultdict, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
@@ -281,54 +282,114 @@ class Metrics:
             return out
 
 
+_CACHE_DROP_HEADERS = {
+    "set-cookie", "authorization", "cookie",
+    # 回放的正文已是 httpx 解压后的字节，编码/长度/连接类头必须剥离，
+    # 否则命中缓存时会按 Content-Encoding 再解码一次导致失败或空结果。
+    "content-encoding", "content-length", "transfer-encoding", "connection",
+    "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "upgrade",
+}
+
+
+def _cache_safe_headers(headers: dict[str, str] | None) -> dict[str, str]:
+    return {k: v for k, v in (headers or {}).items() if str(k).lower() not in _CACHE_DROP_HEADERS}
+
+
 class PersistentCache:
-    """SQLite 持久化 HTTP 缓存：正文 + 条件请求头 + 负缓存 + 过期兜底时间。"""
+    """SQLite 持久化 HTTP 缓存：正文 + 条件请求头 + 负缓存 + 过期兜底时间。
+
+    缓存目录不可写、数据库只读或损坏时不向上抛错：自动降级为无持久缓存，
+    搜索/封面等接口仍可走上游与内存缓存，避免整个接口返回 HTTP 500。
+    """
 
     def __init__(self, path: Path, *, max_rows: int = 1500) -> None:
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._max_rows = max(50, max_rows)
         self._writes = 0
-        self._conn = sqlite3.connect(str(self.path), timeout=15, check_same_thread=False)
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
-        self._conn.execute("PRAGMA busy_timeout=15000")
-        self._conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS http_cache (
-              source TEXT NOT NULL,
-              cache_key TEXT NOT NULL,
-              url TEXT NOT NULL,
-              status INTEGER NOT NULL,
-              headers TEXT NOT NULL,
-              body BLOB NOT NULL,
-              etag TEXT DEFAULT '',
-              last_modified TEXT DEFAULT '',
-              fetched_at REAL NOT NULL,
-              expires_at REAL NOT NULL,
-              stale_until REAL NOT NULL,
-              negative INTEGER DEFAULT 0,
-              PRIMARY KEY(source, cache_key)
+        self._conn: sqlite3.Connection | None = None
+        self.disabled_reason = ""
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(self.path), timeout=15, check_same_thread=False)
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA busy_timeout=15000")
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS http_cache (
+                      source TEXT NOT NULL,
+                      cache_key TEXT NOT NULL,
+                      url TEXT NOT NULL,
+                      status INTEGER NOT NULL,
+                      headers TEXT NOT NULL,
+                      body BLOB NOT NULL,
+                      etag TEXT DEFAULT '',
+                      last_modified TEXT DEFAULT '',
+                      fetched_at REAL NOT NULL,
+                      expires_at REAL NOT NULL,
+                      stale_until REAL NOT NULL,
+                      negative INTEGER DEFAULT 0,
+                      PRIMARY KEY(source, cache_key)
+                    )
+                    """
+                )
+                conn.commit()
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
+            self._conn = conn
+        except (OSError, sqlite3.Error) as exc:
+            self.disabled_reason = type(exc).__name__
+            logging.getLogger("anime115").warning(
+                "HTTP 持久缓存不可写或不可用，已降级（搜索仍可使用）：%s", type(exc).__name__
             )
-            """
+
+    @property
+    def enabled(self) -> bool:
+        return self._conn is not None
+
+    def _disable(self, exc: BaseException) -> None:
+        if self.disabled_reason:
+            return
+        self.disabled_reason = type(exc).__name__
+        logging.getLogger("anime115").warning(
+            "HTTP 持久缓存读写失败，已降级（搜索仍可使用）：%s", type(exc).__name__
         )
-        self._conn.commit()
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def get(self, source: str, key: str) -> dict[str, Any] | None:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT url,status,headers,body,etag,last_modified,fetched_at,expires_at,stale_until,negative "
-                "FROM http_cache WHERE source=? AND cache_key=?", (source, key),
-            ).fetchone()
+            conn = self._conn
+            if conn is None:
+                return None
+            try:
+                row = conn.execute(
+                    "SELECT url,status,headers,body,etag,last_modified,fetched_at,expires_at,stale_until,negative "
+                    "FROM http_cache WHERE source=? AND cache_key=?", (source, key),
+                ).fetchone()
+            except sqlite3.Error as exc:
+                self._disable(exc)
+                return None
         if not row:
             return None
         try:
             headers = json.loads(row[2] or "{}")
         except ValueError:
             headers = {}
+        if not isinstance(headers, dict):
+            headers = {}
         return {
-            "url": row[0], "status": int(row[1]), "headers": headers, "body": row[3] or b"",
+            "url": row[0], "status": int(row[1]), "headers": _cache_safe_headers(headers), "body": row[3] or b"",
             "etag": row[4] or "", "last_modified": row[5] or "",
             "fetched_at": float(row[6]), "expires_at": float(row[7]),
             "stale_until": float(row[8]), "negative": bool(row[9]),
@@ -338,55 +399,80 @@ class PersistentCache:
             body: bytes, etag: str = "", last_modified: str = "", expires_at: float,
             stale_until: float, negative: bool = False) -> None:
         now = time.time()
-        safe_headers = {k: v for k, v in headers.items()
-                        if k.lower() not in {"set-cookie", "authorization", "cookie"}}
+        safe_headers = _cache_safe_headers(headers)
         with self._lock:
-            self._conn.execute(
-                "INSERT INTO http_cache(source,cache_key,url,status,headers,body,etag,last_modified,"
-                "fetched_at,expires_at,stale_until,negative) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
-                "ON CONFLICT(source,cache_key) DO UPDATE SET url=excluded.url,status=excluded.status,"
-                "headers=excluded.headers,body=excluded.body,etag=excluded.etag,"
-                "last_modified=excluded.last_modified,fetched_at=excluded.fetched_at,"
-                "expires_at=excluded.expires_at,stale_until=excluded.stale_until,negative=excluded.negative",
-                (source, key, url, int(status), json.dumps(safe_headers), sqlite3.Binary(body or b""),
-                 etag or "", last_modified or "", now, float(expires_at), float(stale_until), int(negative)),
-            )
-            self._writes += 1
-            if self._writes % 50 == 0 or self._writes <= 2:
-                self._conn.execute("DELETE FROM http_cache WHERE stale_until < ?", (now,))
-                count = self._conn.execute("SELECT COUNT(*) FROM http_cache").fetchone()[0]
-                if count > self._max_rows:
-                    self._conn.execute(
-                        "DELETE FROM http_cache WHERE rowid IN (SELECT rowid FROM http_cache "
-                        "ORDER BY fetched_at ASC LIMIT ?)", (count - self._max_rows,),
-                    )
-            self._conn.commit()
+            conn = self._conn
+            if conn is None:
+                return
+            try:
+                conn.execute(
+                    "INSERT INTO http_cache(source,cache_key,url,status,headers,body,etag,last_modified,"
+                    "fetched_at,expires_at,stale_until,negative) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(source,cache_key) DO UPDATE SET url=excluded.url,status=excluded.status,"
+                    "headers=excluded.headers,body=excluded.body,etag=excluded.etag,"
+                    "last_modified=excluded.last_modified,fetched_at=excluded.fetched_at,"
+                    "expires_at=excluded.expires_at,stale_until=excluded.stale_until,negative=excluded.negative",
+                    (source, key, url, int(status), json.dumps(safe_headers), sqlite3.Binary(body or b""),
+                     etag or "", last_modified or "", now, float(expires_at), float(stale_until), int(negative)),
+                )
+                self._writes += 1
+                if self._writes % 50 == 0 or self._writes <= 2:
+                    conn.execute("DELETE FROM http_cache WHERE stale_until < ?", (now,))
+                    count = conn.execute("SELECT COUNT(*) FROM http_cache").fetchone()[0]
+                    if count > self._max_rows:
+                        conn.execute(
+                            "DELETE FROM http_cache WHERE rowid IN (SELECT rowid FROM http_cache "
+                            "ORDER BY fetched_at ASC LIMIT ?)", (count - self._max_rows,),
+                        )
+                conn.commit()
+            except sqlite3.Error as exc:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+                self._disable(exc)
 
     def extend(self, source: str, key: str, *, expires_at: float, stale_until: float,
                headers: dict[str, str] | None = None) -> None:
         with self._lock:
-            if headers is not None:
-                self._conn.execute(
-                    "UPDATE http_cache SET expires_at=?, stale_until=?, headers=? WHERE source=? AND cache_key=?",
-                    (float(expires_at), float(stale_until), json.dumps(headers), source, key),
-                )
-            else:
-                self._conn.execute(
-                    "UPDATE http_cache SET expires_at=?, stale_until=? WHERE source=? AND cache_key=?",
-                    (float(expires_at), float(stale_until), source, key),
-                )
-            self._conn.commit()
+            conn = self._conn
+            if conn is None:
+                return
+            try:
+                if headers is not None:
+                    conn.execute(
+                        "UPDATE http_cache SET expires_at=?, stale_until=?, headers=? WHERE source=? AND cache_key=?",
+                        (float(expires_at), float(stale_until), json.dumps(_cache_safe_headers(headers)),
+                         source, key),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE http_cache SET expires_at=?, stale_until=? WHERE source=? AND cache_key=?",
+                        (float(expires_at), float(stale_until), source, key),
+                    )
+                conn.commit()
+            except sqlite3.Error as exc:
+                self._disable(exc)
 
     def count(self) -> int:
         with self._lock:
-            return int(self._conn.execute("SELECT COUNT(*) FROM http_cache").fetchone()[0])
+            conn = self._conn
+            if conn is None:
+                return 0
+            try:
+                return int(conn.execute("SELECT COUNT(*) FROM http_cache").fetchone()[0])
+            except sqlite3.Error as exc:
+                self._disable(exc)
+                return 0
 
     def close(self) -> None:
         with self._lock:
-            try:
-                self._conn.close()
-            except Exception:  # noqa: BLE001
-                pass
+            conn, self._conn = self._conn, None
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 def _retry_after_seconds(value: str | None) -> float | None:
@@ -477,7 +563,7 @@ class UpstreamClient:
         ttl = self.policy.cache_ttl if cache_ttl is None else cache_ttl
         neg_ttl = self.policy.negative_ttl if negative_ttl is None else negative_ttl
         stale = self.policy.stale_ttl if stale_ttl is None else stale_ttl
-        cacheable = is_get and use_cache and self.hub.cache is not None and ttl > 0
+        cacheable = is_get and use_cache and self.hub.cache is not None and self.hub.cache.enabled and ttl > 0
         key = _cache_key(method_u, url, params) if cacheable else ""
         request_headers = {"User-Agent": FIXED_UA, **(headers or {})}
         if "user-agent" in {k.lower() for k in (headers or {})}:
@@ -511,11 +597,20 @@ class UpstreamClient:
                 follow_redirects, timeout, cacheable, key, ttl, neg_ttl, stale, cached,
             ))
             self.hub._inflight[flight_key] = task
-            try:
-                return await task
-            finally:
-                if self.hub._inflight.get(flight_key) is task:
+
+            def _done(t: asyncio.Task[httpx.Response]) -> None:
+                if self.hub._inflight.get(flight_key) is t:
                     self.hub._inflight.pop(flight_key, None)
+                # 取走异常避免后台任务无人等待时出现 "exception was never retrieved" 告警
+                if not t.cancelled():
+                    try:
+                        t.exception()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            task.add_done_callback(_done)
+            # 必须 shield：某个调用方超时/取消（例如搜索 wait_for 到点）时不能连带取消其他复用该请求的调用方
+            return await asyncio.shield(task)
 
         return await self._fetch_with_policy(
             method_u, url, params, request_headers, content, data, json_body, files,
@@ -583,7 +678,8 @@ class UpstreamClient:
                             merged_headers[k] = resp.headers.get(k)
                     self.hub.cache.extend(self.source, key, expires_at=new_exp, stale_until=new_stale,
                                           headers=merged_headers)
-                    cached = dict(cached, expires_at=new_exp, stale_until=new_stale, headers=merged_headers)
+                    cached = dict(cached, expires_at=new_exp, stale_until=new_stale,
+                                  headers=_cache_safe_headers(merged_headers))
                     return self._synthetic(cached, note="revalidated")
                 if retryable and attempt < max_retries:
                     attempt += 1
@@ -647,7 +743,7 @@ class UpstreamClient:
 
     @staticmethod
     def _synthetic(cached: dict[str, Any], *, note: str = "hit") -> httpx.Response:
-        headers = dict(cached.get("headers") or {})
+        headers = _cache_safe_headers(cached.get("headers") or {})
         headers["X-Anime115-Cache"] = note
         req = httpx.Request("GET", cached.get("url") or "http://cache.local/")
         return httpx.Response(int(cached.get("status") or 200), headers=headers,
@@ -749,10 +845,13 @@ class AsyncHub:
                 "total_timeout": client.policy.total_timeout, "max_retries": client.policy.max_retries,
                 "cache_ttl": client.policy.cache_ttl, "stale_ttl": client.policy.stale_ttl,
             }
+        cache_enabled = bool(self.cache is not None and self.cache.enabled)
         return {
             "ua": FIXED_UA,
             "sources": sources,
-            "cache_entries": self.cache.count() if self.cache is not None else 0,
+            "cache_entries": self.cache.count() if cache_enabled and self.cache is not None else 0,
+            "cache_enabled": cache_enabled,
+            "cache_disabled_reason": (self.cache.disabled_reason if self.cache is not None else ""),
         }
 
 

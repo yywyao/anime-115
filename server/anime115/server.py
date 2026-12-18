@@ -17,6 +17,7 @@ import json
 import logging
 import sys
 import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import parse_qs, quote
@@ -95,6 +96,8 @@ def _login_fail(ip: str) -> None:
 @app.middleware("http")
 async def _security_headers(request: Request, call_next):
     path = request.url.path
+    started = time.monotonic()
+    request_id = uuid.uuid4().hex[:12]
     if request.method in ("POST", "PUT", "PATCH", "DELETE") and path.startswith("/api/"):
         origin = request.headers.get("origin")
         host = request.headers.get("host") or ""
@@ -102,7 +105,24 @@ async def _security_headers(request: Request, call_next):
             origin_host = origin.split("://", 1)[-1].split("/", 1)[0].lower()
             if origin_host != host.lower():
                 return JSONResponse({"detail": "跨站请求被拒绝"}, status_code=403)
-    response = await call_next(request)
+    try:
+        response = await call_next(request)
+    except RuntimeError as exc:
+        # 客户端提前断开（切换页面/取消搜索）时 Starlette 会抛 "No response returned."，
+        # 这不是服务端错误，不应记为 500 或污染诊断日志。
+        if "No response returned" in str(exc):
+            return JSONResponse({"detail": "请求已取消"}, status_code=499)
+        if path.startswith("/api/"):
+            logbuf.record_api_error(request.method, path, 500, (time.monotonic() - started) * 1000.0, request_id)
+        raise
+    except Exception:
+        if path.startswith("/api/"):
+            logbuf.record_api_error(request.method, path, 500, (time.monotonic() - started) * 1000.0, request_id)
+        raise
+    elapsed_ms = (time.monotonic() - started) * 1000.0
+    if path.startswith("/api/") and response.status_code >= 400:
+        logbuf.record_api_error(request.method, path, response.status_code, elapsed_ms, request_id)
+    response.headers.setdefault("X-Request-Id", request_id)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "same-origin")
@@ -202,6 +222,13 @@ async def auth_logout(request: Request) -> JSONResponse:
 @app.get("/api/v1/auth/me")
 async def auth_me(user: str = Depends(require_session)) -> dict:
     return {"user": user}
+
+
+@app.get("/api/v1/auth/session")
+async def auth_session(request: Request) -> dict:
+    """公开的轻量会话探测：未登录也返回 200，避免前端启动时在控制台产生 401 报错。"""
+    user = current_user(request)
+    return {"authenticated": bool(user), "user": user or ""}
 
 
 @app.post("/api/v1/auth/password")

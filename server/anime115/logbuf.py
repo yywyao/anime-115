@@ -7,6 +7,7 @@ import time
 from collections import deque
 
 _LINES: deque[str] = deque(maxlen=120)
+_API_ERRORS: deque[str] = deque(maxlen=80)
 _LOCK = threading.Lock()
 
 
@@ -38,3 +39,23 @@ def recent_errors(limit: int = 20) -> list[str]:
     with _LOCK:
         rows = list(_LINES)
     return rows[-max(1, min(int(limit or 20), 60)):]
+
+
+def record_api_error(method: str, path: str, status: int, duration_ms: float, request_id: str = "") -> None:
+    """记录失败的 API 请求（不含查询串/请求体），供诊断报告使用。"""
+    if status < 400:
+        return
+    line = "%s %s -> HTTP %d (%.0fms)%s" % (
+        str(method or "GET").upper(), str(path or "/")[:200], int(status), float(duration_ms or 0),
+        (" id=" + request_id) if request_id else "",
+    )
+    with _LOCK:
+        _API_ERRORS.append(line)
+    if status >= 500:
+        logging.getLogger("anime115").warning("API 请求失败: %s", line)
+
+
+def recent_api_errors(limit: int = 20) -> list[str]:
+    with _LOCK:
+        rows = list(_API_ERRORS)
+    return rows[-max(1, min(int(limit or 20), 40)):]
