@@ -267,8 +267,14 @@ export default function StatusPage() {
                         </td>
                         <td className="py-2.5 pr-3"><CircuitBadge state={r.circuit?.state} /></td>
                         <td className="py-2.5 text-fg-3" title={r.last_error || ''}>
-                          {fmtAgo(r.last_success_at)}
-                          {r.last_error ? <span className="ml-1 text-[10.5px] text-state-err">异常</span> : null}
+                          <div className="flex items-center gap-1">
+                            <span className="whitespace-nowrap">{fmtAgo(r.last_success_at)}</span>
+                            {r.last_error ? (
+                              <span className="max-w-[220px] truncate text-[10.5px] text-state-err">
+                                异常 · {r.last_error}
+                              </span>
+                            ) : null}
+                          </div>
                         </td>
                       </tr>
                     )

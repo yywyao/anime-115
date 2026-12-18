@@ -193,3 +193,97 @@ def test_update_settings_validation(tmp_path):
         assert "自动模式" in str(exc)
     else:
         raise AssertionError("应拒绝非法模式")
+
+def test_pull_uses_api_limit_50_and_clears_error(tmp_path, monkeypatch):
+    svc, _ = make_svc(tmp_path)
+    svc._data["account"] = {"user_id": 1, "username": "tester"}
+    svc._data["token"] = {"access_token": "a", "expires_at": time.time() + 3600}
+    svc._data["sync"]["last_error"] = "HTTP 400"
+    calls = []
+
+    async def fake_api(method, path, *, json_body=None, params=None):
+        calls.append((method, path, dict(params or {})))
+        return Resp({"data": [{"subject_id": 101, "type": 3, "rate": 0, "subject": {"name": "T"}}], "total": 1})
+
+    monkeypatch.setattr(svc, "_api", fake_api)
+
+    async def noop_auto(*a, **k):
+        return None
+
+    monkeypatch.setattr(svc, "_maybe_auto", noop_auto)
+    res = asyncio.run(svc.pull())
+    assert res["ok"] is True and res["pulled"] == 1
+    assert calls and calls[0][2]["limit"] == 50
+    assert svc._data["sync"]["last_error"] == ""
+    assert svc._data["sync"]["last_pull_at"]
+
+
+def test_pull_paginates_with_limit_50(tmp_path, monkeypatch):
+    svc, _ = make_svc(tmp_path)
+    svc._data["account"] = {"user_id": 1, "username": "tester"}
+    svc._data["token"] = {"access_token": "a", "expires_at": time.time() + 3600}
+    seen = []
+
+    async def fake_api(method, path, *, json_body=None, params=None):
+        offset = int((params or {}).get("offset", 0))
+        limit = int((params or {}).get("limit", 0))
+        seen.append((offset, limit))
+        assert limit <= 50, "Bangumi API limit 最大 50"
+        rows = [
+            {"subject_id": 1000 + i, "type": 3, "rate": 0, "subject": {"name": f"T{i}"}}
+            for i in range(offset, min(offset + limit, 60))
+        ]
+        return Resp({"data": rows, "total": 60})
+
+    monkeypatch.setattr(svc, "_api", fake_api)
+
+    async def noop_auto(*a, **k):
+        return None
+
+    monkeypatch.setattr(svc, "_maybe_auto", noop_auto)
+    res = asyncio.run(svc.pull())
+    assert res["ok"] is True and res["pulled"] == 60
+    assert seen == [(0, 50), (50, 50)]
+
+
+def test_bangumi_api_requests_bypass_shared_cache(tmp_path):
+    svc, _ = make_svc(tmp_path)
+    svc._data["token"] = {"access_token": "a", "expires_at": time.time() + 2 * 86400}
+    calls = []
+
+    class FakeClient:
+        async def request(self, method, url, **kwargs):
+            calls.append(("request", method, url, kwargs))
+            return Resp({"ok": True})
+
+        async def get(self, url, **kwargs):
+            calls.append(("get", "GET", url, kwargs))
+            return Resp({"id": 1, "username": "tester"})
+
+    svc._client = lambda: FakeClient()
+    asyncio.run(svc._api("GET", "/v0/me"))
+    asyncio.run(svc.fetch_me_with("token"))
+    assert calls[0][0] == "request" and calls[0][3].get("use_cache") is False
+    assert calls[1][0] == "get" and calls[1][3].get("use_cache") is False
+
+
+def test_pull_400_keeps_local_collections_and_error(tmp_path, monkeypatch):
+    svc, _ = make_svc(tmp_path)
+    svc._data["account"] = {"user_id": 1, "username": "tester"}
+    svc._data["token"] = {"access_token": "a", "expires_at": time.time() + 3600}
+    svc._data["collections"] = {"100": {"type": 3, "title": "保留"}}
+
+    class BadResp:
+        status_code = 400
+
+        def json(self):
+            return {"title": "InvalidRequest", "description": "limit must be <= 50"}
+
+    async def fake_api(method, path, *, json_body=None, params=None):
+        return BadResp()
+
+    monkeypatch.setattr(svc, "_api", fake_api)
+    res = asyncio.run(svc.pull())
+    assert res["ok"] is False and "HTTP 400" in res["message"]
+    assert "HTTP 400" in svc._data["sync"]["last_error"]
+    assert svc._data["collections"]["100"]["title"] == "保留"

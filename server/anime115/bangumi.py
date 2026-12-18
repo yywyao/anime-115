@@ -7,7 +7,7 @@
 - API  ：``https://api.bgm.tv``（``Authorization: Bearer``）
   - ``GET  /v0/me``
   - ``POST /v0/users/-/collections/{subject_id}``   body ``{"type": 1-5, "rate": 0-10}``
-  - ``GET  /v0/users/{username}/collections?subject_type=2&limit=100&offset=N``
+  - ``GET  /v0/users/{username}/collections?subject_type=2&limit=50&offset=N``
 - 收藏状态 type：1 想看 / 2 看过 / 3 在看 / 4 搁置 / 5 抛弃
 """
 from __future__ import annotations
@@ -37,6 +37,7 @@ STATE_TTL = 600
 REFRESH_AHEAD = 24 * 3600
 PULL_INTERVAL = 300
 PENDING_FOLLOW_TTL = 24 * 3600
+PULL_LIMIT = 50  # Bangumi API /v0/users/{username}/collections 的 limit 上限为 50
 
 TYPE_LABELS = {1: "想看", 2: "看过", 3: "在看", 4: "搁置", 5: "抛弃"}
 TYPE_TO_KEY = {1: "wish", 2: "done", 3: "doing", 4: "on_hold", 5: "dropped"}
@@ -366,7 +367,11 @@ class BangumiService:
 
     async def fetch_me_with(self, access_token: str) -> dict[str, Any]:
         try:
-            resp = await self._client().get(API_BASE + "/v0/me", headers={"Authorization": "Bearer " + access_token})
+            resp = await self._client().get(
+                API_BASE + "/v0/me",
+                headers={"Authorization": "Bearer " + access_token},
+                use_cache=False,
+            )
         except httpx.HTTPError as exc:
             raise BangumiError(f"连接 Bangumi 失败：{type(exc).__name__}") from exc
         if resp.status_code >= 400:
@@ -477,6 +482,9 @@ class BangumiService:
                     json_body=json_body,
                     params=params,
                     headers={"Authorization": "Bearer " + token},
+                    # 带鉴权的 Bangumi 数据不读取共享 HTTP 缓存：缓存 key 不含 Authorization，
+                    # 且 48 小时缓存会让远端收藏变更与令牌用户信息滞后。
+                    use_cache=False,
                 )
             except (httpx.HTTPError, OSError) as exc:
                 last_exc = exc
@@ -733,7 +741,7 @@ class BangumiService:
             return {"ok": False, "message": "缺少 Bangumi 用户名"}
         rows: list[dict[str, Any]] = []
         offset = 0
-        limit = 100
+        limit = PULL_LIMIT
         while offset < 2000:
             try:
                 resp = await self._api(
