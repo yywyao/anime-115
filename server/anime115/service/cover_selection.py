@@ -15,6 +15,12 @@ LANGS = ("none", "zh", "ja", "en")
 
 
 def _lang_order(pref: str) -> list[str]:
+    """语言候选链：仅在当前语言桶完全没有候选（0 张）时才进入下一语言。
+
+    无语言偏好按 无字("") → 日文 → 中文；其他偏好为自身 → 无字 → 日文 → 中文。
+    TMDB 语言候选全部为空后，才由 resolve_image 回退到 AniList / BGM。
+    当前语言有候选但数量不足（少于前 N 张/自选数或固定排名越界）时不切换语言。
+    """
     if pref == "none":
         return ["", "ja", "zh"]
     want = "" if pref == "none" else pref
@@ -81,6 +87,8 @@ def pick_lang_art_selected(
     cell = (selection.get(cat) or {}).get(pref) or default_selection_cell()
     for lang in order:
         lst = candidates.get(lang) or []
+        # 只有当前语言 0 张候选才进入下一语言；只要非空就停在本语言内选择，
+        # 不因候选数量不足 top / picks 而跨语言补齐。
         if not lst:
             continue
         n = len(lst)

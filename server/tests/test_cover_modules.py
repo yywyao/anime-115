@@ -338,3 +338,69 @@ def test_cover_scheme_and_toggle_roundtrip(tmp_path):
     assert "方案A" not in deleted["prefs"]["schemes"]
     reset = asyncio.run(svc.reset_cover_prefs())
     assert reset["prefs"]["collection_use_tmdb"] is False
+
+def test_pick_lang_art_selected_keeps_language_when_count_insufficient():
+    # 无字只有 1 张、日文有多张：前 N 随机/自选/固定排名均不得切到日文
+    cands = {"": ["/none.jpg"], "ja": ["/j1.jpg", "/j2.jpg", "/j3.jpg"]}
+    selection = {"poster": {"none": {"mode": "top_random", "top": 3, "rank": 1, "picks": []}}}
+    for key in ("k1", "k2", "k3", "k4", "k5"):
+        assert sel.pick_lang_art_selected(cands, "none", selection, key=key, cat="poster") == "/none.jpg"
+    selection["poster"]["none"] = {"mode": "custom_random", "rank": 1, "top": 3, "picks": [2, 3]}
+    assert sel.pick_lang_art_selected(cands, "none", selection, key="k", cat="poster") == "/none.jpg"
+    selection["poster"]["none"] = {"mode": "fixed", "rank": 3, "top": 3, "picks": []}
+    assert sel.pick_lang_art_selected(cands, "none", selection, key="k", cat="poster") == "/none.jpg"
+
+
+def test_pick_lang_art_selected_none_falls_back_tmdb_ja_then_zh():
+    selection = {"poster": {"none": {"mode": "fixed", "rank": 2, "top": 3, "picks": []}}}
+    cands = {"ja": ["/ja1.jpg", "/ja2.jpg"], "zh": ["/zh1.jpg", "/zh2.jpg", "/zh3.jpg"], "en": ["/en1.jpg"]}
+    assert sel.pick_lang_art_selected(cands, "none", selection, key="k", cat="poster") == "/ja2.jpg"
+    cands = {"zh": ["/zh1.jpg", "/zh2.jpg", "/zh3.jpg"], "en": ["/en1.jpg"]}
+    assert sel.pick_lang_art_selected(cands, "none", selection, key="k", cat="poster") == "/zh2.jpg"
+    assert sel.pick_lang_art_selected({}, "none", selection, key="k", cat="poster") is None
+    assert sel.pick_lang_art_selected({"": [], "ja": []}, "none", selection, key="k", cat="poster") is None
+
+
+def test_pick_lang_art_selected_other_lang_insufficient_does_not_switch():
+    cands = {"zh": ["/zh1.jpg"], "ja": ["/j1.jpg", "/j2.jpg", "/j3.jpg"], "": ["/none.jpg"]}
+    selection = {"poster": {"zh": {"mode": "top_random", "top": 10, "rank": 1, "picks": []}}}
+    assert sel.pick_lang_art_selected(cands, "zh", selection, key="k", cat="poster") == "/zh1.jpg"
+    selection["poster"]["zh"] = {"mode": "custom_random", "rank": 1, "top": 10, "picks": [2, 3]}
+    assert sel.pick_lang_art_selected(cands, "zh", selection, key="k", cat="poster") == "/zh1.jpg"
+    # 中文完全为 0 张时才按回退链进入无字，再进入日文
+    only_none = {"": ["/none.jpg"], "ja": ["/j1.jpg"]}
+    selection["poster"]["zh"] = {"mode": "fixed", "rank": 1, "top": 10, "picks": []}
+    assert sel.pick_lang_art_selected(only_none, "zh", selection, key="k", cat="poster") == "/none.jpg"
+    only_ja = {"ja": ["/j1.jpg", "/j2.jpg"]}
+    assert sel.pick_lang_art_selected(only_ja, "zh", selection, key="k", cat="poster") == "/j1.jpg"
+
+
+def test_resolve_image_none_prefers_tmdb_ja_zh_before_anilist_bgm():
+    svc = _service()
+    item = {
+        "bgm": 11,
+        "poster_choices": {"ja": ["/ja.jpg"], "zh": ["/zh.jpg"]},
+        "poster_anilist": "/ani.jpg",
+        "poster_bgm": "/bgm.jpg",
+    }
+    assert svc.resolve_image(item, "poster", {"poster_lang": "none"}) == ("/ja.jpg", "tmdb")
+    item["poster_choices"] = {"zh": ["/zh.jpg"]}
+    assert svc.resolve_image(item, "poster", {"poster_lang": "none"}) == ("/zh.jpg", "tmdb")
+    item["poster_choices"] = {}
+    assert svc.resolve_image(item, "poster", {"poster_lang": "none"}) == ("/ani.jpg", "anilist")
+    item.pop("poster_anilist")
+    assert svc.resolve_image(item, "poster", {"poster_lang": "none"}) == ("/bgm.jpg", "bgm")
+    # 横图不借用竖图候选，TMDB 全无时回退 AniList/占位
+    assert svc.resolve_image(item, "backdrop", {"backdrop_lang": "none"}) == ("", None)
+
+
+def test_apply_image_prefs_keeps_poster_and_backdrop_buckets_separate():
+    svc = _service()
+    item = {
+        "bgm": 12,
+        "poster_choices": {"": ["/p-none.jpg"], "ja": ["/p-ja.jpg"]},
+        "backdrop_choices": {"": ["/b-none.jpg"], "zh": ["/b-zh.jpg"]},
+    }
+    out = svc.apply_image_prefs(item, {"poster_lang": "none", "backdrop_lang": "none"})
+    assert (out["poster"], out["poster_from"]) == ("/p-none.jpg", "tmdb")
+    assert (out["backdrop"], out["backdrop_from"]) == ("/b-none.jpg", "tmdb")

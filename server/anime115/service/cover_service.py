@@ -166,8 +166,10 @@ class CoverService:
         bgm_fallback: str = "",
         cover: dict[str, Any] | None = None,
     ) -> tuple[str, str | None]:
-        """统一图片解析：同类型同尺寸回退，不跨 poster/backdrop 裁切。
-        顺序：单作品覆盖 → TMDB（所选语言 → 无字 → 日文 → 中文，按语言策略取候选）→ AniList 同类型 → BGM（仅海报）→ 占位。
+        """统一图片解析：同类型（poster/backdrop）同语言分组，不跨类型裁切/借用。
+        顺序：单作品覆盖 → TMDB 语言链（无语言偏好：无字 → 日文 → 中文；其他偏好：自身 → 无字 → 日文 → 中文；
+        仅当前语言 0 张时才进入下一语言，当前语言有候选但数量不足仍在当前语言内选择）
+        → AniList 同类型 → BGM（仅海报）→ 占位。
         首次安装无 TMDB Key 且未自定义偏好时默认优先 BGM。
         """
         images = images or {}
