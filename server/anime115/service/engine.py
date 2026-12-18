@@ -144,6 +144,7 @@ class Engine:
             tmdb_prefs_file=lambda: self.TMDB_PREFS_FILE,
             meta_dir=lambda: self.META_DIR,
             discover_cache=lambda: self.DISCOVER_CACHE,
+            on_change=_SEARCH_CACHE.clear,
         )
         self.panel_cache: str | None = None
         self._cookie_probe_at = 0.0
@@ -2566,6 +2567,7 @@ class Engine:
                     {
                         "bid": bid,
                         "row": row,
+                        "raw": it,
                         "tags": tags,
                         "name_norms": tuple(_search_norm(n) for n in names if n),
                         "tag_set": frozenset(_search_norm(t) for t in tags if t),
@@ -2638,6 +2640,7 @@ class Engine:
 
         entries, by = self._load_search_index()
         merged: dict[int, dict[str, Any]] = {}
+        raw_sources: dict[int, dict[str, Any]] = {}
         local_hits = 0
         for ent in entries:
             sc = max((_fuzzy_score(nq, n) for n in ent["name_norms"]), default=0)
@@ -2646,6 +2649,8 @@ class Engine:
             row = dict(ent["row"])
             row["tags"] = list(ent["tags"])
             merged[ent["bid"]] = row
+            if isinstance(ent.get("raw"), dict):
+                raw_sources[ent["bid"]] = ent["raw"]
             local_hits += 1
 
         # 本地命中充足时直接返回，不等待外部接口；不足时短暂等待 API 补充，失败/超时仅用本地结果。
@@ -2677,6 +2682,8 @@ class Engine:
                 if bid not in merged:
                     merged[bid] = row
 
+        prefs = self._tmdb_prefs()
+        cover = self.cover_prefs()
         scored: list[tuple[int, float, dict[str, Any]]] = []
         for row in merged.values():
             row_tags = _str_tags(row.get("tags"))
@@ -2695,6 +2702,17 @@ class Engine:
             except (TypeError, ValueError):
                 score = 0.0
             row.pop("tags", None)
+            try:
+                bid = int(row.get("bgm") or 0)
+            except (TypeError, ValueError):
+                bid = 0
+            src = raw_sources.get(bid)
+            src = dict(src) if isinstance(src, dict) else dict(row)
+            if not src.get("poster_bgm") and row.get("poster"):
+                src["poster_bgm"] = row.get("poster")
+            poster, _pfrom = self._resolve_image(src, "poster", prefs, cover=cover)
+            if poster:
+                row["poster"] = poster
             scored.append((sc, score, row))
         scored.sort(key=lambda x: (-x[0], -x[1], int(x[2].get("bgm") or 0)))
         result = {"items": [x[2] for x in scored[:24]], "query": keyword}

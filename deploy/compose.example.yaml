@@ -8,7 +8,7 @@ services:
   # 全新安装时 bind mount 的 ./data/state 可能由 Docker 以 root 创建，没有这一步 Web 写 cache/http.sqlite 会失败。
   init-state:
     build: ../server
-    image: anime115-web:4.4.4
+    image: anime115-web:4.4.5
     user: "0:0"
     entrypoint: ["sh", "-c", "mkdir -p /data/state/app /data/state/cache /data/state/posters /data/state/update /data/state/collector-requests /data/state/feedback /data/collector && chown -R 1000:1000 /data/state /data/collector"]
     restart: "no"
@@ -18,7 +18,7 @@ services:
 
   web:
     build: ../server
-    image: anime115-web:4.4.4
+    image: anime115-web:4.4.5
     container_name: anime115-web
     restart: unless-stopped
     mem_limit: 512m
@@ -46,7 +46,7 @@ services:
 
   collector:
     build: ../collector
-    image: anime115-collector:4.4.4
+    image: anime115-collector:4.4.5
     restart: unless-stopped
     mem_limit: 256m
     environment:

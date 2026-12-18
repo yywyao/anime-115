@@ -13,6 +13,7 @@ import type {
 import Modal from './Modal'
 import Icon from './Icon'
 import HelpTip from './HelpTip'
+import { invalidateCoverCaches } from '../coverCache'
 
 const LANGS: { key: CoverLang; label: string }[] = [
   { key: 'none', label: '无语言' },
@@ -159,6 +160,7 @@ export default function CoverManagerCard({
     try {
       const r = await fn()
       if (r?.prefs) applyPrefs(r.prefs)
+      invalidateCoverCaches()
       toast.push(okMsg, 'ok')
       return r
     } catch (e: any) {

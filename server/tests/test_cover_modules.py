@@ -295,6 +295,14 @@ def test_collection_posters_toggle_and_resolution(tmp_path):
     assert svc.collection_posters([(101, "/orig.jpg"), (999, "/x.jpg")]) == {101: "/ja.jpg"}
 
 
+def test_collection_posters_applies_override_when_toggle_off():
+    svc = _service()
+    data = svc.store.load()
+    data["overrides"] = {"101": {"poster": "/custom.jpg"}}
+    svc.store.save(data)
+    assert svc.collection_posters([(101, "/orig.jpg"), (102, "/orig2.jpg")]) == {101: "/custom.jpg"}
+
+
 def test_cover_candidates_reads_meta_choices(tmp_path):
     (tmp_path / "101.json").write_text(
         json.dumps({"name_cn": "测试番", "cover_choices": {"poster": {"ja": [{"path": "/a.jpg", "w": 1, "h": 2}]}}}),

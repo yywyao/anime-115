@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { api } from '../api'
+import { invalidateCoverCaches } from '../coverCache'
 import { useToast } from '../App'
 import BangumiCard from '../components/BangumiCard'
 import SystemUpdateCard from '../components/SystemUpdateCard'
@@ -186,11 +187,7 @@ export default function SettingsPage() {
       const r = await api.saveTmdbPrefs(posterLang, backdropLang)
       setPosterLang(r?.prefs?.poster_lang || posterLang)
       setBackdropLang(r?.prefs?.backdrop_lang || backdropLang)
-      try {
-        sessionStorage.removeItem('anime115:discover:v5')
-      } catch {
-        /* ignore */
-      }
+      invalidateCoverCaches()
       toast.push('图片语言偏好已保存，立即生效', 'ok')
     } catch (e: any) {
       toast.push(e?.message || '保存失败', 'err')
@@ -208,6 +205,7 @@ export default function SettingsPage() {
     setTmdbSaving(true)
     try {
       await api.saveTmdb(key)
+      invalidateCoverCaches()
       setTmdbKey('')
       setTmdbSet(true)
       toast.push('TMDB 校验通过，已保存', 'ok')

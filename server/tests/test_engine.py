@@ -486,6 +486,38 @@ def test_search_local_enough_skips_external_and_caches_index(monkeypatch, tmp_pa
     assert entries3 is not entries1 and len(entries3) == 2
 
 
+def test_search_applies_custom_cover_and_invalidates_cache(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+    eng.TMDB_PREFS_FILE = tmp_path / "tmdb-prefs.json"
+    (tmp_path / "tmdb_key").write_text("a" * 32, "ascii")
+    engine_mod._SEARCH_CACHE.clear()
+    _write_search_index(eng, [
+        {"bgm": 101, "name": "葬送的芙莉莲", "name_cn": "葬送的芙莉莲", "poster": "/orig.jpg",
+         "poster_choices": {"ja": ["/ja.jpg"]}, "poster_langs": {"ja": "/ja.jpg"}, "poster_bgm": "/orig.jpg"},
+    ])
+    data = eng.cover_prefs()
+    data["overrides"] = {"101": {"poster": "/custom1.jpg"}}
+    eng._save_cover_prefs(data)
+    out1 = asyncio.run(eng.search_bgm("芙莉莲"))
+    assert out1["items"][0]["poster"] == "/custom1.jpg"
+
+    data = eng.cover_prefs()
+    data["overrides"] = {"101": {"poster": "/custom2.jpg"}}
+    eng._save_cover_prefs(data)
+    out2 = asyncio.run(eng.search_bgm("芙莉莲"))
+    assert out2["items"][0]["poster"] == "/custom2.jpg"
+
+
+def test_search_without_cover_candidates_keeps_original_poster(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+    eng.TMDB_PREFS_FILE = tmp_path / "tmdb-prefs.json"
+    (tmp_path / "tmdb_key").write_text("a" * 32, "ascii")
+    engine_mod._SEARCH_CACHE.clear()
+    _write_search_index(eng, [{"bgm": 102, "name": "无候选番", "name_cn": "无候选番", "poster": "/legacy.jpg"}])
+    out = asyncio.run(eng.search_bgm("无候选番"))
+    assert out["items"][0]["poster"] == "/legacy.jpg"
+
+
 def test_search_external_timeout_falls_back_to_local(monkeypatch, tmp_path):
     eng = make_engine(tmp_path, monkeypatch)
     engine_mod._SEARCH_CACHE.clear()

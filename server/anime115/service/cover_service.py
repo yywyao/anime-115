@@ -32,12 +32,14 @@ class CoverService:
         tmdb_prefs_file,
         meta_dir,
         discover_cache,
+        on_change=None,
     ) -> None:
         self.store = store
         self.tmdb_file = tmdb_file
         self.tmdb_prefs_file = tmdb_prefs_file
         self.meta_dir = meta_dir
         self.discover_cache = discover_cache
+        self.on_change = on_change
 
     def _current_meta_dir(self) -> Path:
         return Path(self.meta_dir())
@@ -50,6 +52,8 @@ class CoverService:
             Path(self.discover_cache()).unlink()
         except OSError:
             pass
+        if self.on_change is not None:
+            self.on_change()
 
     # ------------------------------------------------------------------ TMDB 配置
     def has_tmdb_key(self) -> bool:
@@ -138,7 +142,10 @@ class CoverService:
         return self.store.load()
 
     def save_cover_prefs(self, data: dict[str, Any]) -> dict[str, Any]:
-        return self.store.save(data, discover_cache=self.discover_cache())
+        out = self.store.save(data, discover_cache=self.discover_cache())
+        if self.on_change is not None:
+            self.on_change()
+        return out
 
     @staticmethod
     def normalize_cover_data(raw: Any, *, strict: bool = False, apply_ranks_override: bool = False) -> dict[str, Any]:
@@ -230,16 +237,25 @@ class CoverService:
         return out
 
     def collection_posters(self, items: list[tuple[int, str]]) -> dict[int, str]:
-        """按统一图片解析器为收藏列表解析海报；未开启开关时返回空映射。"""
+        """按统一图片解析器为收藏列表解析海报；未开启开关时仅应用单作品自定义覆盖。"""
         cover = self.cover_prefs()
+        overrides = cover.get("overrides") or {}
         if not cover.get("collection_use_tmdb"):
-            return {}
+            out: dict[int, str] = {}
+            for bgm, _original in items:
+                ov = (overrides.get(str(bgm)) or {}).get("poster")
+                if isinstance(ov, str) and ov:
+                    out[int(bgm)] = ov
+            return out
         prefs = self.tmdb_prefs()
         idx_items = self._load_index_items()
         out: dict[int, str] = {}
         for bgm, original in items:
             it = idx_items.get(str(bgm))
             if not isinstance(it, dict):
+                ov = (overrides.get(str(bgm)) or {}).get("poster")
+                if isinstance(ov, str) and ov:
+                    out[int(bgm)] = ov
                 continue
             merged = dict(it)
             if original and not merged.get("poster_bgm"):

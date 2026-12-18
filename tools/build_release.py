@@ -134,7 +134,7 @@ def build(version: str, out: Path) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--version", default="4.4.4")
+    ap.add_argument("--version", default="4.4.5")
     ap.add_argument("--out", default="dist/release")
     args = ap.parse_args()
     build(args.version, (ROOT / args.out) if not Path(args.out).is_absolute() else Path(args.out))

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { api } from '../api'
 import type { BgmItem, DiscoverItem } from '../types'
 import BgmCard from '../components/BgmCard'
@@ -40,15 +41,26 @@ function toCard(it: BgmItem): DiscoverItem {
 const SUGGEST = ['葬送的芙莉莲', '我推的孩子', '败犬女主太多了', '地狱乐', '咒术回战']
 
 export default function LibraryPage() {
-  const [q, setQ] = useState('')
-  const [items, setItems] = useState<BgmItem[]>([])
+  const [searchParams, setSearchParams] = useSearchParams()
+  const initialQ = (searchParams.get('q') || '').trim()
+  const initialCached = initialQ ? readCache(initialQ) : null
+  const [q, setQ] = useState(initialQ)
+  const [items, setItems] = useState<BgmItem[]>(() => initialCached || [])
   const [busy, setBusy] = useState(false)
-  const [done, setDone] = useState(false)
+  const [done, setDone] = useState(Boolean(initialCached))
   const [err, setErr] = useState('')
   const inputRef = useRef<HTMLInputElement>(null)
   const abortRef = useRef<AbortController | null>(null)
   const seqRef = useRef(0)
   const debounceRef = useRef<number | null>(null)
+
+  function syncUrlQuery(kw: string) {
+    const next = new URLSearchParams(searchParams)
+    const val = kw.trim()
+    if (val) next.set('q', val)
+    else next.delete('q')
+    if (next.toString() !== searchParams.toString()) setSearchParams(next, { replace: true })
+  }
 
   function cancelPending() {
     if (debounceRef.current !== null) {
@@ -67,6 +79,13 @@ export default function LibraryPage() {
     }
   }, [])
 
+  // 从详情页返回或刷新带 ?q= 的地址时，恢复搜索词并重新呈现结果（命中会话缓存时同步渲染）
+  useEffect(() => {
+    if (!initialQ) return
+    if (!initialCached) run(initialQ)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   async function run(kwArg?: string) {
     const kw = (kwArg ?? q).trim()
     if (!kw) {
@@ -80,6 +99,7 @@ export default function LibraryPage() {
     abortRef.current?.abort()
     const seq = ++seqRef.current
     setQ(kw)
+    syncUrlQuery(kw)
     setErr('')
     const cached = readCache(kw)
     if (cached) {
@@ -118,6 +138,7 @@ export default function LibraryPage() {
     const kw = value.trim()
     if (!kw) {
       cancelPending()
+      syncUrlQuery('')
       setBusy(false)
       setDone(false)
       setItems([])
@@ -152,6 +173,7 @@ export default function LibraryPage() {
               <button
                 onClick={() => {
                   cancelPending()
+                  syncUrlQuery('')
                   setQ('')
                   setDone(false)
                   setItems([])
@@ -218,6 +240,7 @@ export default function LibraryPage() {
                 className="btn-secondary btn-sm"
                 onClick={() => {
                   cancelPending()
+                  syncUrlQuery('')
                   setQ('')
                   setDone(false)
                   setItems([])
