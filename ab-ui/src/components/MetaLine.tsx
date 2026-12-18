@@ -15,7 +15,7 @@ export default function MetaLine({
   className?: string
 }) {
   const dl = seasonLabel(date)
-  const air = airingInfo(weekday)
+  const air = airingInfo(weekday, date, eps)
   return (
     <div
       className={`flex flex-wrap items-center gap-x-3 gap-y-1 text-[12.5px] font-medium text-fg-2 ${

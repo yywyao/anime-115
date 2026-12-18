@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api, posterSrc } from '../api'
+import { invalidateCollectionsCache } from '../collectionCache'
 import { useToast } from '../App'
 import type { BangumiAccount, BangumiAction, BangumiAutoMode } from '../types'
 
@@ -151,6 +152,7 @@ export default function BangumiCard() {
     setSyncBusy(true)
     try {
       const res = await api.bangumiSync()
+      invalidateCollectionsCache()
       if (res.ok) {
         if (res.account) applyAccount(res.account)
         else await refresh()
@@ -178,6 +180,7 @@ export default function BangumiCard() {
     setArmUnbind(false)
     try {
       const res = await api.bangumiUnbind()
+      invalidateCollectionsCache()
       applyAccount(res.account)
       toast.push('已解除 Bangumi 绑定', 'ok')
     } catch (err: any) {

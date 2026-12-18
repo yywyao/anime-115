@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api } from '../api'
+import { patchCollectionsCache } from '../collectionCache'
 import { useToast } from '../App'
 import type { CollectionItem } from '../types'
 import Icon from './Icon'
@@ -108,6 +109,7 @@ export default function CollectionBar({ bgm, className = '', variant = 'full' }:
       const nextItem = res.item || null
       setItem(nextItem)
       cache.set(bgm, { bound: true, item: nextItem, at: Date.now() })
+      patchCollectionsCache(bgm, nextItem)
       window.dispatchEvent(
         new CustomEvent(COLLECTION_EVENT, { detail: { bgm, bound: true, item: nextItem } }),
       )
