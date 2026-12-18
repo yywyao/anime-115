@@ -17,7 +17,9 @@ from .clients import ServiceError
 
 UPDATE_DIR = paths.UPDATE_DIR
 REPO = os.environ.get("ANIME115_UPDATE_REPO", "yywyao/anime-115")
+API_BASE = (os.environ.get("ANIME115_GITHUB_API_BASE") or "https://api.github.com").rstrip("/")
 CHECK_TTL = 600
+CHECK_FAIL_RETRY = 3600
 REQUEST_STALE = 1800
 
 
@@ -59,13 +61,54 @@ def _clean_notes(text: Any) -> str:
     return raw[:4000]
 
 
-async def _github_json(url: str) -> Any:
+def _github_headers() -> dict[str, str]:
     headers = {
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
     }
-    resp = await net.get_hub().get("github", url, headers=headers, cache_ttl=6 * 3600,
-                                   negative_ttl=1800, stale_ttl=7 * 86400)
+    token = (os.environ.get("ANIME115_UPDATE_TOKEN") or os.environ.get("ANIME115_GITHUB_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    return headers
+
+
+def _classify_github_error(message: str) -> str:
+    text = str(message or "")
+    if "限流" in text or "HTTP 429" in text:
+        return "rate_limit"
+    if "无法连接" in text or "超时" in text or "连接" in text:
+        return "network"
+    if "HTTP 5" in text:
+        return "server"
+    if "HTTP 404" in text:
+        return "not_found"
+    return "http"
+
+
+async def _github_json(url: str) -> Any:
+    headers = _github_headers()
+    try:
+        resp = await net.get_hub().get("github", url, headers=headers, cache_ttl=6 * 3600,
+                                       negative_ttl=1800, stale_ttl=7 * 86400)
+    except httpx.HTTPError as exc:
+        raise ServiceError("无法连接 GitHub（网络超时或连接被重置）") from exc
+    if resp.status_code in (403, 429):
+        remaining = resp.headers.get("x-ratelimit-remaining") or ""
+        reset_at = resp.headers.get("x-ratelimit-reset") or ""
+        body = ""
+        try:
+            body = resp.text or ""
+        except Exception:  # noqa: BLE001
+            body = ""
+        if resp.status_code == 429 or remaining == "0" or "rate limit" in body.lower():
+            extra = ""
+            if reset_at.isdigit():
+                try:
+                    extra = "，预计 " + time.strftime("%H:%M", time.localtime(int(reset_at))) + " 恢复"
+                except (OverflowError, OSError, ValueError):
+                    extra = ""
+            raise ServiceError(f"GitHub API 限流（未登录时每小时 60 次）{extra}，请稍后重试或配置 GitHub Token")
+        raise ServiceError(f"GitHub 拒绝访问（HTTP {resp.status_code}，请检查仓库权限或 Token）")
     if resp.status_code >= 400:
         raise ServiceError(f"GitHub 返回 HTTP {resp.status_code}")
     try:
@@ -75,7 +118,7 @@ async def _github_json(url: str) -> Any:
 
 
 async def _fetch_latest_release() -> dict[str, Any]:
-    api = f"https://api.github.com/repos/{REPO}"
+    api = f"{API_BASE}/repos/{REPO}"
     try:
         data = await _github_json(f"{api}/releases/latest")
         if isinstance(data, dict) and parse_version(data.get("tag_name")):
@@ -86,8 +129,10 @@ async def _fetch_latest_release() -> dict[str, Any]:
                 "release_url": str(data.get("html_url") or f"https://github.com/{REPO}/releases"),
                 "published_at": str(data.get("published_at") or ""),
             }
-    except ServiceError:
-        pass
+    except ServiceError as exc:
+        # 只有仓库没有 Release（404）时才回退 tags；网络/限流/5xx 应直接报告真实原因
+        if "HTTP 404" not in str(exc):
+            raise
 
     # 没有 Release 时回退 tags
     tags = await _github_json(f"{api}/tags?per_page=40")
@@ -122,6 +167,12 @@ async def update_status() -> dict[str, Any]:
     cur_v = parse_version(current)
     lat_v = parse_version(latest) if latest else None
     has_update = bool(cur_v and lat_v and lat_v > cur_v)
+    checked_at = int(check.get("checked_at") or 0)
+    last_error = str(check.get("last_error") or "")
+    last_error_at = int(check.get("last_error_at") or 0)
+    next_retry_at = int(check.get("next_retry_at") or 0)
+    if not next_retry_at and last_error_at:
+        next_retry_at = last_error_at + CHECK_FAIL_RETRY
     req_id = str(request.get("id") or "")
     result_id = str(result.get("request_id") or "")
     pending = bool(req_id and req_id != result_id)
@@ -133,6 +184,7 @@ async def update_status() -> dict[str, Any]:
     if pending and state == "pending":
         message = "已提交，等待宿主机更新助手执行"
     action = str(request.get("action") or "") if pending else str(result.get("action") or request.get("action") or "")
+    stale = bool(checked_at and time.time() - checked_at > 2 * CHECK_TTL)
     return {
         "ok": True,
         "current": current,
@@ -142,7 +194,13 @@ async def update_status() -> dict[str, Any]:
         "release_notes": str(check.get("release_notes") or ""),
         "release_url": str(check.get("release_url") or f"https://github.com/{REPO}/releases"),
         "published_at": str(check.get("published_at") or ""),
-        "checked_at": int(check.get("checked_at") or 0),
+        "checked_at": checked_at,
+        "stale": stale,
+        "last_error": last_error,
+        "last_error_at": last_error_at,
+        "last_error_kind": str(check.get("last_error_kind") or ""),
+        "next_retry_at": next_retry_at,
+        "check_ttl": CHECK_TTL,
         "auto_update": bool(prefs.get("auto_update", False)),
         "helper_installed": bool(helper.get("installed")),
         "helper_updated_at": int(helper.get("updated_at") or 0),
@@ -158,6 +216,8 @@ async def update_status() -> dict[str, Any]:
         "started_at": int(result.get("started_at") or 0),
         "finished_at": int(result.get("finished_at") or 0),
         "log_tail": str(result.get("log_tail") or "")[:2000],
+        "changed_files": int(result.get("changed_files") or 0),
+        "skipped_files": int(result.get("skipped_files") or 0),
         "repo": REPO,
     }
 
@@ -165,15 +225,50 @@ async def update_status() -> dict[str, Any]:
 async def check_update(force: bool = False) -> dict[str, Any]:
     check = _read_json("check.json")
     now = time.time()
-    if not force and now - float(check.get("checked_at") or 0) < CHECK_TTL:
-        return await update_status()
+    if not force:
+        if now - float(check.get("checked_at") or 0) < CHECK_TTL:
+            return await update_status()
+        if check.get("last_error_at") and now - float(check.get("last_error_at") or 0) < CHECK_FAIL_RETRY:
+            return await update_status()
     try:
         latest = await _fetch_latest_release()
     except ServiceError as exc:
-        raise ServiceError(f"检查更新失败：{exc}") from exc
-    except httpx.HTTPError as exc:
-        raise ServiceError("检查更新失败：无法连接 GitHub") from exc
-    merged = {"checked_at": int(now), **latest}
+        message = str(exc)
+        failed = dict(check)
+        failed.pop("latest", None)
+        failed.update({
+            "last_error": message,
+            "last_error_at": int(now),
+            "last_error_kind": _classify_github_error(message),
+            "next_retry_at": int(now) + CHECK_FAIL_RETRY,
+        })
+        # 保留上次成功版本信息，避免一次网络失败把页面已有结果清空
+        if check.get("latest"):
+            failed["latest"] = check.get("latest")
+            failed["release_name"] = check.get("release_name") or ""
+            failed["release_notes"] = check.get("release_notes") or ""
+            failed["release_url"] = check.get("release_url") or ""
+            failed["published_at"] = check.get("published_at") or ""
+        else:
+            failed.pop("release_name", None)
+            failed.pop("release_notes", None)
+            failed.pop("release_url", None)
+            failed.pop("published_at", None)
+        _write_json("check.json", failed)
+        return await update_status()
+    except httpx.HTTPError:
+        message = "无法连接 GitHub（网络超时或连接被重置）"
+        failed = dict(check)
+        failed.update({
+            "last_error": message,
+            "last_error_at": int(now),
+            "last_error_kind": "network",
+            "next_retry_at": int(now) + CHECK_FAIL_RETRY,
+        })
+        _write_json("check.json", failed)
+        return await update_status()
+    merged = {"checked_at": int(now), **latest, "last_error": "", "last_error_at": 0,
+              "last_error_kind": "", "next_retry_at": 0}
     _write_json("check.json", merged)
     return await update_status()
 
