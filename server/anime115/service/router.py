@@ -133,6 +133,11 @@ class UpdateApplyBody(BaseModel):
     target_version: str | None = None
 
 
+class FeedbackConfigBody(BaseModel):
+    token: str = ""
+    clear: bool = False
+
+
 class FeedbackBody(BaseModel):
     category: str = "bug"
     title: str = ""
@@ -440,6 +445,10 @@ def build_router(engine) -> APIRouter:
         try:
             return await engine.bgm_meta(bgm)
         except ServiceError as exc:
+            if "还没准备好" in str(exc):
+                # 未入库作品返回 200 pending，前端进入准备态轮询；避免浏览器控制台与诊断日志出现
+                # 大量预期中的 404 报错（真正需要抓取时会由 push_scope 写入按需请求）。
+                return {"bgm": bgm, "pending": True}
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.post("/scope")
@@ -562,6 +571,32 @@ def build_router(engine) -> APIRouter:
     @router.post("/feedback")
     async def feedback_create(body: FeedbackBody) -> dict[str, Any]:
         return await feedback.build_feedback(engine, body.model_dump())
+
+    @router.post("/feedback/submit")
+    async def feedback_submit(body: FeedbackBody) -> dict[str, Any]:
+        return await feedback.submit_feedback(engine, body.model_dump())
+
+    @router.get("/feedback/config")
+    async def feedback_config() -> dict[str, Any]:
+        return await feedback.feedback_config(engine)
+
+    @router.post("/feedback/config")
+    async def feedback_config_save(body: FeedbackConfigBody) -> dict[str, Any]:
+        try:
+            return await feedback.set_feedback_config(engine, body.token, body.clear)
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=describe(exc)) from exc
+
+    @router.get("/feedback/reports")
+    async def feedback_reports() -> dict[str, Any]:
+        return {"items": feedback.list_reports(15)}
+
+    @router.get("/feedback/reports/{report_id}")
+    async def feedback_report(report_id: str) -> dict[str, Any]:
+        data = feedback.get_report(report_id)
+        if data is None:
+            raise HTTPException(status_code=404, detail="诊断报告不存在")
+        return data
 
     @router.post("/poll")
     async def poll() -> dict[str, Any]:
