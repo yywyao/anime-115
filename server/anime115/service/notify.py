@@ -12,8 +12,6 @@ import html
 import time
 from typing import Any
 
-import httpx
-
 from .. import net
 
 EVENT_TITLES = {
