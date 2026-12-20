@@ -5,6 +5,7 @@ from functools import wraps
 from anime115.runtime import Ctx, Settings
 from anime115.service import engine as engine_mod
 from anime115.service import release_versions as rv
+from anime115.service.organizer import OrganizeRetry
 from anime115.store import FileKV
 
 
@@ -188,7 +189,13 @@ async def test_poll_waits_for_alist_directory_visibility_before_marking_done(tmp
     async def fake_active_name():
         return "alist"
 
+    organize_calls = 0
+
     async def fake_organize(entry, alist):
+        nonlocal organize_calls
+        organize_calls += 1
+        if organize_calls == 1:
+            raise OrganizeRetry("等待网盘目录内容刷新")
         return ["[G] 深空列车 - S01E01 [CHS-JP] [1080p].mkv"]
 
     monkeypatch.setattr(eng, "active", fake_active)
@@ -201,6 +208,14 @@ async def test_poll_waits_for_alist_directory_visibility_before_marking_done(tmp
     pending[0]["rename_wait_until"] = 0
     await eng.kv.set("pending", pending)
     await eng.poll_once()
+    pending = await eng.kv.get("pending")
+    assert len(pending) == 1 and pending[0]["state"] == "organizing"
+    assert pending[0]["rename_attempts"] == 2
+    assert await eng.kv.get("history") is None
+    pending[0]["rename_wait_until"] = 0
+    await eng.kv.set("pending", pending)
+    await eng.poll_once()
     history = await eng.kv.get("history") or []
     assert len(history) == 1 and history[0]["state"] == "done"
     assert history[0]["renamed"] == ["[G] 深空列车 - S01E01 [CHS-JP] [1080p].mkv"]
+    assert "rename_attempts" not in history[0]

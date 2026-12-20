@@ -10,6 +10,7 @@ from anime115.runtime import Ctx, Settings
 from anime115.store import FileKV
 from anime115.service import engine as engine_mod
 from anime115.service.engine import Engine
+from anime115.service.organizer import OrganizeRetry
 
 
 def make_engine(tmp_path, monkeypatch):
@@ -801,6 +802,50 @@ def test_organize_does_not_touch_unrelated_new_directory(monkeypatch, tmp_path):
     }
     assert asyncio.run(eng.organize(entry, alist)) == []
     assert alist.tree[folder] == [{"name": raw_dir, "is_dir": True}]
+
+
+def test_organize_renames_new_single_file_when_repack_group_differs(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+    folder = "anime/重生者的魔法一定要特别 第二季"
+    raw = "[Dynamis One] Kikansha no Mahou wa Tokubetsu desu 2nd Season - 23 (ABEMA 1280x720 AVC AAC MKV) [9F244117].mkv"
+    alist = _FakeAlist(folder, [])
+    alist.tree[folder + "/" + raw] = []
+    alist.tree[folder].append({"name": raw, "is_dir": False})
+    entry = {
+        "folder": folder, "series": "重生者的魔法一定要特别 第二季", "before_names": [], "season": 2,
+        "title": "[黒ネズミたち] 重生者的魔法一定要特别 第二季 / Kikansha no Mahou wa Tokubetsu desu 2nd Season - 23 (ABEMA 1280x720 AVC AAC MKV)",
+    }
+    renamed = asyncio.run(eng.organize(entry, alist))
+    assert renamed and any("S02E23" in n for n in renamed)
+    assert all(r["name"].endswith(".mkv") and "S02E23" in r["name"] for r in alist.tree[folder])
+
+
+def test_organize_retries_until_nested_collection_directory_is_visible(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+    folder = "anime/碧蓝之海 第三季"
+    raw_dir = "[KTXP][Grand_Blue_Dreaming_S3][01v3+02v3][GB_CN][AV1_opus][1080p]"
+    raw_path = folder + "/" + raw_dir
+    alist = _FakeAlist(folder, [])
+    alist.tree[folder].append({"name": raw_dir, "is_dir": True})
+    alist.tree[raw_path] = []
+    entry = {
+        "folder": folder, "series": "碧蓝之海 第三季", "before_names": [], "season": 3,
+        "title": "[KTXP][Grand_Blue_Dreaming_S3][01v3+02v3][GB_CN][AV1_opus][1080p]",
+    }
+    with pytest.raises(OrganizeRetry):
+        asyncio.run(eng.organize(entry, alist))
+    alist.tree[raw_path] = [
+        {"name": "[KTXP][Grand_Blue_Dreaming_S3][01v3][GB_CN][AV1_opus][1080p].mkv", "is_dir": False},
+        {"name": "[KTXP][Grand_Blue_Dreaming_S3][02v3][GB_CN][AV1_opus][1080p].mkv", "is_dir": False},
+    ]
+    renamed = asyncio.run(eng.organize(entry, alist))
+    assert any("S03E01-E02" in n and n.endswith("/") for n in renamed)
+    folder_name = alist.tree[folder][0]["name"]
+    assert "S03E01-E02" in folder_name
+    assert sorted(r["name"] for r in alist.tree[folder + "/" + folder_name]) == [
+        "[KTXP] 碧蓝之海 第三季 - S03E01 [CHS-JP] [1080p].mkv",
+        "[KTXP] 碧蓝之海 第三季 - S03E02 [CHS-JP] [1080p].mkv",
+    ]
 
 
 def test_reorganize_preserves_renamed_on_idempotent_rerun(monkeypatch, tmp_path):

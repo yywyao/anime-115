@@ -22,6 +22,10 @@ GROUP_ALIASES = {
 }
 
 
+class OrganizeRetry(Exception):
+    """网盘目录刚出现但内容尚未刷新，保持任务队列并在稍后重试整理。"""
+
+
 async def organize_entry(engine: Any, entry: dict[str, Any], alist: PanClient) -> list[str]:
     """任务完成后在 115 上把新增文件改成规范名（直接改名，不复制、不覆盖）。"""
     folder = entry["folder"]
@@ -84,7 +88,8 @@ async def organize_entry(engine: Any, entry: dict[str, Any], alist: PanClient) -
             if subtitle and not eps:
                 return True  # 仅允许下面的唯一视频匹配
             return True
-        if same_title and not info.group and eps and eps <= expected:
+        # 转载组/搬运组常与发布组不同；新文件标题与集号同时命中时仍归本任务。
+        if same_title and eps and eps <= expected:
             return True
         return False
 
@@ -121,8 +126,6 @@ async def organize_entry(engine: Any, entry: dict[str, Any], alist: PanClient) -
 
     async def collection_dir_owned(name: str, rows: list[dict[str, Any]], path: str) -> bool:
         """新增外层目录名不标准时，按目录内视频的组/集号/标题与本任务交叉确认归属。"""
-        if not expected:
-            return False
         info = naming.parse_release(name)
         if not (groups_compatible(raw_group, info.group) or title_matches(info.title_hint)
                 or title_matches(name)):
@@ -134,9 +137,11 @@ async def organize_entry(engine: Any, entry: dict[str, Any], alist: PanClient) -
         if any(ep is None for ep in eps):
             return False
         vset = set(eps)
-        if not vset or not vset <= expected:
+        if not vset:
             return False
-        if not entry_info.is_batch and len(vset) > 1:
+        if expected and not vset <= expected:
+            return False
+        if expected and not entry_info.is_batch and len(vset) > 1:
             return False
         resolutions = {i.resolution for i in vinfos if i.resolution}
         if entry_info.resolution and resolutions and entry_info.resolution not in resolutions:
@@ -145,7 +150,9 @@ async def organize_entry(engine: Any, entry: dict[str, Any], alist: PanClient) -
 
     # 只处理提交时不存在的路径。外层新增目录先按名称/别名识别；名称不标准时
     # 再校验内容（本任务集号范围 + 字幕组/标题），避免触碰其他作品或旧目录。
-    directories: list[tuple[str, list[dict[str, Any]], bool]] = [(folder, list_cache[folder], False)]
+    directories: list[tuple[str, list[dict[str, Any]], bool, bool]] = [
+        (folder, list_cache[folder], False, False)
+    ]
     seen_dirs = {folder}
     root_rows = list_cache[folder]
     for row in root_rows:
@@ -157,14 +164,29 @@ async def organize_entry(engine: Any, entry: dict[str, Any], alist: PanClient) -
             continue
         seen_dirs.add(path)
         rows = await list_cached(path)
+        info = naming.parse_release(name)
+        potential = (
+            owned(name)
+            or bool(re.fullmatch(r"[0-9a-fA-F]{40}", name))
+            or groups_compatible(raw_group, info.group)
+            or title_matches(info.title_hint)
+            or title_matches(name)
+        )
+        if potential and not rows:
+            raise OrganizeRetry("下载完成，等待网盘目录内容刷新")
         accepted = (owned(name) or bool(re.fullmatch(r"[0-9a-fA-F]{40}", name))
                     or await collection_dir_owned(name, rows, path))
         if not accepted:
+            if potential:
+                vinfos = await videos_below(rows, path, 1)
+                if not vinfos:
+                    raise OrganizeRetry("下载完成，等待网盘目录内容刷新")
             continue
         queue: list[tuple[str, list[dict[str, Any]], int]] = [(path, rows, 0)]
         while queue:
             cur_path, cur_rows, depth = queue.pop(0)
-            directories.append((cur_path, cur_rows, depth == 0))
+            # 新外层目录已确认归属本任务，其下所有层级都是本次转存内容，允许直接整理。
+            directories.append((cur_path, cur_rows, depth == 0, True))
             if depth >= 2:
                 continue
             for child in cur_rows:
@@ -177,7 +199,7 @@ async def organize_entry(engine: Any, entry: dict[str, Any], alist: PanClient) -
                 seen_dirs.add(cpath)
                 queue.append((cpath, await list_cached(cpath), depth + 1))
 
-    for rel_dir, rows, in_new_dir in directories:
+    for rel_dir, rows, in_new_dir, trusted in directories:
         existing = {r["name"].casefold() for r in rows}
         files = [r["name"] for r in rows if not r.get("is_dir")
                  and (rel_dir != folder or r["name"].casefold() not in before)]
@@ -188,7 +210,7 @@ async def organize_entry(engine: Any, entry: dict[str, Any], alist: PanClient) -
         for name in video_names:
             info = naming.parse_release(name)
             all_video_eps.add(info.episode)
-            if not owned(name):
+            if not (trusted or owned(name)):
                 continue
             if info.episode is None and len(video_names) > 1:
                 continue  # 多文件合集里无法解析集号的视频保留原名，避免互相覆盖
@@ -213,7 +235,7 @@ async def organize_entry(engine: Any, entry: dict[str, Any], alist: PanClient) -
             await alist.fs_rename(f"{rel_dir}/{old}", new)
             renamed.append(new)
 
-        subtitles = [f for f in files if naming.is_subtitle(f) and owned(f, subtitle=True)]
+        subtitles = [f for f in files if naming.is_subtitle(f) and (trusted or owned(f, subtitle=True))]
         if subtitles and video_targets:
 
             def match_video(sub_name: str):
@@ -297,7 +319,7 @@ async def organize_entry(engine: Any, entry: dict[str, Any], alist: PanClient) -
                 if not label:
                     continue
                 ainfo = naming.parse_release(name)
-                if not (owned(name) or groups_compatible(raw_group, ainfo.group)):
+                if not (trusted or owned(name) or groups_compatible(raw_group, ainfo.group)):
                     continue
                 ext = "." + name.rsplit(".", 1)[1].lower()
                 archive_files.append((name, f"{dir_stem} - {label}{ext}"))

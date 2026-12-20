@@ -27,7 +27,7 @@ from .. import net, paths
 from .. import rss as rss_mod
 from .. import urlguard
 from . import bencode, naming, textmatch
-from .organizer import GROUP_ALIASES, organize_entry
+from .organizer import GROUP_ALIASES, OrganizeRetry, organize_entry
 from . import release_versions as rv
 from . import cover_selection as cover_sel
 from . import cover_prefs as cover_prefs_mod
@@ -3707,6 +3707,7 @@ class Engine:
                 entry["size"] = total
             if state == "done":
                 now = time.time()
+                attempts = int(entry.get("rename_attempts") or 0)
                 wait_until = float(entry.get("rename_wait_until") or 0)
                 if wait_until > now:
                     entry["state"] = "organizing"
@@ -3723,7 +3724,7 @@ class Engine:
                 new_rows = [r for r in (rows_now or [])
                             if str(r.get("name") or "").casefold() not in before_names]
                 if rows_now is None or not new_rows:
-                    attempts = int(entry.get("rename_attempts") or 0) + 1
+                    attempts += 1
                     if attempts <= 8:
                         entry["state"] = "organizing"
                         entry["state_text"] = "下载完成，等待网盘目录刷新"
@@ -3738,8 +3739,6 @@ class Engine:
                     )
                 else:
                     organize_error = None
-                    entry.pop("rename_attempts", None)
-                    entry.pop("rename_wait_until", None)
                 try:
                     if organize_error is not None:
                         raise organize_error
@@ -3749,9 +3748,26 @@ class Engine:
                     if isinstance(renamed, str):
                         renamed = [renamed]
                     entry["name_after"] = renamed[0] if renamed else ""
+                    entry.pop("rename_attempts", None)
+                    entry.pop("rename_wait_until", None)
+                except OrganizeRetry as exc:
+                    attempts += 1
+                    if attempts <= 8:
+                        entry["state"] = "organizing"
+                        entry["state_text"] = str(exc) or "下载完成，等待网盘目录内容刷新"
+                        entry["rename_attempts"] = attempts
+                        entry["rename_wait_until"] = now + min(5 * attempts, 30)
+                        keep.append(entry)
+                        continue
+                    entry["state"] = "rename_failed"
+                    entry["message"] = str(exc) or "网盘目录内容长时间未刷新，请稍后重新整理"
+                    entry.pop("rename_attempts", None)
+                    entry.pop("rename_wait_until", None)
                 except Exception as exc:  # noqa: BLE001
                     entry["state"] = "rename_failed"
                     entry["message"] = str(exc)
+                    entry.pop("rename_attempts", None)
+                    entry.pop("rename_wait_until", None)
                 entry["done_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
                 history.append(entry)
                 job_updates.append((
