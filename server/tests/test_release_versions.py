@@ -159,3 +159,48 @@ async def test_suggest_and_check_subscription_inherit_version_filter(tmp_path):
     res = await eng.check_subscription(sid)
     assert res["ok"] and res["submitted"] == 1
     assert captured and all("简日" in t for t in captured) and not any("繁日" in t for t in captured)
+
+
+@run_async
+async def test_poll_waits_for_alist_directory_visibility_before_marking_done(tmp_path, monkeypatch):
+    eng = make_engine(tmp_path)
+    folder = "/115/anime/深空列车"
+    await eng.kv.set("pending", [{
+        "tid": "t1", "series": "深空列车", "season": 1, "title": "[G] 深空列车 - 01 [1080p].mkv",
+        "folder": folder, "before_names": [], "state": "downloading", "panel": "alist",
+    }])
+
+    class DelayedPanel:
+        calls = 0
+
+        async def fs_list(self, path, *, refresh=True):
+            DelayedPanel.calls += 1
+            return [] if DelayedPanel.calls == 1 else [{"name": "raw.mkv", "is_dir": False}]
+
+        async def task_info(self, tid):
+            return {"state": 2, "progress": 100}
+
+    panel = DelayedPanel()
+
+    async def fake_active():
+        return panel
+
+    async def fake_active_name():
+        return "alist"
+
+    async def fake_organize(entry, alist):
+        return ["[G] 深空列车 - S01E01 [CHS-JP] [1080p].mkv"]
+
+    monkeypatch.setattr(eng, "active", fake_active)
+    monkeypatch.setattr(eng, "active_name", fake_active_name)
+    monkeypatch.setattr(eng, "organize", fake_organize)
+    await eng.poll_once()
+    pending = await eng.kv.get("pending")
+    assert len(pending) == 1 and pending[0]["state"] == "organizing"
+    assert await eng.kv.get("history") is None
+    pending[0]["rename_wait_until"] = 0
+    await eng.kv.set("pending", pending)
+    await eng.poll_once()
+    history = await eng.kv.get("history") or []
+    assert len(history) == 1 and history[0]["state"] == "done"
+    assert history[0]["renamed"] == ["[G] 深空列车 - S01E01 [CHS-JP] [1080p].mkv"]

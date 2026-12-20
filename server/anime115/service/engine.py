@@ -3706,7 +3706,43 @@ class Engine:
             if total:
                 entry["size"] = total
             if state == "done":
+                now = time.time()
+                wait_until = float(entry.get("rename_wait_until") or 0)
+                if wait_until > now:
+                    entry["state"] = "organizing"
+                    entry["state_text"] = "下载完成，等待网盘目录刷新"
+                    keep.append(entry)
+                    continue
+                before_names = {str(x).casefold() for x in entry.get("before_names") or []}
+                rows_now: list[dict[str, Any]] | None = None
+                visible_err = ""
                 try:
+                    rows_now = await alist.fs_list(entry["folder"])
+                except Exception as exc:  # noqa: BLE001
+                    visible_err = str(exc) or type(exc).__name__
+                new_rows = [r for r in (rows_now or [])
+                            if str(r.get("name") or "").casefold() not in before_names]
+                if rows_now is None or not new_rows:
+                    attempts = int(entry.get("rename_attempts") or 0) + 1
+                    if attempts <= 8:
+                        entry["state"] = "organizing"
+                        entry["state_text"] = "下载完成，等待网盘目录刷新"
+                        entry["rename_attempts"] = attempts
+                        entry["rename_wait_until"] = now + min(5 * attempts, 30)
+                        keep.append(entry)
+                        continue
+                    entry.pop("rename_attempts", None)
+                    entry.pop("rename_wait_until", None)
+                    organize_error = ServiceError(
+                        "下载完成但网盘目录暂不可用或未发现新增文件：" + (visible_err or "请稍后重新整理")
+                    )
+                else:
+                    organize_error = None
+                    entry.pop("rename_attempts", None)
+                    entry.pop("rename_wait_until", None)
+                try:
+                    if organize_error is not None:
+                        raise organize_error
                     entry["renamed"] = await self.organize(entry, alist)
                     entry["state"] = "done"
                     renamed = entry.get("renamed") or []
