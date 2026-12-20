@@ -29,9 +29,11 @@ export function useViewPosition(main: RefObject<HTMLElement>, authed: boolean) {
     root.addEventListener('focusin', capture)
     root.addEventListener('click', capture, true)
     if (action !== 'REPLACE') root.scrollTop = 0
+    let raf = 0
     const stop = () => {
       observer.disconnect()
       window.clearTimeout(timer)
+      if (raf) window.cancelAnimationFrame(raf)
       root.removeEventListener('wheel', stop)
       root.removeEventListener('touchstart', stop)
       root.removeEventListener('keydown', stop)
@@ -46,14 +48,18 @@ export function useViewPosition(main: RefObject<HTMLElement>, authed: boolean) {
       if (target) target.focus({ preventScroll: true })
       stop()
     }
-    const observer = new MutationObserver(restore)
+    const scheduleRestore = () => {
+      if (raf) return
+      raf = window.requestAnimationFrame(() => { raf = 0; restore() })
+    }
+    const observer = new MutationObserver(scheduleRestore)
     const timer = window.setTimeout(stop, 4000)
     if (saved) {
       observer.observe(root, {childList:true, subtree:true})
       root.addEventListener('wheel', stop, {passive:true})
       root.addEventListener('touchstart', stop, {passive:true})
       root.addEventListener('keydown', stop)
-      restore()
+      scheduleRestore()
     }
     // Record scroll before React removes the old page, including browser back and touch navigation.
     let top = root.scrollTop

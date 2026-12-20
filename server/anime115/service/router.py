@@ -170,22 +170,27 @@ def build_router(engine) -> APIRouter:
         if os.environ.get("ANIME115_REFILL_ENABLED") == "0":
             raise HTTPException(status_code=409, detail="补齐功能已暂停")
         try:
-            return await refill.preview(body)
+            return await refill.enqueue_preview(body)
         except ServiceError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except TimeoutError as exc:
-            raise HTTPException(status_code=504, detail="核对目录超时，请稍后再试") from exc
 
     @router.post("/refill/submit")
     async def refill_submit(body: RefillSubmit) -> dict[str, Any]:
         if os.environ.get("ANIME115_REFILL_ENABLED") == "0":
             raise HTTPException(status_code=409, detail="补齐功能已暂停")
         try:
-            return await refill.submit(body)
+            return await refill.enqueue_submit(body)
         except RecheckRequired as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ServiceError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/refill/jobs/{job_id}")
+    async def refill_job(job_id: str) -> dict[str, Any]:
+        try:
+            return refill.job_status(job_id)
+        except ServiceError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.get("/status")
     async def status() -> dict[str, Any]:

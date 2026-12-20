@@ -5,15 +5,6 @@ import App from './App'
 import './index.css'
 import './errorLog'
 
-// Old tabs may reference a lazy chunk from the previous release. Only retry once per minute.
-window.addEventListener('vite:preloadError', (event) => {
-  const stamp = 'anime115:preload-retry'
-  if (!navigator.onLine || Date.now() - Number(sessionStorage.getItem(stamp)) < 60000) return
-  sessionStorage.setItem(stamp, String(Date.now()))
-  event.preventDefault()
-  location.reload()
-})
-
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <HashRouter>

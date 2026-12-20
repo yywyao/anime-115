@@ -1,8 +1,19 @@
 import { useEffect, useState } from 'react'
 import { api } from '../api'
-import type { RefillItem, RefillPreview, RefillRequest } from '../types'
+import type { RefillItem, RefillJob, RefillPreview, RefillRequest } from '../types'
 import { subtitleLabel } from '../releaseUtils'
 import StateBlock from './StateBlock'
+
+const previewJobs = new Map<string, string>()
+
+function wait(ms: number, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    if (signal.aborted) { reject(new DOMException('Aborted', 'AbortError')); return }
+    const timer = window.setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve() }, ms)
+    function onAbort() { window.clearTimeout(timer); reject(new DOMException('Aborted', 'AbortError')) }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
 
 function episodeRanges(values: number[]) {
   const episodes = Array.from(new Set(values)).sort((a, b) => a - b)
@@ -39,19 +50,52 @@ export default function RefillSelection({ query, busy, onSubmit, onBack }: {
   const [ids, setIds] = useState<Set<string>>(new Set())
   const [attempt, setAttempt] = useState(0)
   const [error, setError] = useState('')
+  const [jobState, setJobState] = useState<'queued' | 'running'>('queued')
 
   useEffect(() => {
     const controller = new AbortController()
+    const jobKey = JSON.stringify(query)
     setPreview(null)
     setError('')
-    api.previewRefill(query, controller.signal).then(result => {
-      if (controller.signal.aborted) return
-      if (!result?.ok || !Array.isArray(result.items)) throw new Error('未能读取预览')
-      setIds(selectableDefaults(result.items))
-      setPreview(result)
-    }).catch(e => {
-      if (!controller.signal.aborted) setError(e?.message || '读取目录失败')
-    })
+    setJobState('queued')
+    async function run() {
+      try {
+        let job: RefillJob | null = null
+        const existing = previewJobs.get(jobKey)
+        if (existing) {
+          try {
+            job = await api.refillJob(existing, controller.signal)
+            setJobState(job.state === 'running' ? 'running' : 'queued')
+          } catch (e) {
+            if (controller.signal.aborted) return
+            previewJobs.delete(jobKey)
+          }
+        }
+        if (!job) {
+          job = await api.previewRefill(query, controller.signal)
+          previewJobs.set(jobKey, job.id)
+          setJobState(job.state === 'running' ? 'running' : 'queued')
+        }
+        while (!controller.signal.aborted && job.state !== 'done' && job.state !== 'failed') {
+          await wait(650, controller.signal)
+          job = await api.refillJob(job.id, controller.signal)
+          if (job.state === 'running') setJobState('running')
+        }
+        if (controller.signal.aborted) return
+        previewJobs.delete(jobKey)
+        if (job.state === 'failed') throw new Error(job.error || '无法核对网盘')
+        const result = job.result as RefillPreview | undefined
+        if (!result?.ok || !Array.isArray(result.items)) throw new Error('未能读取预览')
+        setIds(selectableDefaults(result.items))
+        setPreview(result)
+      } catch (e: any) {
+        if (!controller.signal.aborted && e?.name !== 'AbortError') {
+          previewJobs.delete(jobKey)
+          setError(e?.message || '读取目录失败')
+        }
+      }
+    }
+    run()
     return () => controller.abort()
   }, [query, attempt])
 
@@ -60,7 +104,9 @@ export default function RefillSelection({ query, busy, onSubmit, onBack }: {
       action={<button className="btn-primary" onClick={() => setAttempt(n => n + 1)}>重新预览</button>}
       secondary={<button className="btn-secondary" onClick={onBack}>返回片源</button>} />
   )
-  if (!preview) return <StateBlock kind="loading" title="正在核对网盘和任务…" desc="仅查看本季，不会改动任何文件。" />
+  if (!preview) return <StateBlock kind="loading"
+    title={jobState === 'running' ? '正在后台核对网盘和任务…' : '已加入后台队列，等待核对…'}
+    desc="可以返回或切换其他页面，后台任务会继续；完成后重新打开即可查看。" />
 
   const selected = preview.items.filter(item => ids.has(item.id))
   const episodes = new Set(selected.flatMap(item => item.episodes))

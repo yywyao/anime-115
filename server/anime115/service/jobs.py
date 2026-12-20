@@ -60,6 +60,23 @@ class JobStore:
         )
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(state)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_tid ON jobs(tid)")
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bg_jobs (
+              id TEXT PRIMARY KEY,
+              kind TEXT NOT NULL,
+              state TEXT NOT NULL DEFAULT 'queued',
+              payload TEXT NOT NULL DEFAULT '{}',
+              result TEXT NOT NULL DEFAULT '',
+              error TEXT NOT NULL DEFAULT '',
+              error_kind TEXT NOT NULL DEFAULT '',
+              created_at REAL NOT NULL,
+              updated_at REAL NOT NULL,
+              finished_at REAL NOT NULL DEFAULT 0
+            )
+            """
+        )
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_bg_jobs_state ON bg_jobs(state, created_at)")
         self._conn.commit()
         self.recover_interrupted()
 
@@ -278,6 +295,120 @@ class JobStore:
                     (state, (error or "")[:400], now, int(state in TERMINAL), now, tid),
                 )
             self._conn.commit()
+
+    def update_many(self, updates: list[tuple[str, str, dict[str, Any] | None, str]]) -> None:
+        """Apply a poll round's job state updates in one SQLite transaction."""
+        if not updates:
+            return
+        now = time.time()
+        with self._lock, self._conn:
+            for tid, state, entry, error in updates:
+                if not tid:
+                    continue
+                if entry is not None:
+                    self._conn.execute(
+                        "UPDATE jobs SET state=?, error=?, payload=?, lease_until=?, updated_at=?, "
+                        "finished_at=CASE WHEN ? THEN ? ELSE finished_at END WHERE tid=?",
+                        (state, (error or "")[:400], json.dumps(entry, ensure_ascii=False), now + 300, now,
+                         int(state in TERMINAL), now, tid),
+                    )
+                else:
+                    self._conn.execute(
+                        "UPDATE jobs SET state=?, error=?, updated_at=?, "
+                        "finished_at=CASE WHEN ? THEN ? ELSE finished_at END WHERE tid=?",
+                        (state, (error or "")[:400], now, int(state in TERMINAL), now, tid),
+                    )
+
+    # ------------------------------------------------------------ 后台异步任务（补齐预览/提交）
+    def create_bg(self, kind: str, payload: dict[str, Any]) -> str:
+        job_id = uuid.uuid4().hex
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO bg_jobs(id,kind,state,payload,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                (job_id, kind, "queued", json.dumps(payload, ensure_ascii=False), now, now),
+            )
+            self._conn.commit()
+        return job_id
+
+    def active_bg_count(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM bg_jobs WHERE state IN ('queued','running')"
+            ).fetchone()
+            return int(row["n"] or 0) if row else 0
+
+    def recover_bg(self) -> None:
+        """A running background check is safe to rerun from queued state after restart."""
+        with self._lock:
+            self._conn.execute("UPDATE bg_jobs SET state='queued', updated_at=? WHERE state='running'", (time.time(),))
+            self._conn.commit()
+
+    def claim_next_bg(self) -> dict[str, Any] | None:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                "SELECT * FROM bg_jobs WHERE state='queued' ORDER BY created_at LIMIT 1"
+            ).fetchone()
+            if row is None:
+                return None
+            now = time.time()
+            self._conn.execute(
+                "UPDATE bg_jobs SET state='running', updated_at=? WHERE id=?", (now, row["id"])
+            )
+            out = dict(row)
+            out["state"] = "running"
+            out["updated_at"] = now
+            try:
+                out["payload"] = json.loads(out.get("payload") or "{}")
+            except ValueError:
+                out["payload"] = {}
+            return out
+
+    def has_queued_bg(self) -> bool:
+        with self._lock:
+            row = self._conn.execute("SELECT 1 FROM bg_jobs WHERE state='queued' LIMIT 1").fetchone()
+            return row is not None
+
+    def finish_bg(self, job_id: str, *, state: str, result: Any = None,
+                  error: str = "", error_kind: str = "") -> None:
+        now = time.time()
+        result_text = json.dumps(result, ensure_ascii=False) if result is not None else ""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE bg_jobs SET state=?, result=?, error=?, error_kind=?, updated_at=?, finished_at=? WHERE id=?",
+                (state, result_text, (error or "")[:600], error_kind[:40], now, now, job_id),
+            )
+            self._conn.commit()
+
+    def get_bg(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM bg_jobs WHERE id=?", (job_id,)).fetchone()
+        if row is None:
+            return None
+        out = dict(row)
+        try:
+            out["payload"] = json.loads(out.get("payload") or "{}")
+        except ValueError:
+            out["payload"] = {}
+        raw_result = out.get("result")
+        out["result"] = None
+        if raw_result:
+            try:
+                out["result"] = json.loads(raw_result)
+            except ValueError:
+                out["result"] = None
+        return out
+
+    def cleanup_bg(self, older_than: float = 3600) -> int:
+        cutoff = time.time() - older_than
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM bg_jobs WHERE state IN ('done','failed') AND finished_at > 0 AND finished_at < ?",
+                (cutoff,),
+            )
+            self._conn.commit()
+            return int(cur.rowcount or 0)
 
     def delete_by_tid(self, tid: str) -> None:
         if not tid:

@@ -103,6 +103,16 @@ export interface RefillPreview {
   items: RefillItem[]
 }
 
+export interface RefillJob {
+  ok: boolean
+  id: string
+  kind: 'refill_preview' | 'refill_submit'
+  state: 'queued' | 'running' | 'done' | 'failed'
+  result?: RefillPreview | TransferResponse
+  error?: string
+  code?: string
+}
+
 export interface QueueEntry {
   key?: string
   title: string

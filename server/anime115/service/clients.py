@@ -307,10 +307,11 @@ class PanClient:
 
     async def fs_list(self, path: str, *, refresh: bool = True) -> list[dict]:
         async def page(number: int) -> dict:
+            # Only the first page asks the panel to rescan cloud storage; later pages reuse that listing.
             return await self._request(
                 "POST", "/api/fs/list",
                 json_body={"path": path, "password": "", "page": number,
-                           "per_page": 1000, "refresh": refresh},
+                           "per_page": 1000, "refresh": bool(refresh and number == 1)},
             )
 
         return await _read_directory(page, direct=False)

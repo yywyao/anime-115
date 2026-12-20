@@ -352,14 +352,18 @@ def _number_id(value: Any) -> int | None:
 
 
 class RefillService:
-    """短期一次性预览凭证，仅驻留 Web 进程，不持久化云端目录或凭据。"""
+    """短期一次性预览凭证（仅驻留 Web 进程）与后台补齐任务队列。"""
 
-    def __init__(self, engine):
+    def __init__(self, engine, *, max_queue: int = 32):
         self.engine = engine
         self._tokens: dict[str, tuple[float, str]] = {}
+        self._max_queue = max(1, int(max_queue))
+        self._worker: asyncio.Task | None = None
+        self._wake: asyncio.Event | None = None
+        self._inflight_previews: dict[str, str] = {}
+        self._recovered = False
 
-    async def preview(self, req: RefillRequest) -> dict:
-        preview, _, fingerprint = await asyncio.wait_for(_build(self.engine, req), 45)
+    def _register_preview(self, preview: dict, fingerprint: str) -> dict:
         now = time.monotonic()
         self._tokens = {k: v for k, v in self._tokens.items() if v[0] > now}
         if len(self._tokens) >= 128:
@@ -368,7 +372,13 @@ class RefillService:
         self._tokens[token] = (now + PREVIEW_TTL, fingerprint)
         return {**preview, "token": token}
 
+    async def preview(self, req: RefillRequest) -> dict:
+        """Synchronous helper kept for tests/internal callers; HTTP uses enqueue_preview."""
+        preview, _, fingerprint = await asyncio.wait_for(_build(self.engine, req), 45)
+        return self._register_preview(preview, fingerprint)
+
     async def submit(self, req: RefillSubmit) -> dict:
+        """Synchronous helper kept for tests/internal callers; HTTP uses enqueue_submit."""
         expiry, fingerprint = self._tokens.pop(req.token, (0, ""))
         if time.monotonic() >= expiry or len(set(req.ids)) != len(req.ids):
             raise RecheckRequired("预览已过期、已提交或包含重复项，请重新核对")
@@ -378,6 +388,138 @@ class RefillService:
             except (ServiceError, TimeoutError) as exc:
                 raise RecheckRequired("未能复核目录或任务，请重新预览") from exc
             if latest != fingerprint or time.monotonic() >= expiry or not set(req.ids) <= targets.keys():
+                raise RecheckRequired("目录、任务或可用资源发生变化，请重新核对后再提交")
+            selected = [targets[key] for key in req.ids]
+            covered: set[int] = set()
+            for item in selected:
+                eps = set(item["refill_episodes"])
+                if covered & eps:
+                    raise RecheckRequired("所选资源之间存在重叠，请重新核对")
+                covered.update(eps)
+            return await self.engine._submit_targets(
+                selected, series=preview["folder"].rsplit("/", 1)[1], season=req.season,
+                locked=True, allow_retry=True,
+            )
+
+    # ------------------------------------------------------------ background queue
+    def _ensure_worker(self) -> None:
+        if self._worker is not None and not self._worker.done():
+            return
+        if not self._recovered:
+            self.engine.jobs.recover_bg()
+            self._recovered = True
+        self._wake = asyncio.Event()
+        self._worker = asyncio.create_task(self._worker_loop())
+
+    async def _worker_loop(self) -> None:
+        while True:
+            try:
+                job = self.engine.jobs.claim_next_bg()
+                if job is None:
+                    self._wake.clear()
+                    if self.engine.jobs.has_queued_bg():
+                        continue
+                    try:
+                        await asyncio.wait_for(self._wake.wait(), 30)
+                    except (asyncio.TimeoutError, TimeoutError):
+                        pass
+                    continue
+                await self._run_bg(job)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self.engine.log.warning("后台补齐队列异常：%s", type(exc).__name__)
+                await asyncio.sleep(1)
+
+    async def enqueue_preview(self, req: RefillRequest) -> dict:
+        self._ensure_worker()
+        self.engine.jobs.cleanup_bg(3600)
+        key = _digest(req.model_dump(mode="json"))
+        for k, job_id in list(self._inflight_previews.items()):
+            job = self.engine.jobs.get_bg(job_id)
+            if not job or job["state"] not in ("queued", "running"):
+                self._inflight_previews.pop(k, None)
+        existing = self._inflight_previews.get(key)
+        if existing:
+            return self.job_status(existing)
+        if self.engine.jobs.active_bg_count() >= self._max_queue:
+            raise ServiceError("后台任务较多，请稍后再试")
+        job_id = self.engine.jobs.create_bg("refill_preview", req.model_dump(mode="json"))
+        self._inflight_previews[key] = job_id
+        if self._wake is not None:
+            self._wake.set()
+        return self.job_status(job_id)
+
+    async def enqueue_submit(self, req: RefillSubmit) -> dict:
+        """Consume the one-time preview token atomically, then let the worker recheck and submit."""
+        self._ensure_worker()
+        self.engine.jobs.cleanup_bg(3600)
+        if self.engine.jobs.active_bg_count() >= self._max_queue:
+            raise ServiceError("后台任务较多，请稍后再试")
+        expiry, fingerprint = self._tokens.pop(req.token, (0, ""))
+        if time.monotonic() >= expiry or len(set(req.ids)) != len(req.ids):
+            raise RecheckRequired("预览已过期、已提交或包含重复项，请重新核对")
+        payload = req.model_dump(mode="json", exclude={"token"})
+        payload["fingerprint"] = fingerprint
+        payload["expires_at"] = time.time() + max(0.0, expiry - time.monotonic())
+        job_id = self.engine.jobs.create_bg("refill_submit", payload)
+        if self._wake is not None:
+            self._wake.set()
+        return self.job_status(job_id)
+
+    def job_status(self, job_id: str) -> dict:
+        job = self.engine.jobs.get_bg(job_id)
+        if not job:
+            raise ServiceError("后台任务不存在或已清理")
+        out: dict[str, Any] = {
+            "ok": job["state"] == "done", "id": job["id"], "kind": job["kind"], "state": job["state"],
+        }
+        if job["state"] == "done":
+            out["result"] = job.get("result")
+        elif job["state"] == "failed":
+            out["error"] = job.get("error") or "后台处理失败"
+            out["code"] = job.get("error_kind") or "internal"
+        return out
+
+    async def _run_bg(self, job: dict) -> None:
+        kind = job.get("kind")
+        try:
+            if kind == "refill_preview":
+                req = RefillRequest(**job["payload"])
+                preview, _, fingerprint = await asyncio.wait_for(_build(self.engine, req), 45)
+                result = self._register_preview(preview, fingerprint)
+            elif kind == "refill_submit":
+                payload = dict(job["payload"])
+                fingerprint = str(payload.pop("fingerprint", ""))
+                expires_at = float(payload.pop("expires_at", 0) or 0)
+                req = RefillSubmit(**payload, token="background-claimed")
+                result = await self._run_submit_locked(req, fingerprint, expires_at)
+            else:
+                raise ServiceError("未知后台任务类型")
+            self.engine.jobs.finish_bg(job["id"], state="done", result=result)
+        except RecheckRequired as exc:
+            self.engine.jobs.finish_bg(job["id"], state="failed", error=str(exc), error_kind="recheck")
+        except TimeoutError:
+            self.engine.jobs.finish_bg(
+                job["id"], state="failed", error="核对目录超时，请稍后再试", error_kind="timeout",
+            )
+        except ServiceError as exc:
+            self.engine.jobs.finish_bg(job["id"], state="failed", error=str(exc), error_kind="service")
+        except Exception as exc:  # noqa: BLE001
+            self.engine.log.warning("后台任务失败：%s", type(exc).__name__)
+            self.engine.jobs.finish_bg(
+                job["id"], state="failed", error="后台处理失败，请稍后重试", error_kind="internal",
+            )
+
+    async def _run_submit_locked(self, req: RefillSubmit, fingerprint: str, expires_at: float) -> dict:
+        async with self.engine._transfer_lock:
+            if time.time() >= expires_at:
+                raise RecheckRequired("预览已过期，请重新核对")
+            try:
+                preview, targets, latest = await asyncio.wait_for(_build(self.engine, req), 45)
+            except (ServiceError, TimeoutError) as exc:
+                raise RecheckRequired("未能复核目录或任务，请重新预览") from exc
+            if latest != fingerprint or time.time() >= expires_at or not set(req.ids) <= targets.keys():
                 raise RecheckRequired("目录、任务或可用资源发生变化，请重新核对后再提交")
             selected = [targets[key] for key in req.ids]
             covered: set[int] = set()

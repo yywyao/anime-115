@@ -1,5 +1,6 @@
 import { request, APP } from './http'
 import type {
+  RefillJob,
   RefillPreview,
   RefillRequest,
   SubscribeResponse,
@@ -8,16 +9,20 @@ import type {
 } from '../types'
 
 export const tasksApi = {
-  previewRefill(payload: RefillRequest, signal: AbortSignal): Promise<RefillPreview> {
+  previewRefill(payload: RefillRequest, signal?: AbortSignal): Promise<RefillJob> {
     return request(`${APP}/refill/preview`, {
       method: 'POST', body: JSON.stringify(payload), signal,
     })
   },
 
-  submitRefill(payload: RefillRequest & { token: string; ids: string[] }): Promise<TransferResponse> {
+  submitRefill(payload: RefillRequest & { token: string; ids: string[] }): Promise<RefillJob> {
     return request(`${APP}/refill/submit`, {
       method: 'POST', body: JSON.stringify(payload),
     })
+  },
+
+  refillJob(id: string, signal?: AbortSignal): Promise<RefillJob> {
+    return request(`${APP}/refill/jobs/${encodeURIComponent(id)}`, { signal })
   },
 
   transfer(payload: {

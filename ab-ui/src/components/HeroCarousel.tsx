@@ -85,7 +85,7 @@ export default function HeroCarousel({ items, compact = false, className = '', o
   const mobileArt = cur ? mobileArtOf(cur) : ''
   const desktopArt = cur ? desktopArtOf(cur) : ''
   const tintArt = isDesktop ? desktopArt : mobileArt
-  const tint = useTint(tintArt ? artSrc(tintArt, isDesktop ? 1280 : 780) : '')
+  const tint = useTint(tintArt ? artSrc(tintArt, 780) : '')
   useEffect(() => {
     onTint?.(tint)
   }, [tint, onTint])

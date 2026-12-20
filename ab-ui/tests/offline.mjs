@@ -14,7 +14,8 @@ const cards=Array.from({length:36},(_,i)=>({bgm:400602+i,name:'Orbit '+(i+1),nam
  date:'2026-04-01',poster:'/test'+i+'.jpg',backdrop:'/sky'+i+'.jpg',score:7+i%10/10,eps:12,summary:'列车沿着极夜的边界驶向北方。见习观测员小夏，接到了一封来自三十年前的信。',tags:['冒险','科幻']}))
 const releases=[5,4,3,2,1].map(episode=>({mikan:5,episode,title:'[晨星字幕组] 深空列车 - 0'+episode+' [1080p][简体]',torrent:'https://example.invalid/'+episode,rss_url:'https://example.invalid/rss',group:'晨星字幕组',size:456000000,resolution:'1080p',season:1,subtitle:'简体',pub:'2026-06-15T12:00:00Z'}))
 const preview={ok:true,token:'sample',folder:'/115/anime/深空列车',season:1,total:12,present:[1,2,4,6,7,8,9,11],pending:[10],missing:[3,5,12],unavailable:[],unknown:[],warnings:[],items:[3,5,12].map(n=>({id:String(n),title:'[晨星字幕组] 深空列车 '+(n===12?'01–12 合集':'E0'+n),episodes:n===12?Array.from({length:12},(_,i)=>i+1):[n],overlap:n===12?[1,2,4,6,7,8,9,11]:[],restore:n===5?[5]:[],selected:n===3,size:456000000,group:'晨星字幕组',resolution:'1080p'}))}
-let writes=[],stale=false
+let writes=[],stale=false,nextJob=0
+const jobs=new Map()
 function api(path,body){
  const name=path.split('/').at(-1)
  if(name==='session')return {authenticated:true,user:'demo'}
@@ -23,11 +24,22 @@ function api(path,body){
  if(name==='search2')return {items:cards}
  if(path.includes('/meta/')){const item=cards.find(x=>x.bgm===Number(name))||cards[0];return {...item,preferred_poster:item.poster,preferred_backdrop:item.backdrop,region:'jp',images:{},subject:{...item,total_episodes:12},subs:[],genres:['科幻','冒险'],characters:[],relations:[],persons:[],mikan:[5],tmdb:[{season:1,kind:'tv',id:3}]}}
  if(name==='releases')return {items:releases,groups:['晨星字幕组'],title:titles[0],mikan:[5]}
- if(name==='preview')return preview
- if(['submit','subscribe','transfer'].includes(name)){
+ if(path.includes('/refill/jobs/')){
+   return jobs.get(decodeURIComponent(name))||{ok:false,id:name,kind:'refill_preview',state:'failed',error:'后台任务不存在'}
+ }
+ if(path.endsWith('/refill/preview')){
+   const id='preview-'+(++nextJob)
+   jobs.set(id,{ok:true,id,kind:'refill_preview',state:'done',result:preview})
+   return {ok:false,id,kind:'refill_preview',state:'queued'}
+ }
+ if(path.endsWith('/refill/submit')){
+   writes.push({name:'submit',body:JSON.parse(body)})
+   if(stale)return {ok:false,id:'submit-'+(++nextJob),kind:'refill_submit',state:'failed',code:'recheck',error:'目录已变化'}
+   return {ok:true,id:'submit-'+(++nextJob),kind:'refill_submit',state:'done',result:{ok:true,submitted:1,results:[{ok:true,tid:'test1',title:'深空列车'}]}}
+ }
+ if(['subscribe','transfer'].includes(name)){
    writes.push({name,body:JSON.parse(body)})
    if(name==='subscribe')return {ok:false,saved:true,created:true,subscription:{id:'a'},transfer:{ok:false,results:[],message:'模拟失败'}}
-   if(stale&&name==='submit')return {detail:'目录已变化'}
    return {ok:true,submitted:1,results:[{ok:true,tid:'test1',title:'深空列车'}]}
  }
  if(name==='tasks')return {items:[],groups:[],tasks:[],counts:{},pending:[],history:[]}

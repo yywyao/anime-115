@@ -1,7 +1,7 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api } from '../api'
-import type { RefillRequest, ReleaseItem, TransferResponse } from '../types'
+import type { RefillJob, RefillRequest, ReleaseItem, TransferResponse } from '../types'
 import { releaseSpan, subtitleLabel } from '../releaseUtils'
 import { rowStatus, submissionError, subscriptionSaved, transferSummary } from '../transferFeedback'
 import RefillSelection from './RefillSelection'
@@ -81,10 +81,52 @@ export default function ReleaseAction({ choice, bgm, title, poster, onClose, onB
   onCompact: (value: boolean) => void
 }) {
   const [result, setResult] = useState<Result | null>(null)
+  const [bgJob, setBgJob] = useState<RefillJob | null>(null)
   function showResult(value: Result | null) {
     onCompact(!!value)
     setResult(value)
   }
+  function acceptRefillJob(job: RefillJob) {
+    if (job.state === 'done') {
+      setBgJob(null)
+      showResult({ transfer: job.result as TransferResponse })
+    } else if (job.state === 'failed') {
+      setBgJob(null)
+      showResult({ error: job.error || '提交失败', stale: job.code === 'recheck' })
+    } else {
+      setBgJob(job)
+    }
+  }
+  useEffect(() => {
+    if (!bgJob) return
+    let stopped = false
+    const controller = new AbortController()
+    async function poll() {
+      try {
+        let job = await api.refillJob(bgJob!.id, controller.signal)
+        while (!stopped && job.state !== 'done' && job.state !== 'failed') {
+          await new Promise(resolve => window.setTimeout(resolve, 650))
+          if (stopped) return
+          job = await api.refillJob(bgJob!.id, controller.signal)
+        }
+        if (stopped) return
+        if (job.state === 'done') {
+          setBgJob(null)
+          showResult({ transfer: job.result as TransferResponse })
+        } else {
+          setBgJob(null)
+          showResult({ error: job.error || '提交失败', stale: job.code === 'recheck' })
+        }
+      } catch (e: any) {
+        if (!stopped && !controller.signal.aborted) {
+          setBgJob(null)
+          showResult({ error: submissionError(e), stale: false })
+        }
+      }
+    }
+    poll()
+    return () => { stopped = true; controller.abort() }
+  }, [bgJob])
   const locked = useRef(false)
 
   async function submit(token?: string, ids?: string[]) {
@@ -94,8 +136,8 @@ export default function ReleaseAction({ choice, bgm, title, poster, onClose, onB
     try {
       if (choice.mode === 'refill') {
         if (!token || !ids?.length) return
-        const transfer = await api.submitRefill({ ...choice.query, token, ids })
-        showResult({ transfer })
+        const job = await api.submitRefill({ ...choice.query, token, ids })
+        acceptRefillJob(job)
       } else {
         const { row, season, limit } = choice
         if (choice.mode === 'transfer') {
@@ -124,6 +166,23 @@ export default function ReleaseAction({ choice, bgm, title, poster, onClose, onB
     }
   }
 
+  if (bgJob) return (
+    <section className="mx-auto flex min-h-0 w-full max-w-xl flex-col">
+      <div className="min-h-0 overflow-y-auto overscroll-contain px-5 py-8 sm:px-7">
+        <div role="status" className="flex items-center gap-2 text-sm font-medium text-state-info">
+          <Icon name="tasks" className="shrink-0" size={18} />
+          <strong>已转入后台处理</strong>
+        </div>
+        <p className="mt-3 break-words text-[13px] leading-6 text-fg-2">
+          后台会重新核对目录并在安全确认后提交转存。你可以返回片源、关闭窗口或切换其他页面，不会阻塞当前操作；完成后再查看结果即可。
+        </p>
+      </div>
+      <div className="flex flex-wrap justify-end gap-2 border-t border-line-1 p-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
+        <button className="btn-secondary min-h-10" onClick={onBack}>返回片源</button>
+        <button className="btn-primary min-h-10" onClick={onClose}>关闭窗口</button>
+      </div>
+    </section>
+  )
   if (result) return <Receipt result={result} onBack={onBack} onClose={onClose} reload={() => showResult(null)} refill={choice.mode === 'refill'} />
   if (choice.mode === 'refill') {
     return <RefillSelection query={choice.query} busy={busy} onBack={onBack} onSubmit={submit} />

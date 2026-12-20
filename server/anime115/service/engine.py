@@ -3491,6 +3491,9 @@ class Engine:
         alist = await self.active()
         active = await self.active_name()
         history = await self.kv.get("history") or []
+        old_pending = json.dumps(pending, sort_keys=True, ensure_ascii=False)
+        old_history = json.dumps(history[-200:], sort_keys=True, ensure_ascii=False)
+        job_updates: list[tuple[str, str, dict[str, Any] | None, str]] = []
         keep: list[dict[str, Any]] = []
         polled = {p.get("tid") for p in pending}
         for entry in pending:
@@ -3539,10 +3542,9 @@ class Engine:
                     entry["message"] = str(exc)
                 entry["done_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
                 history.append(entry)
-                self.jobs.update_by_tid(
-                    str(tid or ""), entry["state"], entry=entry,
-                    error=str(entry.get("message") or ""),
-                )
+                job_updates.append((
+                    str(tid or ""), entry["state"], entry, str(entry.get("message") or ""),
+                ))
                 if entry.get("state") == "done":
                     renamed = entry.get("renamed") or []
                     if isinstance(renamed, str):
@@ -3566,9 +3568,7 @@ class Engine:
                 entry["message"] = str(info.get("error") or info.get("message") or "")
                 entry["done_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
                 history.append(entry)
-                self.jobs.update_by_tid(
-                    str(tid or ""), state, entry=entry, error=str(entry.get("message") or state),
-                )
+                job_updates.append((str(tid or ""), state, entry, str(entry.get("message") or state)))
                 self._notify_bg(
                     "transfer_failed",
                     series=entry.get("series") or "",
@@ -3577,13 +3577,21 @@ class Engine:
                     message=entry.get("message") or state,
                 )
             else:
-                self.jobs.update_by_tid(str(tid or ""), state if state in ("running", "organizing", "submitted") else "submitted")
+                job_updates.append((
+                    str(tid or ""),
+                    state if state in ("running", "organizing", "submitted") else "submitted",
+                    None, "",
+                ))
                 keep.append(entry)
+        self.jobs.update_many(job_updates)
         # 轮询期间还会有提交完成，不用旧快照覆盖这些新任务。
         async with self._pending_lock:
             keep.extend(e for e in await self.kv.get("pending") or [] if e.get("tid") not in polled)
-            await self.kv.set("pending", keep)
-        await self.kv.set("history", history[-200:])
+            if json.dumps(keep, sort_keys=True, ensure_ascii=False) != old_pending:
+                await self.kv.set("pending", keep)
+        trimmed_history = history[-200:]
+        if json.dumps(trimmed_history, sort_keys=True, ensure_ascii=False) != old_history:
+            await self.kv.set("history", trimmed_history)
 
     async def organize(self, entry: dict[str, Any], alist: PanClient) -> list[str]:
         """任务完成后在 115 上把文件改成规范名（直接改名，不复制）。"""

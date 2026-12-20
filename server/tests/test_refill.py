@@ -309,13 +309,27 @@ async def test_at_most_30_resources_and_no_client_supplied_destinations(app):
 async def test_http_preview_submit_conflict_and_kill_switch(app, monkeypatch):
     web = FastAPI()
     web.include_router(build_router(app.engine))
+
+    async def wait_job(client, job_id):
+        for _ in range(200):
+            payload = (await client.get(f"/refill/jobs/{job_id}")).json()
+            if payload["state"] in ("done", "failed"):
+                return payload
+            await asyncio.sleep(0.02)
+        raise AssertionError("后台补齐任务超时")
+
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web), base_url="http://test") as c:
         response = await c.post("/refill/preview", json=QUERY.model_dump())
         assert response.status_code == 200
+        assert response.json()["state"] in ("queued", "running", "done")
+        preview_job = await wait_job(c, response.json()["id"])
+        assert preview_job["state"] == "done"
         assert "fixture-only" not in response.text and "torrent" not in response.text
-        req = confirm(response.json())
+        req = confirm(preview_job["result"])
         app.panel.tree[FOLDER].append(row("S02E04.mp4"))
-        assert (await c.post("/refill/submit", json=req.model_dump())).status_code == 409
+        submit_job = (await c.post("/refill/submit", json=req.model_dump())).json()
+        failed = await wait_job(c, submit_job["id"])
+        assert failed["state"] == "failed" and failed["code"] == "recheck"
         monkeypatch.setenv("ANIME115_REFILL_ENABLED", "0")
         assert (await c.post("/refill/preview", json=QUERY.model_dump())).status_code == 409
         assert (await c.post("/refill/submit", json=req.model_dump())).status_code == 409

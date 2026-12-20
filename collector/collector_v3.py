@@ -72,6 +72,9 @@ WEEK_SECONDS = 7 * 86400
 WINDOW_SECONDS = 72 * 3600       # 放送日起 72 小时窗口
 POLL_BASE = 15 * 60              # 窗口内首次轮询间隔
 POLL_MAX = 120 * 60
+RSS_USER_REFRESH = 30 * 60       # 已导出、不在放送日历中的用户 scope 近期番：30 分钟兜底
+RSS_RECENT_REFRESH = 6 * 3600    # 其他近期有发布的非日历番：6 小时兜底
+RSS_RECENT_WINDOW = 45 * 86400   # “近期有发布”的判断窗口
 MAP_RETRY_SECONDS = 1800          # 在播/按需作品缺少 Mikan 映射时的重试冷却
 ENRICH_RETRY_SECONDS = 1800       # 按需补全已有 meta 的冷却
 BACKFILL_RETRY_SECONDS = 7 * 86400  # 元数据完整性回填同一作品的冷却
@@ -392,6 +395,26 @@ def _air_cycle(weekday: int, now: int) -> int:
     today = int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)))
     back = (lt.tm_wday + 1 - weekday) % 7
     return today - back * 86400
+
+
+def _rss_due(watch: dict, in_window: bool, now: int) -> bool:
+    """在播番的 RSS 到期判断：拿到新集后重置退避而不是整周期停刷，窗口外每周兜底。"""
+    last = int(watch.get("last_rss_at") or 0)
+    if not in_window:
+        return now - last >= WEEK_SECONDS
+    gap = min(POLL_MAX, POLL_BASE * (2 ** min(int(watch.get("attempts") or 0), 3)))
+    return now - last >= gap
+
+
+def _nonair_refresh_policy(bgm: int, watch: dict, user_first: set[int], now: int) -> tuple[int, bool]:
+    """非放送日历番的 RSS 刷新间隔：用户 scope 近期活跃优先，其余按近期/每周低频兜底。"""
+    last_pub = int(watch.get("last_pub_ts") or 0)
+    recent = bool(last_pub and now - last_pub <= RSS_RECENT_WINDOW)
+    if recent and bgm in user_first:
+        return RSS_USER_REFRESH, True
+    if recent:
+        return RSS_RECENT_REFRESH, True
+    return WEEK_SECONDS, False
 
 
 def _releases_newest(path: Path) -> int:
@@ -2841,7 +2864,57 @@ def run(seconds: int, wait_lock: int = 0) -> None:
             print("bgm %s failed: %s" % (bgm, type(exc).__name__), flush=True)
             note_error("番剧 %s 处理失败：%s" % (bgm, type(exc).__name__))
 
-        # 1) 在播番：放送日 72 小时窗口内退避轮询，拿到新集即停；窗口外每周兜底一次；元数据/图按周刷
+        # 1a) 不在放送日历中的已导出番：用户 scope 近期活跃 30 分钟、其余近期 6 小时、旧番每周低频兜底。
+        #     单独分配一小段预算并按最久未刷新优先，避免被在播番刷新挤占，也不集中请求 Mikan。
+        nonair_stop = t0 + max(3, seconds * REFRESH_BUDGET * 0.35)
+        if refresh_stop > t0:
+            nonair_due = []
+            for bgm in ids:
+                if bgm in airing or bgm not in exported:
+                    continue
+                try:
+                    watch = _watch(db, bgm)
+                    if watch is None:
+                        path = RELEASES_DIR / ("%d.json" % bgm)
+                        ts = int(path.stat().st_mtime) if path.is_file() else now
+                        watch = {k: 0 for k in _WATCH_KEYS}
+                        watch.update(exported_at=ts, meta_at=ts, art_at=ts, last_rss_at=ts,
+                                     last_pub_ts=_releases_newest(path) if path.is_file() else 0)
+                    if bgm not in seeded_mikan:
+                        continue
+                    interval, recent = _nonair_refresh_policy(bgm, watch, user_first, now)
+                    if now - watch["last_rss_at"] >= interval:
+                        priority = 0 if (bgm in user_first and recent) else (1 if recent else 2)
+                        nonair_due.append((priority, watch["last_rss_at"], bgm, interval))
+                except Exception as exc:  # noqa: BLE001
+                    fail(bgm, exc)
+            nonair_due.sort()
+            for _priority, _last_rss, bgm, interval in nonair_due:
+                if time.monotonic() > nonair_stop or _has_ondemand():
+                    break
+                try:
+                    watch = _watch(db, bgm)
+                    if not watch:
+                        continue
+                    title = (load_meta_payload(db, bgm, "subject") or {}).get("name_cn") or ""
+                    res = export_releases(db, bgm, title or str(bgm), ttl=0)
+                    polled += 1
+                    newest = int(res.get("newest") or 0)
+                    rss_ok = _rss_synced(res, mikan_ids(db, bgm))
+                    threshold = max(watch["last_pub_ts"], now - interval - 3600)
+                    found = bool(newest and newest > threshold)
+                    _set_watch(
+                        db, bgm,
+                        last_rss_at=now if rss_ok else watch["last_rss_at"],
+                        last_pub_ts=max(newest, watch["last_pub_ts"]),
+                    )
+                    if found:
+                        print("new episode %s newest=%d (off-calendar)" % (bgm, newest), flush=True)
+                    ok += 1
+                except Exception as exc:  # noqa: BLE001
+                    fail(bgm, exc)
+
+        # 1b) 在播番：放送日 72 小时窗口内退避轮询，拿到新集后重置退避继续跟到窗口结束；窗口外每周兜底一次；元数据/图按周刷
         for bgm in ids:
             if time.monotonic() > refresh_stop or _has_ondemand():
                 break
@@ -2878,12 +2951,7 @@ def run(seconds: int, wait_lock: int = 0) -> None:
                     watch.update({"cycle_ts": cycle, "attempts": 0, "found_at": 0})
                     _set_watch(db, bgm, cycle_ts=cycle, attempts=0, found_at=0)
                 in_window = cycle <= now < cycle + WINDOW_SECONDS
-                due = False
-                if in_window and not watch["found_at"]:
-                    gap = min(POLL_MAX, POLL_BASE * (2 ** min(watch["attempts"], 3)))
-                    due = now - watch["last_rss_at"] >= gap
-                elif not watch["found_at"]:
-                    due = now - watch["last_rss_at"] >= WEEK_SECONDS
+                due = _rss_due(watch, in_window, now)
                 if due and not mikan_ids(db, bgm):
                     due = False
                 if due:
@@ -2898,7 +2966,7 @@ def run(seconds: int, wait_lock: int = 0) -> None:
                         db, bgm,
                         last_rss_at=now if rss_ok else watch["last_rss_at"],
                         last_pub_ts=max(newest, watch["last_pub_ts"]),
-                        attempts=watch["attempts"] + 1 if in_window else watch["attempts"],
+                        attempts=0 if found else (watch["attempts"] + 1 if in_window else watch["attempts"]),
                         found_at=now if found else watch["found_at"],
                     )
                     if found:

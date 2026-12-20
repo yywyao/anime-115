@@ -122,13 +122,10 @@ export default function SystemUpdateCard() {
           <HelpTip topic="systemUpdate" />
         </div>
         <span className="rounded-md bg-surface-3 px-2 py-1 font-mono text-[11px] text-fg-2">
-          v{st?.current || '4.4.5'} · 本地版 01
+          v{st?.current || '…'}
         </span>
       </div>
 
-      <p className="mb-3 text-sm leading-6 text-fg-2">
-        当前使用定制版本。可以检查上游更新，直接安装或开启自动更新会覆盖本地改动。
-      </p>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[12px] text-fg-3">
         <span className={helper ? 'text-state-ok' : 'text-fg-4'}>
           {helper ? '● 宿主机更新助手已连接' : '○ 未检测到宿主机更新助手（仅可检查更新）'}

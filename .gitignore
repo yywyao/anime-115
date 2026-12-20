@@ -37,6 +37,7 @@ reference/
 isolation/
 reports/
 audit-evidence/
+.tmp/
 *.local.md
 
 # 系统文件
