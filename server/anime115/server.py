@@ -401,7 +401,7 @@ def _file_response(target: Path, rel: str) -> FileResponse:
 
 @app.get("/healthz")
 async def healthz() -> dict:
-    return {"ok": True, "version": __version__, "build": "local.01"}
+    return {"ok": True, "version": __version__}
 
 
 @app.get("/")
