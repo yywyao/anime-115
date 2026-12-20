@@ -337,6 +337,85 @@ async def test_http_preview_submit_conflict_and_kill_switch(app, monkeypatch):
 
 
 @run_async
+async def test_http_refill_background_submit_success(app):
+    web = FastAPI()
+    web.include_router(build_router(app.engine))
+
+    async def wait_job(client, job_id):
+        for _ in range(200):
+            payload = (await client.get(f"/refill/jobs/{job_id}")).json()
+            if payload["state"] in ("done", "failed"):
+                return payload
+            await asyncio.sleep(0.02)
+        raise AssertionError("后台补齐任务超时")
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web), base_url="http://test") as c:
+        preview_job = await wait_job(c, (await c.post("/refill/preview", json=QUERY.model_dump())).json()["id"])
+        assert preview_job["state"] == "done"
+        req = confirm(preview_job["result"])
+        submit_job = await wait_job(c, (await c.post("/refill/submit", json=req.model_dump())).json()["id"])
+        assert submit_job["state"] == "done"
+        assert submit_job["result"]["ok"] and submit_job["result"]["submitted"] == 4
+    assert app.panel.writes == [release(i)["torrent"] for i in (3, 4, 5, 6)]
+
+
+@run_async
+async def test_background_preview_merges_inflight_requests(app, monkeypatch):
+    from anime115.service import refill as refill_mod
+    original = refill_mod._build
+    started, gate = asyncio.Event(), asyncio.Event()
+
+    async def slow_build(engine, req):
+        started.set()
+        await gate.wait()
+        return await original(engine, req)
+
+    monkeypatch.setattr(refill_mod, "_build", slow_build)
+    first = await app.svc.enqueue_preview(QUERY)
+    second = await app.svc.enqueue_preview(QUERY)
+    assert first["id"] == second["id"]
+    await asyncio.wait_for(started.wait(), 2)
+    gate.set()
+    for _ in range(100):
+        job = app.svc.job_status(first["id"])
+        if job["state"] in ("done", "failed"):
+            break
+        await asyncio.sleep(0.02)
+    assert job["state"] == "done" and job["result"]["ok"]
+
+
+@run_async
+async def test_background_refill_does_not_block_health(app, monkeypatch):
+    from anime115.service import refill as refill_mod
+    original = refill_mod._build
+    started, gate = asyncio.Event(), asyncio.Event()
+
+    async def slow_build(engine, req):
+        started.set()
+        await gate.wait()
+        return await original(engine, req)
+
+    monkeypatch.setattr(refill_mod, "_build", slow_build)
+    web = FastAPI()
+
+    @web.get("/healthz")
+    async def healthz():
+        return {"ok": True}
+
+    web.include_router(build_router(app.engine))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web), base_url="http://test") as c:
+        t0 = asyncio.get_running_loop().time()
+        queued = await c.post("/refill/preview", json=QUERY.model_dump())
+        assert queued.status_code == 200 and queued.json()["state"] in ("queued", "running")
+        assert asyncio.get_running_loop().time() - t0 < 0.5
+        await asyncio.wait_for(started.wait(), 2)
+        t1 = asyncio.get_running_loop().time()
+        health = await c.get("/healthz")
+        assert health.status_code == 200 and asyncio.get_running_loop().time() - t1 < 0.2
+        gate.set()
+
+
+@run_async
 async def test_panel_pages_and_direct_cloud_offsets(monkeypatch):
     panel = PanClient("alist", "http://test", "", "")
     request = AsyncMock(side_effect=[{"total": 2, "content": [row("A")]}, {"total": 2, "content": [row("B")]}])

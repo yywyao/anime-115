@@ -187,9 +187,9 @@ async function trial(device,width,height,i){
  finally{await ctx.close()}
 }
 try{
- for(let i=0;i<runs;i++)for(const d of [['mobile',390,844],['desktop',1440,900]])await trial(...d,i)
+ for(let i=0;i<runs;i++)for(const d of [['mobile',390,844],['small',375,812],['desktop',1440,900]])await trial(...d,i)
  const summary=[]
- for(const device of ['mobile','desktop'])for(const kind of ['cold','warm']){
+ for(const device of ['mobile','small','desktop'])for(const kind of ['cold','warm']){
   const samples=rows.filter(r=>r.device===device&&r.kind===kind)
   summary.push({device,kind,...Object.fromEntries(['home','search','sheet','requests','bytes','gzip'].map(k=>[k,samples.map(r=>r[k]).sort((a,b)=>a-b)[Math.floor(samples.length/2)]]))})
  }
