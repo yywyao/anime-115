@@ -41,6 +41,10 @@ export function transferSummary(response: TransferResponse): [string, Tone] {
     duplicates && `重复 ${duplicates} 条`,
   ].filter(Boolean).join(' · ')
   const error = failed || (!response.ok && !uncertain)
+  const incomplete = !summary && !response.message && !Array.isArray(response.results)
+    && response.submitted == null && response.failed == null && response.uncertain == null && response.duplicates == null
+  // 不把无法识别的响应（例如旧接口契约不一致）直接渲染成“提交失败”，避免误导用户重复提交。
+  if (incomplete) return ['未收到明确结果，请先查看任务记录', 'info']
   const text = summary || response.message || (error ? '提交失败' : '没有新增任务')
   return [text, error ? 'err' : uncertain || !submitted ? 'info' : 'ok']
 }

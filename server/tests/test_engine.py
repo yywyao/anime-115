@@ -745,3 +745,59 @@ def test_organize_flsnow_torrent_folder_and_bilingual_subtitles(monkeypatch, tmp
     ])
     assert (base + "/") in renamed and (base + ".mkv") in renamed
     assert asyncio.run(eng.organize(entry, alist)) == []
+
+
+def test_organize_collection_torrent_foreign_names_and_archives(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+    folder = "anime/冰海战记"
+    raw_dir = "[BeanSub&LoliHouse] Vinland Saga [WebRip 1080p HEVC-10bit AAC ASSx2]"
+    raw_path = folder + "/" + raw_dir
+    sibling = "【旧字幕组】冰海战记 第01集.mp4"
+    alist = _FakeAlist(folder, [sibling, raw_dir])
+    alist.tree[folder][1]["is_dir"] = True
+    alist.tree[raw_path] = [
+        {"name": f"[BeanSub&LoliHouse] Vinland Saga - {ep:02d} [WebRip 1080p HEVC-10bit AAC ASSx2].mkv", "is_dir": False}
+        for ep in (3, 1, 2)
+    ] + [
+        {"name": "[BeanSub&LoliHouse] Vinland Saga - Subtitles.zip", "is_dir": False},
+        {"name": "[BeanSub&LoliHouse] Vinland Saga - Fonts.zip", "is_dir": False},
+    ]
+    entry = {
+        "folder": folder,
+        "series": "冰海战记",
+        "before_names": [sibling.casefold()],
+        "season": 1,
+        "title": "[豌豆字幕组&LoliHouse] 海盗战记 / Vinland Saga - 01-03 修正合集 "
+                 "[WebRip 1080p HEVC-10bit AAC][简繁外挂字幕][Fin]",
+    }
+    renamed = asyncio.run(eng.organize(entry, alist))
+    coll = "[豌豆字幕组&LoliHouse] 冰海战记 - S01E01-E03 [CHS-JP] [1080p]"
+    assert {r["name"] for r in alist.tree[folder]} == {sibling, coll}
+    inner = {r["name"] for r in alist.tree[folder + "/" + coll]}
+    assert inner == {
+        *[f"[豌豆字幕组&LoliHouse] 冰海战记 - S01E{ep:02d} [CHS-JP] [1080p].mkv" for ep in (1, 2, 3)],
+        coll + " - Subtitles.zip", coll + " - Fonts.zip",
+    }
+    assert coll + "/" in renamed and coll + " - Subtitles.zip" in renamed
+    # 既有同作品文件不被触碰，重复整理幂等
+    assert sibling in {r["name"] for r in alist.tree[folder]}
+    assert asyncio.run(eng.organize(entry, alist)) == []
+
+
+def test_organize_does_not_touch_unrelated_new_directory(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+    folder = "anime/冰海战记"
+    raw_dir = "[OtherGroup] Different Show"
+    raw_path = folder + "/" + raw_dir
+    alist = _FakeAlist(folder, [raw_dir])
+    alist.tree[folder][0]["is_dir"] = True
+    alist.tree[raw_path] = [
+        {"name": "[OtherGroup] Different Show - 01 [1080p].mkv", "is_dir": False},
+        {"name": "[OtherGroup] Different Show - 02 [1080p].mkv", "is_dir": False},
+    ]
+    entry = {
+        "folder": folder, "series": "冰海战记", "before_names": [], "season": 1,
+        "title": "[豌豆字幕组&LoliHouse] 海盗战记 / Vinland Saga - 01-24 修正合集 [WebRip 1080p]",
+    }
+    assert asyncio.run(eng.organize(entry, alist)) == []
+    assert alist.tree[folder] == [{"name": raw_dir, "is_dir": True}]

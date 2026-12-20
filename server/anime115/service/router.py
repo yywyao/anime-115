@@ -309,6 +309,24 @@ def build_router(engine) -> APIRouter:
 
     @router.post("/transfer")
     async def transfer(body: TransferBody) -> dict[str, Any]:
+        """旧同步接口：保持原返回结构，兼容已加载旧页面的缓存客户端。"""
+        try:
+            return await engine.submit(
+                rss_url=body.rss_url,
+                torrent_url=body.torrent_url,
+                title=body.title,
+                season=body.season,
+                limit=body.limit,
+                source_title=body.source_title,
+            )
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"转存失败：{describe(exc)}") from exc
+
+    @router.post("/transfer/async")
+    async def transfer_async(body: TransferBody) -> dict[str, Any]:
+        """新前端使用的后台转存入口：立即返回后台 job。"""
         try:
             payload = body.model_dump()
             if not (payload.get("rss_url") or payload.get("torrent_url")):
@@ -337,6 +355,26 @@ def build_router(engine) -> APIRouter:
 
     @router.post("/subscribe")
     async def subscribe(body: SubscribeBody) -> dict[str, Any]:
+        """旧同步接口：保持原返回结构，兼容已加载旧页面的缓存客户端。"""
+        try:
+            return await engine.subscribe(
+                rss_url=body.rss_url,
+                title=body.title,
+                season=body.season,
+                limit=body.limit,
+                poster=body.poster,
+                group=body.group,
+                resolution=body.resolution,
+                bgm=body.bgm,
+            )
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"订阅失败：{describe(exc)}") from exc
+
+    @router.post("/subscribe/async")
+    async def subscribe_async(body: SubscribeBody) -> dict[str, Any]:
+        """新前端使用的后台订阅入口。"""
         try:
             return await refill.enqueue_action("subscribe", body.model_dump())
         except ServiceError as exc:
@@ -374,6 +412,15 @@ def build_router(engine) -> APIRouter:
 
     @router.post("/subscriptions/check")
     async def subscriptions_check(body: SubscriptionCheckBody) -> dict[str, Any]:
+        """旧同步接口：返回原有 CheckResult。"""
+        try:
+            return await engine.check_subscription(body.id)
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/subscriptions/check/async")
+    async def subscriptions_check_async(body: SubscriptionCheckBody) -> dict[str, Any]:
+        """新前端使用的后台检查入口。"""
         try:
             payload = {"id": body.id} if body.id else {}
             return await refill.enqueue_action("subscription_check", payload)

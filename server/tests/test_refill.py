@@ -432,20 +432,28 @@ async def test_http_slow_actions_are_background_jobs(app, monkeypatch):
         raise AssertionError("后台任务超时")
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web), base_url="http://test") as c:
-        r = await c.post("/transfer", json={"title": "深空列车", "torrent_url": "https://fixture.invalid/a.torrent", "season": 2})
+        # 旧同步接口保持原返回结构，不能被旧缓存页面误判成后台 job
+        legacy_t = (await c.post("/transfer", json={"title": "深空列车", "torrent_url": "https://fixture.invalid/a.torrent", "season": 2})).json()
+        assert legacy_t["ok"] is True and "kind" not in legacy_t and legacy_t["submitted"] == 1
+        legacy_s = (await c.post("/subscribe", json={"rss_url": "https://fixture.invalid/rss", "title": "深空列车"})).json()
+        assert legacy_s["saved"] is True and "kind" not in legacy_s
+        legacy_c = (await c.post("/subscriptions/check", json={"id": "s1"})).json()
+        assert legacy_c["checked"] == 1 and "kind" not in legacy_c
+
+        r = await c.post("/transfer/async", json={"title": "深空列车", "torrent_url": "https://fixture.invalid/a.torrent", "season": 2})
         assert r.status_code == 200 and r.json()["kind"] == "transfer"
         done = await wait_job(c, r.json()["id"])
         assert done["state"] == "done" and done["result"]["submitted"] == 1
-        r = await c.post("/subscribe", json={"rss_url": "https://fixture.invalid/rss", "title": "深空列车"})
+        r = await c.post("/subscribe/async", json={"rss_url": "https://fixture.invalid/rss", "title": "深空列车"})
         done = await wait_job(c, r.json()["id"])
         assert done["state"] == "done" and done["result"]["saved"] is True
-        r = await c.post("/subscriptions/check", json={"id": "s1"})
+        r = await c.post("/subscriptions/check/async", json={"id": "s1"})
         done = await wait_job(c, r.json()["id"])
         assert done["state"] == "done" and done["result"]["checked"] == 1
         listing = (await c.get("/jobs?limit=10")).json()
         assert listing["ok"] and listing["total"] >= 3
         assert any(x["id"] == r.json()["id"] for x in listing["items"])
-    assert [x[0] for x in calls] == ["submit", "subscribe", "check"]
+    assert [x[0] for x in calls] == ["submit", "subscribe", "check", "submit", "subscribe", "check"]
 
 
 @run_async

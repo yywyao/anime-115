@@ -58,7 +58,7 @@ export const tasksApi = {
     limit?: number
     source_title?: string
   }): Promise<RefillJob> {
-    return request(`${APP}/transfer`, {
+    return request(`${APP}/transfer/async`, {
       method: 'POST',
       body: JSON.stringify(payload),
     })
@@ -107,7 +107,7 @@ export const tasksApi = {
     resolution?: string
     bgm?: number
   }): Promise<RefillJob> {
-    return request(`${APP}/subscribe`, {
+    return request(`${APP}/subscribe/async`, {
       method: 'POST',
       body: JSON.stringify(payload),
     })

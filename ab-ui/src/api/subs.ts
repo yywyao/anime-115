@@ -54,7 +54,7 @@ export const subsApi = {
 
   /** 立刻检查一次（不传 id 则检查全部启用的订阅），返回后台任务 */
   checkSubscriptions(id?: string): Promise<RefillJob> {
-    return request(`${APP}/subscriptions/check`, {
+    return request(`${APP}/subscriptions/check/async`, {
       method: 'POST',
       body: JSON.stringify(id ? { id } : {}),
     })

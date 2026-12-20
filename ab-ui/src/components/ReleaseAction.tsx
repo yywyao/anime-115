@@ -55,7 +55,9 @@ function Receipt({ result, onBack, onClose, reload, refill }: {
           })}
         </div>
         {transfer && <p className="mt-3 text-xs leading-5 text-fg-3">
-          {transfer.uncertain ? '请先核对网盘状态，避免重复提交。' : '可在任务页查看进度或重试失败项。'}
+          {transfer.uncertain ? '请先核对网盘状态，避免重复提交。'
+            : (Array.isArray(transfer.results) || transfer.message) ? '可在任务页查看进度或重试失败项。'
+              : '请先到任务页确认实际状态，避免重复提交。'}
         </p>}
       </div>
       <div className="flex flex-wrap justify-end gap-2 border-t border-line-1 p-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
@@ -85,6 +87,30 @@ export default function ReleaseAction({ choice, bgm, title, poster, onClose, onB
   function showResult(value: Result | null) {
     onCompact(!!value)
     setResult(value)
+  }
+  function isJob(value: any): value is RefillJob {
+    return !!value && typeof value === 'object' && typeof value.id === 'string'
+      && typeof value.kind === 'string' && typeof value.state === 'string' && !Array.isArray(value.results)
+  }
+  function applyTransfer(response: TransferResponse | RefillJob) {
+    if (isJob(response)) {
+      finishJob(response, 'transfer')
+      return
+    }
+    setBgJob(null)
+    showResult({ transfer: response as TransferResponse })
+  }
+  function applySubscribe(response: any) {
+    if (isJob(response)) {
+      finishJob(response, 'subscribe')
+      return
+    }
+    const ok = subscriptionSaved(response)
+    if (ok && choice.mode === 'subscribe') onSaved(choice.row)
+    showResult({
+      transfer: response?.transfer,
+      subscription: !ok ? '订阅未保存' : response?.ended ? '订阅已保存 · 已完结' : '订阅已保存',
+    })
   }
   function finishJob(job: RefillJob, mode: 'refill' | 'transfer' | 'subscribe') {
     if (job.state === 'done') {
@@ -146,16 +172,16 @@ export default function ReleaseAction({ choice, bgm, title, poster, onClose, onB
       } else {
         const { row, season, limit } = choice
         if (choice.mode === 'transfer') {
-          const job = await api.transfer({
+          const response = await api.transfer({
             title, season, torrent_url: row.torrent, source_title: row.title,
           })
-          finishJob(job, 'transfer')
+          applyTransfer(response)
         } else {
-          const job = await api.subscribe115({
+          const response = await api.subscribe115({
             title, season, rss_url: row.rss_url, limit, poster, group: row.group,
             resolution: row.resolution, bgm,
           })
-          finishJob(job, 'subscribe')
+          applySubscribe(response)
         }
       }
     } catch (error: any) {

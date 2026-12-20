@@ -37,7 +37,8 @@ function api(path,body){
    if(stale)return {ok:false,id:'submit-'+(++nextJob),kind:'refill_submit',state:'failed',code:'recheck',error:'目录已变化'}
    return {ok:true,id:'submit-'+(++nextJob),kind:'refill_submit',state:'done',result:{ok:true,submitted:1,results:[{ok:true,tid:'test1',title:'深空列车'}]}}
  }
- if(['subscribe','transfer'].includes(name)){
+ if(path.endsWith('/subscribe/async')||path.endsWith('/transfer/async')){
+   const name=path.endsWith('/subscribe/async')?'subscribe':'transfer'
    writes.push({name,body:JSON.parse(body)})
    const result=name==='subscribe'
      ?{ok:false,saved:true,created:true,subscription:{id:'a'},transfer:{ok:false,results:[],message:'模拟失败'}}
