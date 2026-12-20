@@ -2889,7 +2889,7 @@ def run(seconds: int, wait_lock: int = 0) -> None:
                 except Exception as exc:  # noqa: BLE001
                     fail(bgm, exc)
             nonair_due.sort()
-            for _priority, _last_rss, bgm, interval in nonair_due:
+            for _priority, _last_rss, bgm, _interval in nonair_due:
                 if time.monotonic() > nonair_stop or _has_ondemand():
                     break
                 try:
@@ -2901,7 +2901,7 @@ def run(seconds: int, wait_lock: int = 0) -> None:
                     polled += 1
                     newest = int(res.get("newest") or 0)
                     rss_ok = _rss_synced(res, mikan_ids(db, bgm))
-                    threshold = max(watch["last_pub_ts"], now - interval - 3600)
+                    threshold = watch["last_pub_ts"]
                     found = bool(newest and newest > threshold)
                     _set_watch(
                         db, bgm,
