@@ -37,7 +37,7 @@ export function useViewPosition(main: RefObject<HTMLElement>, authed: boolean) {
       root.removeEventListener('keydown', stop)
     }
     const restore = () => {
-      if (!saved || root.querySelector('[data-route-loading]')) return
+      if (!saved) return
       const target = saved.card && root.querySelector<HTMLElement>('[data-card="' + saved.card + '"] [role=button]')
       if (saved.card && !target) return
       if (root.scrollHeight - root.clientHeight < saved.top - 1) return
