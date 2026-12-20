@@ -738,7 +738,7 @@ def test_organize_flsnow_torrent_folder_and_bilingual_subtitles(monkeypatch, tmp
         "title": "[雪飘工作室][名探侦プリキュア！/Star Detective Precure！/名侦探光之美少女！][1080p][46][简繁日外挂](检索:Q娃)",
     }
     renamed = asyncio.run(eng.organize(entry, alist))
-    base = "[雪飘工作室] 名侦探光之美少女！ - S01E46 [CHS-JP] [1080p]"
+    base = "[雪飘工作室] 名侦探光之美少女！ - S01E46 [CHS&CHT-JP] [1080p]"
     assert [r["name"] for r in alist.tree[folder]] == [base]
     assert sorted(r["name"] for r in alist.tree[folder + "/" + base]) == sorted([
         base + ".mkv", base + ".CHS&JP.ass", base + ".CHT&JP.ass",
@@ -771,11 +771,11 @@ def test_organize_collection_torrent_foreign_names_and_archives(monkeypatch, tmp
                  "[WebRip 1080p HEVC-10bit AAC][简繁外挂字幕][Fin]",
     }
     renamed = asyncio.run(eng.organize(entry, alist))
-    coll = "[豌豆字幕组&LoliHouse] 冰海战记 - S01E01-E03 [CHS-JP] [1080p]"
+    coll = "[豌豆字幕组&LoliHouse] 冰海战记 - S01E01-E03 [CHS&CHT-JP] [1080p]"
     assert {r["name"] for r in alist.tree[folder]} == {sibling, coll}
     inner = {r["name"] for r in alist.tree[folder + "/" + coll]}
     assert inner == {
-        *[f"[豌豆字幕组&LoliHouse] 冰海战记 - S01E{ep:02d} [CHS-JP] [1080p].mkv" for ep in (1, 2, 3)],
+        *[f"[豌豆字幕组&LoliHouse] 冰海战记 - S01E{ep:02d} [CHS&CHT-JP] [1080p].mkv" for ep in (1, 2, 3)],
         coll + " - Subtitles.zip", coll + " - Fonts.zip",
     }
     assert coll + "/" in renamed and coll + " - Subtitles.zip" in renamed

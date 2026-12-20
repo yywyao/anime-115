@@ -306,10 +306,13 @@ def _split_top_level_brackets(text: str) -> list[str]:
 
 
 def _norm_subs(subs: list[str]) -> str:
-    ordered = [s for s in ("CHS", "CHT") if s in subs]
-    if not ordered:
-        ordered = ["CHS"]
-    return ordered[0]
+    has_chs = "CHS" in subs
+    has_cht = "CHT" in subs
+    if has_chs and has_cht:
+        return "CHS&CHT"
+    if has_cht:
+        return "CHT"
+    return "CHS"
 
 
 def build_episode_name(series_title: str, info: ReleaseInfo, season: int | None = None) -> str:

@@ -159,6 +159,9 @@ export interface Subscription {
   limit?: number
   poster?: string | null
   group?: string | null
+  resolution?: string | null
+  subtitle_tags?: string[]
+  subtitle_effect?: string
   enabled: boolean
   created?: string
   last_check?: string
@@ -394,6 +397,8 @@ export interface MetaSub {
   id: string
   group?: string | null
   resolution?: string | null
+  subtitle_tags?: string[]
+  subtitle_effect?: string
   enabled: boolean
   limit?: number | null
   season?: number | null
@@ -492,6 +497,7 @@ export interface ReleaseItem {
   is_batch?: boolean
   resolution?: string
   subtitle?: string
+  subtitle_tags?: string[]
   season?: number | null
   rss_url: string
 }

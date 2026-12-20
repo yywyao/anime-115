@@ -219,9 +219,9 @@ export default function BangumiCard() {
 
   const configured = acct.configured
   const bound = acct.bound
-  const s = acct.settings
-  const token = acct.token
-  const sync = acct.sync
+  const s = acct.settings || { auto_mode: 'sync_only', auto_since: null, baseline_apply: false, actions: {} } as any
+  const token = acct.token || { expires_at: '', needs_reauth: false, reauth_reason: '' }
+  const sync = acct.sync || { last_pull_at: null, last_push_at: null, last_error: '', outbox: 0, pulled_total: 0 }
   const pendingItems =
     acct.pending_follow_items && acct.pending_follow_items.length > 0
       ? acct.pending_follow_items

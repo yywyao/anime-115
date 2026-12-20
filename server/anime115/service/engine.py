@@ -27,6 +27,8 @@ from .. import net, paths
 from .. import rss as rss_mod
 from .. import urlguard
 from . import bencode, naming, textmatch
+from .organizer import GROUP_ALIASES, organize_entry
+from . import release_versions as rv
 from . import cover_selection as cover_sel
 from . import cover_prefs as cover_prefs_mod
 from .cover_prefs import CoverPrefsStore
@@ -50,18 +52,6 @@ _fuzzy_score = textmatch.fuzzy_score
 _search_norm = textmatch.search_norm
 _norm_name = textmatch.norm_name
 # 同一字幕组在不同站点常用中英文别名；整理仅在这些已知别名间放宽匹配，避免误改其他字幕组。
-GROUP_ALIASES = {
-    "雪飘工作室": {"flsnow"},
-    "喵萌奶茶屋": {"nekomoekissaten", "nekomoe"},
-    "樱都字幕组": {"sakurato"},
-    "千夏字幕组": {"airota"},
-    "北宇治字幕组": {"kitaujisub"},
-    "星空字幕组": {"xksub"},
-    "悠哈璃羽字幕社": {"uhawings"},
-    "幻樱字幕组": {"hysub"},
-    "天使动漫论坛": {"tsdm"},
-    "字幕组": set(),
-}
 _is_jp_anime = textmatch.is_jp_anime
 _str_tags = textmatch.str_tags
 _looks_non_jp = textmatch.looks_non_jp
@@ -966,6 +956,8 @@ class Engine:
         retry: bool = False,
         priority: int = 100,
         subscription_id: str | None = None,
+        subtitle_tags: list[str] | None = None,
+        subtitle_effect: str = "",
     ) -> dict[str, Any]:
         cookie = await self.cookie()
         if not cookie:
@@ -980,19 +972,24 @@ class Engine:
         count = max(1, min(int(limit or self.config.transfer_limit), 30))
         series = sanitize(title)
         targets: list[dict[str, Any]] = []
+        v_tags = rv.normalize_tags(subtitle_tags)
+        v_effect = rv.normalize_effect(subtitle_effect)
+        has_version_filter = bool(v_tags or v_effect)
         if torrent_url:
             targets = [{"title": source_title or title, "torrent": torrent_url}]
+            has_version_filter = False
         elif rss_url:
             items = await self.fetch_rss(rss_url)
             for _x in items:
                 _i = naming.parse_release(_x.get("title") or "")
                 _x.setdefault("resolution", _i.resolution)
                 _x.setdefault("group", _i.group)
+                _x["subtitle_tags"] = rv.tags_from_item(_x)
             if not items:
                 raise ServiceError("RSS 里没有可转存的资源")
             fresh = await self._subscription_candidates(
                 items, series=series, season=season, group=group, resolution=resolution,
-                sid=subscription_id, limit=count,
+                sid=subscription_id, limit=count, subtitle_tags=v_tags, subtitle_effect=v_effect,
             )
             if not fresh:
                 raise ServiceError("这一组的最新资源都已经转存过了（可在 115 控制台里查看队列）")
@@ -1000,13 +997,20 @@ class Engine:
         else:
             raise ServiceError("缺少转存目标")
 
-        return await self._submit_targets(targets, series=series, season=season, allow_retry=retry, priority=priority)
+        return await self._submit_targets(
+            targets, series=series, season=season, allow_retry=retry, priority=priority,
+            version_filter=v_tags if has_version_filter else None, version_effect=v_effect if has_version_filter else "",
+        )
 
     async def _subscription_candidates(
-        self, items, *, series, season, group, resolution, sid, limit
+        self, items, *, series, season, group, resolution, sid, limit,
+        subtitle_tags: list[str] | None = None, subtitle_effect: str = "",
     ) -> list[dict[str, Any]]:
+        v_tags = rv.normalize_tags(subtitle_tags)
+        v_effect = rv.normalize_effect(subtitle_effect)
         matched = [x for x in items if (not resolution or x.get("resolution") == resolution)
-                   and (not group or _same_group(group, x.get("title") or ""))]
+                   and (not group or _same_group(group, x.get("title") or ""))
+                   and rv.item_matches(x, subtitle_tags=v_tags, subtitle_effect=v_effect)]
         if sid:
             async with self._subs_lock:
                 subs = await self.kv.get("subscriptions") or []
@@ -1021,7 +1025,10 @@ class Engine:
                     await self.kv.set("subscriptions", subs)
                 skipped = set(rec.get("initial_skipped") or [])
             matched = [x for x in matched if self._key(x["title"]) not in skipped]
-        return await self._fresh_items(matched, series=series, season=season)
+        return await self._fresh_items(
+            matched, series=series, season=season,
+            version_tags=v_tags if (v_tags or v_effect) else None, version_effect=v_effect,
+        )
 
     def _ep_spans(self, title: str, season: int | None) -> tuple[int, set[int]]:
         """季 + 集号集合（合集展开成区间）；实现见 episodes.ep_spans。"""
@@ -1076,20 +1083,46 @@ class Engine:
         *,
         series: str,
         season: int | None,
+        version_tags: list[str] | None = None,
+        version_effect: str = "",
     ) -> list[dict[str, Any]]:
-        """过滤掉标题重复的、以及集号已经下过的资源（合集按区间展开）。"""
-        seen = await self._transferred_keys(series, season)
+        """过滤标题重复且已转存的资源；显式版本订阅按版本分别去重。"""
+        v_tags = rv.normalize_tags(version_tags)
+        v_effect = rv.normalize_effect(version_effect)
+        ver = rv.version_key(v_tags, v_effect) if (v_tags or v_effect) else ""
+        buckets = list(await self.kv.get("pending") or []) + list(await self.kv.get("history") or [])
+        rows = [row for row in buckets
+                if row.get("series") == series and (row.get("season") or 1) == (season or 1)]
+        seen_titles = {row.get("key") for row in rows if row.get("key")}
+        seen_versions: dict[str, set[str]] = {}
+        ep_versions: dict[int, set[str]] = {}
+        if ver:
+            for row in rows:
+                row_ver = str(row.get("version_key") or rv.version_key(rv.tags_from_item(row)))
+                if row.get("key"):
+                    seen_versions.setdefault(str(row["key"]), set()).add(row_ver)
+                for ep in self._ep_spans(row.get("title") or "", row.get("season") or season)[1]:
+                    ep_versions.setdefault(ep, set()).add(row_ver)
         async with self._ep_lock:
             idx = await self._ep_index_unlocked()
         fresh: list[dict[str, Any]] = []
         for item in items:
-            if self._key(item["title"]) in seen:
+            item["subtitle_tags"] = rv.tags_from_item(item)
+            key = self._key(item["title"])
+            if ver:
+                if ver in seen_versions.get(key, set()):
+                    continue
+            elif key in seen_titles:
                 continue
             sn, eps = self._ep_spans(item["title"], season)
-            taken = set(idx.get(f"{series}|{sn}") or [])
-            if eps and eps <= taken:
-                self.log.debug("跳过已转存的集：%s", item["title"])
-                continue
+            if ver:
+                if eps and all(ver in ep_versions.get(ep, set()) for ep in eps):
+                    continue
+            else:
+                taken = set(idx.get(f"{series}|{sn}") or [])
+                if eps and eps <= taken:
+                    self.log.debug("跳过已转存的集：%s", item["title"])
+                    continue
             fresh.append(item)
         return fresh
 
@@ -1102,6 +1135,8 @@ class Engine:
         allow_retry: bool = False,
         priority: int = 100,
         locked: bool = False,
+        version_filter: list[str] | None = None,
+        version_effect: str = "",
     ) -> dict[str, Any]:
         root_text = (await self.kv.get("root_input") or self.config.root_path or "anime").strip("/")
         folder = f"{MOUNT_PATH}/{root_text}/{series}"
@@ -1115,6 +1150,9 @@ class Engine:
         before = [r["name"].casefold() for r in await panel.fs_list(folder)]
 
         results: list[dict[str, Any]] = []
+        v_tags = rv.normalize_tags(version_filter)
+        v_effect = rv.normalize_effect(version_effect)
+        ver_key = rv.version_key(v_tags, v_effect) if (v_tags or v_effect) else ""
         for item in targets:
             info = naming.parse_release(item["title"])
             entry = {
@@ -1134,12 +1172,19 @@ class Engine:
                 "panel": active,
                 "created": time.strftime("%Y-%m-%d %H:%M:%S"),
             }
+            if ver_key:
+                entry["version_key"] = ver_key
+                entry["subtitle_tags"] = v_tags
+                entry["subtitle_effect"] = v_effect
             if item.get("refill"):
                 entry.update({k: item[k] for k in ("refill", "restore_key", "bgm", "refill_episodes")})
 
             def claim():
+                claim_key = entry.get("restore_key") or entry["key"]
+                if ver_key:
+                    claim_key = f"{claim_key}|v:{ver_key}"
                 return self.jobs.claim_transfer(
-                    series=series, season=entry["season"], key=entry.get("restore_key") or entry["key"],
+                    series=series, season=entry["season"], key=claim_key,
                     entry=entry, allow_retry=allow_retry or bool(item.get("refill")), priority=priority,
                 )
 
@@ -1631,6 +1676,8 @@ class Engine:
         bgm: int | None = None,
         auto: bool = False,
         from_bgm: int | None = None,
+        subtitle_tags: list[str] | None = None,
+        subtitle_effect: str | None = None,
     ) -> dict[str, Any]:
         """订阅 = 立刻把最新 N 集转存到 115，并登记为持续追新（全程只用 115 离线下载，不经过本地下载器）。
         已完结的番（bgm 不在放送日历）只做一次性转存并标记 ended，之后不再自动检查。
@@ -1646,7 +1693,12 @@ class Engine:
             bgm_id = int(bgm) if bgm else None
         except (TypeError, ValueError):
             bgm_id = None
-        sid = hashlib.sha1(f"{rss_url}|{series}|{resolution or ''}".encode()).hexdigest()[:12]
+        sub_tags_new = rv.normalize_tags(subtitle_tags) if subtitle_tags is not None else []
+        sub_eff_new = rv.normalize_effect(subtitle_effect) if subtitle_effect is not None else ""
+        ver_key = rv.version_key(sub_tags_new, sub_eff_new)
+        sid = hashlib.sha1(
+            f"{rss_url}|{series}|{group or ''}|{resolution or ''}|{ver_key}".encode()
+        ).hexdigest()[:12]
         async with self._subs_lock:
             subs = await self.kv.get("subscriptions") or []
             rec = next(
@@ -1655,7 +1707,9 @@ class Engine:
                     for s in subs
                     if s.get("rss_url") == rss_url
                     and s.get("series") == series
+                    and (s.get("group") or "") == (group or "")
                     and (s.get("resolution") or "") == (resolution or "")
+                    and rv.version_key(s.get("subtitle_tags") or [], s.get("subtitle_effect") or "") == ver_key
                 ),
                 None,
             )
@@ -1675,6 +1729,8 @@ class Engine:
                     "poster": poster or None,
                     "group": group or None,
                     "resolution": resolution or None,
+                    "subtitle_tags": sub_tags_new,
+                    "subtitle_effect": sub_eff_new,
                     "bgm": bgm_id,
                     "ended": False,
                     "auto": bool(auto),
@@ -1696,6 +1752,10 @@ class Engine:
                     rec["group"] = group
                 if resolution:
                     rec["resolution"] = resolution
+                if subtitle_tags is not None:
+                    rec["subtitle_tags"] = rv.normalize_tags(subtitle_tags)
+                if subtitle_effect is not None:
+                    rec["subtitle_effect"] = rv.normalize_effect(subtitle_effect)
                 if bgm_id and not rec.get("bgm"):
                     rec["bgm"] = bgm_id
                 if auto:
@@ -1711,6 +1771,8 @@ class Engine:
             send_limit = rec["limit"]
             rec_group = rec.get("group")
             rec_resolution = rec.get("resolution")
+            rec_subtitle_tags = rv.normalize_tags(rec.get("subtitle_tags"))
+            rec_subtitle_effect = rv.normalize_effect(rec.get("subtitle_effect"))
             await self.kv.set("subscriptions", subs)
             snap = dict(rec)
 
@@ -1723,6 +1785,8 @@ class Engine:
                 resolution=rec_resolution,
                 group=rec_group,
                 subscription_id=sid,
+                subtitle_tags=rec_subtitle_tags,
+                subtitle_effect=rec_subtitle_effect,
             )
         except Exception as exc:  # 已保存与提交是否成功分开返回
             transfer = {**_transfer_result(series, "", []), "failed": 1, "message": describe_light(exc)}
@@ -1861,6 +1925,8 @@ class Engine:
             "last_check": rec.get("last_check"),
             "last_submit": rec.get("last_submit"),
             "last_error": rec.get("last_error"),
+            "subtitle_tags": rv.normalize_tags(rec.get("subtitle_tags")),
+            "subtitle_effect": rv.normalize_effect(rec.get("subtitle_effect")),
         }
 
     async def update_subscription(
@@ -1870,6 +1936,10 @@ class Engine:
         limit: int | None = None,
         season: int | None = None,
         enabled: bool | None = None,
+        group: str | None = None,
+        resolution: str | None = None,
+        subtitle_tags: list[str] | None = None,
+        subtitle_effect: str | None = None,
     ) -> dict[str, Any]:
         async with self._subs_lock:
             subs = await self.kv.get("subscriptions") or []
@@ -1882,8 +1952,30 @@ class Engine:
                 hit["season"] = max(0, int(season))
             if enabled is not None:
                 hit["enabled"] = bool(enabled)
+            filter_changed = False
+            if group is not None:
+                new_group = str(group).strip() or None
+                filter_changed |= (hit.get("group") or None) != new_group
+                hit["group"] = new_group
+            if resolution is not None:
+                new_res = str(resolution).strip() or None
+                filter_changed |= (hit.get("resolution") or None) != new_res
+                hit["resolution"] = new_res
+            if subtitle_tags is not None:
+                tags = rv.normalize_tags(subtitle_tags)
+                filter_changed |= rv.normalize_tags(hit.get("subtitle_tags")) != tags
+                hit["subtitle_tags"] = tags
+            if subtitle_effect is not None:
+                eff = rv.normalize_effect(subtitle_effect)
+                filter_changed |= rv.normalize_effect(hit.get("subtitle_effect")) != eff
+                hit["subtitle_effect"] = eff
+            if filter_changed:
+                hit["initial_skipped"] = None
             await self.kv.set("subscriptions", subs)
-            return {"ok": True, "subscription": hit}
+            out = dict(hit)
+            out["subtitle_tags"] = rv.normalize_tags(out.get("subtitle_tags"))
+            out["subtitle_effect"] = rv.normalize_effect(out.get("subtitle_effect"))
+            return {"ok": True, "subscription": out}
 
     async def check_subscription(self, sid: str | None = None) -> dict[str, Any]:
         """立刻检查一次订阅；sid 为空则检查所有启用的订阅。
@@ -1910,14 +2002,18 @@ class Engine:
                 for row in items:
                     if not row.get("resolution"):
                         row["resolution"] = naming.parse_release(row.get("title") or "").resolution
+                    row["subtitle_tags"] = rv.tags_from_item(row)
                 limit = max(1, min(int(rec.get("limit") or self.config.transfer_limit), 30))
                 fresh = await self._subscription_candidates(
                     items, series=rec["series"], season=rec.get("season"), group=rec.get("group"),
                     resolution=rec.get("resolution"), sid=rec["id"], limit=limit,
+                    subtitle_tags=rec.get("subtitle_tags"), subtitle_effect=rec.get("subtitle_effect") or "",
                 )
                 if fresh:
                     res = await self._submit_targets(
                         fresh[:limit], series=rec["series"], season=rec.get("season"), priority=10,
+                        version_filter=rv.normalize_tags(rec.get("subtitle_tags")) if (rv.normalize_tags(rec.get("subtitle_tags")) or rv.normalize_effect(rec.get("subtitle_effect"))) else None,
+                        version_effect=rv.normalize_effect(rec.get("subtitle_effect")),
                     )
                     item["submitted"] = _submitted_count(res)
                     for field in ("uncertain", "failed", "duplicates"):
@@ -2048,6 +2144,8 @@ class Engine:
                         bgm=tid,
                         auto=True,
                         from_bgm=bgm,
+                        subtitle_tags=rv.normalize_tags(rec.get("subtitle_tags")),
+                        subtitle_effect=rv.normalize_effect(rec.get("subtitle_effect")),
                     )
                 except Exception as exc:  # noqa: BLE001
                     self.log.warning("自动追新续季失败 %s: %s", tid, exc)
@@ -2469,13 +2567,21 @@ class Engine:
                     "message": "没有启用的订阅规则，已跳过自动追番；请到「订阅规则」页配置并启用规则"}
         group = str(sug.get("group") or "")
         resolution = str(sug.get("resolution") or "")
+        sug_tags = rv.normalize_tags(sug.get("subtitle_tags"))
+        sug_effect = rv.normalize_effect(sug.get("subtitle_effect"))
         rel = await self.releases(bgm)
         items = rel.get("items") or []
         pick = None
         for it in items:
-            if str(it.get("group") or "") == group and (not resolution or str(it.get("resolution") or "") == resolution):
+            if (str(it.get("group") or "") == group
+                    and (not resolution or str(it.get("resolution") or "") == resolution)
+                    and rv.item_matches(it, subtitle_tags=sug_tags, subtitle_effect=sug_effect)):
                 pick = it
                 break
+        if pick is None and sug_tags:
+            # 规则带字幕版本时不允许回退到「无版本过滤」，避免自动订阅混入其它版本。
+            return {"ok": False, "action": "no_version",
+                    "message": f"当前没有匹配的字幕版本（{rv.label(sug_tags, sug_effect)}），已跳过自动订阅"}
         if pick is None:
             for it in items:
                 if str(it.get("group") or "") == group:
@@ -2516,6 +2622,8 @@ class Engine:
                 resolution=resolution or None,
                 bgm=bgm,
                 auto=True,
+                subtitle_tags=sug_tags,
+                subtitle_effect=sug_effect,
             )
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "action": "failed", "message": describe_light(exc)}
@@ -2529,7 +2637,9 @@ class Engine:
                         s["auto_by"] = "bangumi"
                 await self.kv.set("subscriptions", subs)
         await self.push_scope(bgm)
-        rule_desc = f"{group or '任意字幕组'} / {resolution or '任意分辨率'}"
+        rule_desc = f"{group or '任意字幕组'} / {resolution or '任意分辨率'}" + (
+            f" / {rv.label(sug_tags, sug_effect)}" if (sug_tags or sug_effect) else ""
+        )
         if res.get("ok"):
             base_msg = (f"已按规则首选（{rule_desc}）创建搜索订阅，暂无匹配片源，开播后自动转存"
                         if fallback else f"已按规则订阅（{rule_desc}）")
@@ -2784,10 +2894,17 @@ class Engine:
             for rule in rules:
                 if rule.get("airing_only") and not air_wd:
                     continue
-                hit = self._pick_from_rule(items, rule)
-                if not hit:
+                hit_item = RuleService.pick_item_from_rule(items, rule)
+                if not hit_item:
                     continue
-                group, res = hit
+                group = str(hit_item.get("group") or "")
+                res = str(hit_item.get("resolution") or "")
+                rule_tags = rv.normalize_tags(rule.get("subtitle_tags"))
+                rule_effect = rv.normalize_effect(rule.get("subtitle_effect"))
+                if not rule_tags and (rule.get("subtitles") or rule_effect):
+                    lang = rv.default_language_tag(hit_item)
+                    if lang:
+                        rule_tags = [lang]
                 out.update({
                     "rule": {"id": rule.get("id"), "name": rule.get("name")},
                     "group": group or None,
@@ -2796,8 +2913,8 @@ class Engine:
                     "recent_n": rule.get("recent_n") or 1,
                     "auto_subscribe": bool(rule.get("auto_subscribe")),
                     "subtitles": rule.get("subtitles") or [],
-                    "subtitle_tags": rule.get("subtitle_tags") or [],
-                    "subtitle_effect": rule.get("subtitle_effect") or "",
+                    "subtitle_tags": rule_tags,
+                    "subtitle_effect": rule_effect,
                     "include": rule.get("include") or [],
                     "exclude": rule.get("exclude") or [],
                 })
@@ -2814,8 +2931,8 @@ class Engine:
             "recent_n": rule.get("recent_n") or 1,
             "auto_subscribe": bool(rule.get("auto_subscribe")),
             "subtitles": rule.get("subtitles") or [],
-            "subtitle_tags": rule.get("subtitle_tags") or [],
-            "subtitle_effect": rule.get("subtitle_effect") or "",
+            "subtitle_tags": rv.normalize_tags(rule.get("subtitle_tags")),
+            "subtitle_effect": rv.normalize_effect(rule.get("subtitle_effect")),
             "include": rule.get("include") or [],
             "exclude": rule.get("exclude") or [],
             "fallback": True,
@@ -3653,303 +3770,7 @@ class Engine:
             await self.kv.set("history", trimmed_history)
 
     async def organize(self, entry: dict[str, Any], alist: PanClient) -> list[str]:
-        """任务完成后在 115 上把新增文件改成规范名（直接改名，不复制、不覆盖）。"""
-        folder = entry["folder"]
-        renamed: list[str] = []
-        if not self.config.auto_rename:
-            return renamed
-        if "before_names" not in entry:
-            raise ServiceError("缺少提交前的文件清单，已保留原文件，请手动核对")
-        before = {str(x).casefold() for x in (entry.get("before_names") or [])}
-        entry_info = naming.parse_release(entry.get("title") or "")
-        season = entry.get("season") or entry_info.season or 1
-        expected = set(entry.get("refill_episodes") or self._ep_spans(entry["title"], season)[1])
-        raw_group = entry_info.group or ""
-        entry_group = _norm_name(raw_group)
-        titles = {_norm_name(v) for v in (entry["series"], entry_info.title_hint) if v}
-        # 发布标题里的多语言标题（如 “海盗战记 / Vinland Saga”）拆开纳入标题匹配。
-        for part in re.split(r"[/／|｜]", entry.get("title") or ""):
-            hint = naming.parse_release(part.strip()).title_hint
-            if hint:
-                titles.add(_norm_name(hint))
-        titles = {t for t in titles if t}
-
-        def group_parts(value: str) -> set[str]:
-            return {p for p in (_norm_name(x) for x in re.split(r"[&/+＋、,，×|｜\s]+", value or "")) if len(p) >= 4}
-
-        def groups_compatible(a: str, b: str) -> bool:
-            na, nb = _norm_name(a), _norm_name(b)
-            if not na or not nb:
-                return False
-            if (na == nb or nb in GROUP_ALIASES.get(na, set())
-                    or na in GROUP_ALIASES.get(nb, set())):
-                return True
-            # 联合字幕组（如 “豌豆字幕组&LoliHouse” / “BeanSub&LoliHouse”）共享一个有效组名。
-            return bool(group_parts(a) & group_parts(b))
-
-        def title_matches(hint: str) -> bool:
-            c = _norm_name(hint)
-            if not c:
-                return False
-            for t in titles:
-                if c == t or (len(c) >= 4 and (c in t or t in c)):
-                    return True
-            return False
-
-        def owned(name: str, *, subtitle: bool = False) -> bool:
-            clean = name.strip()
-            if not clean or "/" in clean or "\\" in clean or clean in {".", ".."}:
-                return False
-            info = naming.parse_release(clean)
-            if info.season and info.season != season:
-                return False
-            if info.resolution and entry_info.resolution and info.resolution != entry_info.resolution:
-                return False
-            if not subtitle and info.stem == entry_info.stem:
-                return True
-            eps = self._ep_spans(clean, season)[1]
-            same_group = groups_compatible(raw_group, info.group)
-            same_title = title_matches(info.title_hint)
-            if same_group and (same_title or (eps and eps <= expected)):
-                if subtitle and not eps:
-                    return True  # 仅允许下面的唯一视频匹配
-                return True
-            if same_title and not info.group and eps and eps <= expected:
-                return True
-            return False
-
-        def archive_label(name: str) -> str | None:
-            low = name.lower()
-            if not any(low.endswith(ext) for ext in (".zip", ".rar", ".7z", ".tar", ".gz")):
-                return None
-            probe = re.sub(r"^\s*[\[【][^\]】]*[\]】]", "", name)
-            if re.search(r"(?i)subtitle|(?<![a-z])subs?(?![a-z])|字幕", probe):
-                return "Subtitles"
-            if re.search(r"(?i)font|字体|字體", probe):
-                return "Fonts"
-            return None
-
-        def safe_dir(name: str) -> bool:
-            return bool(name) and "/" not in name and "\\" not in name and name not in {".", ".."}
-
-        list_cache: dict[str, list[dict[str, Any]]] = {folder: await alist.fs_list(folder)}
-
-        async def list_cached(path: str) -> list[dict[str, Any]]:
-            if path not in list_cache:
-                list_cache[path] = await alist.fs_list(path)
-            return list_cache[path]
-
-        async def videos_below(rows: list[dict[str, Any]], base: str, depth: int = 1) -> list[Any]:
-            infos = [naming.parse_release(r["name"]) for r in rows
-                     if not r.get("is_dir") and naming.is_video(r["name"])]
-            if depth > 0:
-                for r in rows:
-                    if r.get("is_dir") and safe_dir(r["name"]):
-                        sub = await list_cached(f"{base}/{r['name']}")
-                        infos.extend(await videos_below(sub, f"{base}/{r['name']}", depth - 1))
-            return infos
-
-        async def collection_dir_owned(name: str, rows: list[dict[str, Any]], path: str) -> bool:
-            """新增外层目录名不标准时，按目录内视频的组/集号/标题与本任务交叉确认归属。"""
-            if not expected:
-                return False
-            info = naming.parse_release(name)
-            if not (groups_compatible(raw_group, info.group) or title_matches(info.title_hint)
-                    or title_matches(name)):
-                return False
-            vinfos = await videos_below(rows, path, 1)
-            if not vinfos:
-                return False
-            eps = [i.episode for i in vinfos]
-            if any(ep is None for ep in eps):
-                return False
-            vset = set(eps)
-            if not vset or not vset <= expected:
-                return False
-            if not entry_info.is_batch and len(vset) > 1:
-                return False
-            resolutions = {i.resolution for i in vinfos if i.resolution}
-            if entry_info.resolution and resolutions and entry_info.resolution not in resolutions:
-                return False
-            return True
-
-        # 只处理提交时不存在的路径。外层新增目录先按名称/别名识别；名称不标准时
-        # 再校验内容（本任务集号范围 + 字幕组/标题），避免触碰其他作品或旧目录。
-        directories: list[tuple[str, list[dict[str, Any]], bool]] = [(folder, list_cache[folder], False)]
-        seen_dirs = {folder}
-        root_rows = list_cache[folder]
-        for row in root_rows:
-            name = row["name"]
-            if not (row.get("is_dir") and safe_dir(name) and name.casefold() not in before):
-                continue
-            path = f"{folder}/{name}"
-            if path in seen_dirs:
-                continue
-            seen_dirs.add(path)
-            rows = await list_cached(path)
-            accepted = (owned(name) or bool(re.fullmatch(r"[0-9a-fA-F]{40}", name))
-                        or await collection_dir_owned(name, rows, path))
-            if not accepted:
-                continue
-            queue: list[tuple[str, list[dict[str, Any]], int]] = [(path, rows, 0)]
-            while queue:
-                cur_path, cur_rows, depth = queue.pop(0)
-                directories.append((cur_path, cur_rows, depth == 0))
-                if depth >= 2:
-                    continue
-                for child in cur_rows:
-                    cname = child["name"]
-                    if not (child.get("is_dir") and safe_dir(cname)):
-                        continue
-                    cpath = f"{cur_path}/{cname}"
-                    if cpath in seen_dirs:
-                        continue
-                    seen_dirs.add(cpath)
-                    queue.append((cpath, await list_cached(cpath), depth + 1))
-
-        for rel_dir, rows, in_new_dir in directories:
-            existing = {r["name"].casefold() for r in rows}
-            files = [r["name"] for r in rows if not r.get("is_dir")
-                     and (rel_dir != folder or r["name"].casefold() not in before)]
-            video_names = [f for f in files if naming.is_video(f)]
-            video_targets: list[tuple[int | None, str, str]] = []
-            video_renames: list[tuple[str, str]] = []
-            all_video_eps: set[int | None] = set()
-            for name in video_names:
-                info = naming.parse_release(name)
-                all_video_eps.add(info.episode)
-                if not owned(name):
-                    continue
-                if info.episode is None and len(video_names) > 1:
-                    continue  # 多文件合集里无法解析集号的视频保留原名，避免互相覆盖
-                target = name
-                if not (re.search(r"S\d{2}E\d{2}(?:-E\d{2})?", name) and " - " in name):
-                    build_info = naming.parse_release(name)
-                    if entry_info.group:
-                        build_info.group = entry_info.group  # 统一使用任务侧已知的字幕组显示名
-                    if not build_info.subs and entry_info.subs:
-                        build_info.subs = list(entry_info.subs)
-                    if not build_info.resolution and entry_info.resolution:
-                        build_info.resolution = entry_info.resolution
-                    target = naming.build_episode_name(entry["series"], build_info, season)
-                if target != name:
-                    if target.casefold() in existing or "/" in target or "\\" in target:
-                        raise ServiceError(f"文件名冲突或无效，保留原文件：{name}")
-                    existing.add(target.casefold())
-                    video_renames.append((name, target))
-                video_targets.append((info.episode, target, info.resolution))
-
-            for old, new in video_renames:
-                await alist.fs_rename(f"{rel_dir}/{old}", new)
-                renamed.append(new)
-
-            subtitles = [f for f in files if naming.is_subtitle(f) and owned(f, subtitle=True)]
-            if subtitles and video_targets:
-
-                def match_video(sub_name: str):
-                    sinfo = naming.parse_release(sub_name)
-                    ep = sinfo.episode
-                    cands = [v for v in video_targets if v[0] == ep] if ep is not None else []
-                    if not cands and ep is None:
-                        if len(all_video_eps) == 1 and None not in all_video_eps and video_targets:
-                            cands = list(video_targets)
-                    if not cands:
-                        return None
-                    if len(cands) > 1 and sinfo.resolution:
-                        by_res = [v for v in cands if v[2] == sinfo.resolution]
-                        if len(by_res) == 1:
-                            return by_res[0]
-                    return cands[0] if len(cands) == 1 else None
-
-                # 按目标视频归类字幕；同一原文名（仅扩展名不同，如 idx+sub）视为一组
-                plans: dict[str, list[tuple[str, str, str]]] = {}
-                for name in subtitles:
-                    hit = match_video(name)
-                    if not hit:
-                        continue
-                    target_video = hit[1]
-                    stem = target_video.rsplit(".", 1)[0] if "." in target_video else target_video
-                    ext = "." + name.rsplit(".", 1)[1].lower()
-                    # 已经与视频同名前缀（含带语言后缀的版本）直接跳过，保证重复执行幂等
-                    if name.lower() == (stem + ext).lower() or name.startswith(stem + "."):
-                        continue
-                    logical = name[: -len(ext)].lower()
-                    plans.setdefault(stem, []).append((name, ext, logical))
-
-                for stem, sub_rows in plans.items():
-                    logicals = sorted({r[2] for r in sub_rows})
-                    single = len(logicals) == 1
-                    tags: dict[str, str] = {}
-                    if not single:
-                        used: set[str] = set()
-                        for logical in logicals:
-                            sample = next(r[0][: -len(r[1])] for r in sub_rows if r[2] == logical)
-                            base = naming.subtitle_lang_tag(sample) or "sub"
-                            tag, n = base, 2
-                            while tag.lower() in used:
-                                tag = f"{base}-{n}"
-                                n += 1
-                            used.add(tag.lower())
-                            tags[logical] = tag
-                    for name, ext, logical in sub_rows:
-                        target = f"{stem}{ext}" if single else f"{stem}.{tags[logical]}{ext}"
-                        if target == name:
-                            continue
-                        if target.casefold() in existing:
-                            raise ServiceError(f"字幕文件名冲突，保留原文件：{name}")
-                        await alist.fs_rename(f"{rel_dir}/{name}", target)
-                        renamed.append(target)
-                        existing.add(target.casefold())
-
-            # torrent 自带外层目录：单集用视频 stem；合集用“番剧 + SxxE开始-E结束”规范名。
-            if in_new_dir and video_targets:
-                dir_name = rel_dir.rsplit("/", 1)[1]
-                if len(video_targets) == 1 and not entry_info.is_batch:
-                    dir_stem = video_targets[0][1].rsplit(".", 1)[0] if "." in video_targets[0][1] else video_targets[0][1]
-                else:
-                    eps = [v[0] for v in video_targets if v[0] is not None]
-                    first_ep, last_ep = (min(eps), max(eps)) if eps else (None, None)
-                    dir_info = naming.ReleaseInfo(
-                        raw=entry.get("title") or "",
-                        group=entry_info.group,
-                        season=season,
-                        episode=first_ep,
-                        episode_end=last_ep if last_ep and first_ep and last_ep > first_ep else None,
-                        resolution=entry_info.resolution or next((v[2] for v in video_targets if v[2]), ""),
-                        subs=list(entry_info.subs or []),
-                        ext="",
-                    )
-                    dir_stem = naming.build_episode_name(entry["series"], dir_info, season)
-
-                archive_files: list[tuple[str, str]] = []
-                for name in files:
-                    label = archive_label(name)
-                    if not label:
-                        continue
-                    ainfo = naming.parse_release(name)
-                    if not (owned(name) or groups_compatible(raw_group, ainfo.group)):
-                        continue
-                    ext = "." + name.rsplit(".", 1)[1].lower()
-                    archive_files.append((name, f"{dir_stem} - {label}{ext}"))
-
-                for old, new in archive_files:
-                    if new == old:
-                        continue
-                    if new.casefold() in existing or "/" in new or "\\" in new:
-                        raise ServiceError(f"字幕/字体压缩包冲突或无效，保留原文件：{old}")
-                    await alist.fs_rename(f"{rel_dir}/{old}", new)
-                    renamed.append(new)
-                    existing.add(new.casefold())
-
-                if dir_stem != dir_name:
-                    occupied = {r["name"].casefold() for r in await list_cached(folder)}
-                    if dir_stem.casefold() in occupied:
-                        raise ServiceError(f"目录名冲突，保留原目录：{dir_name}")
-                    await alist.fs_rename(rel_dir, dir_stem)
-                    renamed.append(dir_stem + "/")
-
-        return list(dict.fromkeys(renamed))
-
+        return await organize_entry(self, entry, alist)
     async def _flatten(self, entry: dict[str, Any], alist: PanClient,
                        sources: list[str], renamed: list[str]) -> list[str]:
         """只移动本轮已安全改名的文件，遇重名保留两份，不删除目录或重复件。"""

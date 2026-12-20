@@ -55,6 +55,63 @@ export function subtitleTokens(raw?: string | null): string[] {
   return tokensOf(raw).map((t) => t.toUpperCase())
 }
 
+export const VERSION_LANGUAGE_TAGS = ['简日', '繁日', '简繁', '简繁日', '简中', '繁中', '日文'] as const
+export const VERSION_ALL_TAGS = ['简日', '繁日', '简繁', '简繁日', '简中', '繁中', '日文', '双语', '单语', 'ASS'] as const
+
+/** 统一规范化字幕版本标签，按后端固定顺序去重。 */
+export function normalizeVersionTags(raw?: string[] | null): string[] {
+  const got = new Set((raw || []).map(x => String(x || '').trim()).filter(Boolean))
+  return VERSION_ALL_TAGS.filter(t => got.has(t))
+}
+
+/** 从片源行取字幕版本标签：优先后端 subtitle_tags，旧缓存按标题/语言代码兜底。 */
+export function releaseVersionTags(item: Pick<ReleaseItem, 'title' | 'subtitle' | 'subtitle_tags'>): string[] {
+  if (Array.isArray(item.subtitle_tags) && item.subtitle_tags.length) return normalizeVersionTags(item.subtitle_tags)
+  const t = String(item.title || '')
+  const tags: string[] = []
+  const hasSc = /(?:^|[^A-Za-z])CHS|[\[【\s]简(?:体|中|日|繁)|GB|(?<![A-Za-z])SC(?![A-Za-z])/i.test(t)
+  const hasTc = /(?:^|[^A-Za-z])CHT|BIG5|(?<![A-Za-z])TC(?![A-Za-z])|[\[【\s]繁(?:体|中|日|繁)/i.test(t)
+  const hasJp = /(?:^|[^A-Za-z])JP(?:N)?(?![A-Za-z])|简日|繁日|简繁日|中日|日中/i.test(t)
+  if (hasSc && hasTc && hasJp) tags.push('简繁日')
+  else if (hasSc && hasTc) tags.push('简繁')
+  else if (hasSc && hasJp) tags.push('简日')
+  else if (hasTc && hasJp) tags.push('繁日')
+  else if (hasSc) tags.push('简中')
+  else if (hasTc) tags.push('繁中')
+  else if (hasJp) tags.push('日文')
+  if (!tags.length) {
+    const codes = new Set(String(item.subtitle || '').split(/[,\/|]/).map(x => x.trim().toUpperCase()).filter(Boolean))
+    if (codes.has('CHS') && codes.has('CHT') && codes.has('JP')) tags.push('简繁日')
+    else if (codes.has('CHS') && codes.has('CHT')) tags.push('简繁')
+    else if (codes.has('CHS') && codes.has('JP')) tags.push('简日')
+    else if (codes.has('CHT') && codes.has('JP')) tags.push('繁日')
+    else if (codes.has('CHS')) tags.push('简中')
+    else if (codes.has('CHT')) tags.push('繁中')
+    else if (codes.has('JP')) tags.push('日文')
+  }
+  if (/(?:^|[^A-Za-z])ASS(?![A-Za-z])|特效/.test(t)) tags.push('ASS')
+  return normalizeVersionTags(tags)
+}
+
+/** 订阅要保存的版本条件：只保存语言标签 + ASS 特效，不把双语/单语当版本互斥条件。 */
+export function releaseVersionFilter(item: Pick<ReleaseItem, 'title' | 'subtitle' | 'subtitle_tags'>): { tags: string[]; effect: string } {
+  const all = releaseVersionTags(item)
+  const tags = all.filter(t => (VERSION_LANGUAGE_TAGS as readonly string[]).includes(t))
+  return { tags, effect: all.includes('ASS') ? 'ASS' : '' }
+}
+
+export function versionFilterKey(tags?: string[] | null, effect?: string | null): string {
+  const norm = normalizeVersionTags(tags)
+  const eff = String(effect || '').toUpperCase() === 'ASS' ? 'ASS' : ''
+  if (eff && !norm.includes('ASS')) norm.push('ASS')
+  return norm.join('+')
+}
+
+export function versionFilterLabel(tags?: string[] | null, effect?: string | null): string {
+  const key = versionFilterKey(tags, effect)
+  return key ? key.split('+').join(' · ') : '全部版本'
+}
+
 export interface ParsedReleaseInfo {
   source: string
   format: string

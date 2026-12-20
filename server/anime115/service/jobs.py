@@ -179,6 +179,9 @@ class JobStore:
 
     @staticmethod
     def _overlap(entry: dict[str, Any], prior: dict[str, Any]) -> bool:
+        # 显式多版本订阅：不同版本允许并行/各自转存；同版本的防重复仍由幂等键负责。
+        if entry.get("version_key") and prior.get("version_key") and entry["version_key"] != prior["version_key"]:
+            return False
         if entry.get("key") and entry["key"] == prior.get("key"):
             return True
         if entry.get("torrent") and entry["torrent"] in (prior.get("torrent"), prior.get("url")):

@@ -6,7 +6,9 @@ import type { BgmMeta, ReleaseItem, ReleasesResponse, SuggestResponse } from '..
 import MarqueeText from './MarqueeText'
 import StateBlock from './StateBlock'
 import Icon from './Icon'
-import { parseReleaseInfo, releaseSpan, subtitleLabel, subtitleTokens } from '../releaseUtils'
+import {
+  parseReleaseInfo, releaseSpan, releaseVersionFilter, subtitleLabel, subtitleTokens, versionFilterKey, versionFilterLabel,
+} from '../releaseUtils'
 
 function fmtSize(n?: number) {
   if (!n) return '—'
@@ -206,13 +208,14 @@ export default function ReleaseSheet({
   const preferredPoster = meta?.preferred_poster || ''
   const backdrop = meta.preferred_backdrop
 
-  const keyOf = (g?: string | null, r?: string | null) => `${(g || '').trim().toLowerCase()}|${(r || '').trim().toLowerCase()}`
+  const keyOf = (g?: string | null, r?: string | null, tags?: string[] | null, effect?: string | null) =>
+    `${(g || '').trim().toLowerCase()}|${(r || '').trim().toLowerCase()}|${versionFilterKey(tags, effect)}`
   const cover = preferredPoster || undefined
   const subscribed = useMemo(() => {
     const set = new Set<string>()
     for (const s of meta?.subs || []) {
       if (s.enabled === false) continue
-      set.add(keyOf(s.group, s.resolution))
+      set.add(keyOf(s.group, s.resolution, s.subtitle_tags, s.subtitle_effect))
     }
     return set
   }, [meta])
@@ -308,7 +311,8 @@ export default function ReleaseSheet({
         {choice && (
           <ReleaseAction choice={choice} bgm={bgm} title={headTitle} poster={cover} busy={busy} setBusy={setBusy}
             onCompact={setCompact} onClose={onClose} onBack={() => setChoice(null)} onSaved={row => {
-              setDone(prev => new Set(prev).add(keyOf(row.group, row.resolution)))
+              const vf = releaseVersionFilter(row)
+              setDone(prev => new Set(prev).add(keyOf(row.group, row.resolution, vf.tags, vf.effect)))
               onSaved()
             }} />
         )}
@@ -335,7 +339,7 @@ export default function ReleaseSheet({
             </div>
             {suggest?.rule && <p className="mt-1 text-xs text-brand-300">规则 · {suggest.rule.name}</p>}
             <p className="mt-4 hidden text-xs leading-5 text-fg-3 md:block">
-              选择单条可直接转存。想查看这一季缺少哪些集，打开「补齐预览」核对网盘。
+              选择单条可直接转存，或按该条的字幕版本单独订阅；订阅后只追同版本新集。
             </p>
           </div>
           <div className="min-w-0 px-4 pb-8 md:overflow-y-auto md:px-5 md:pt-4">
@@ -354,16 +358,19 @@ export default function ReleaseSheet({
 
             <div className="flex flex-col gap-1.5">
               {shown.slice(0, visibleCount).map((row) => {
-                const rk = keyOf(row.group, row.resolution)
+                const vf = releaseVersionFilter(row)
+                const rk = keyOf(row.group, row.resolution, vf.tags, vf.effect)
                 const isSub = done.has(rk) || subscribed.has(rk)
-                const subText = subtitleLabel(row.subtitle)
+                const versionText = versionFilterLabel(vf.tags, vf.effect)
+                const subText = versionFilterKey(vf.tags, vf.effect) ? versionText : subtitleLabel(row.subtitle)
                 const info = parseReleaseInfo(row.title)
                 const span = releaseSpan(row)
                 const isRec =
                   !!suggest?.rule &&
                   !!suggest.group &&
                   (row.group || '').trim() === suggest.group &&
-                  (!suggest.resolution || (row.resolution || '').trim() === suggest.resolution)
+                  (!suggest.resolution || (row.resolution || '').trim() === suggest.resolution) &&
+                  (!suggest.subtitle_tags?.length || vf.tags.some(t => suggest.subtitle_tags?.includes(t)))
                 return (
                   <div
                     key={row.torrent || row.title}
@@ -385,7 +392,7 @@ export default function ReleaseSheet({
                           </span>
                         )}
                         {subText && (
-                          <span className="shrink-0 rounded bg-surface-2 px-1.5 py-0.5 text-[11px] text-fg-3">
+                          <span className="shrink-0 rounded bg-brand-500/10 px-1.5 py-0.5 text-[11px] text-brand-200" title="字幕版本">
                             {subText}
                           </span>
                         )}
@@ -422,7 +429,7 @@ export default function ReleaseSheet({
                         onClick={() => choose({ mode: 'subscribe', row, season: row.season || season, limit })}
                         className={isSub ? 'btn min-h-10 bg-state-ok/10 px-3 text-xs text-state-ok disabled:opacity-100' : 'btn-primary min-h-10 px-3 text-xs'}
                       >
-                        {isSub ? '已订阅' : '订阅此组'}
+                        {isSub ? '已订阅此版本' : '订阅此版本'}
                       </button>
                     </div>
                   </div>

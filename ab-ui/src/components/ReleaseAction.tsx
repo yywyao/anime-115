@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api } from '../api'
 import type { RefillJob, RefillRequest, ReleaseItem, TransferResponse } from '../types'
-import { releaseSpan, subtitleLabel } from '../releaseUtils'
+import { releaseSpan, releaseVersionFilter, subtitleLabel, versionFilterLabel } from '../releaseUtils'
 import { rowStatus, submissionError, subscriptionSaved, transferSummary } from '../transferFeedback'
 import RefillSelection from './RefillSelection'
 import Icon from './Icon'
@@ -177,9 +177,10 @@ export default function ReleaseAction({ choice, bgm, title, poster, onClose, onB
           })
           applyTransfer(response)
         } else {
+          const vf = releaseVersionFilter(row)
           const response = await api.subscribe115({
             title, season, rss_url: row.rss_url, limit, poster, group: row.group,
-            resolution: row.resolution, bgm,
+            resolution: row.resolution, subtitle_tags: vf.tags, subtitle_effect: vf.effect, bgm,
           })
           applySubscribe(response)
         }
@@ -217,23 +218,25 @@ export default function ReleaseAction({ choice, bgm, title, poster, onClose, onB
   const { row, season, limit } = choice
   const subscribing = choice.mode === 'subscribe'
   const span = releaseSpan(row)
+  const vf = releaseVersionFilter(row)
+  const versionText = versionFilterLabel(vf.tags, vf.effect)
   return (
     <section className="mx-auto flex min-h-0 w-full max-w-xl flex-col">
       <div className="min-h-0 overflow-y-auto overscroll-contain px-5 py-6 sm:px-7 sm:py-8">
         <Icon name={subscribing ? 'rss' : 'tasks'} className="mb-4 text-brand-300" size={32} />
-        <h3 className="text-xl font-semibold text-white">{subscribing ? '订阅此组' : '仅转存这条资源'}</h3>
+        <h3 className="text-xl font-semibold text-white">{subscribing ? '订阅此版本' : '仅转存这条资源'}</h3>
         <p className="mt-2 break-words text-sm leading-6 text-fg-2">{title} · 第 {season} 季</p>
         <div className="my-5 rounded-xl bg-surface-2 p-4">
           <p className="break-words text-sm font-medium text-white">
-            {[row.group || '全部字幕组', row.resolution || '全部分辨率', !subscribing && subtitleLabel(row.subtitle)].filter(Boolean).join(' · ')}
+            {[row.group || '全部字幕组', row.resolution || '全部分辨率', subscribing ? versionText : (versionFilterLabel(vf.tags, vf.effect) || subtitleLabel(row.subtitle))].filter(Boolean).join(' · ')}
           </p>
           {!subscribing && <p className="mt-2 break-all text-[13px] leading-6 text-fg-2">{row.title}</p>}
           <p className="mt-2 text-sm font-medium text-brand-200">
-            {subscribing ? `首次最多提交 ${limit} 条匹配资源` : [span.label, '不创建订阅'].filter(Boolean).join(' · ')}
+            {subscribing ? `将保存筛选：字幕组 · 分辨率 · ${versionText}；后续只追该版本新集，首轮最多提交 ${limit} 条匹配资源` : [span.label, '不创建订阅'].filter(Boolean).join(' · ')}
           </p>
         </div>
         <p className="text-[13px] leading-6 text-fg-2">
-          {subscribing ? '后续按订阅规则检查更新。集号和字幕语言只用于筛选当前列表，不限制订阅范围。已完结番剧可另用「补齐预览」查找缺集。'
+          {subscribing ? '后续按订阅规则检查更新。订阅会保留当前字幕组、分辨率和字幕版本，不会混入其它版本；已完结番剧可另用「补齐预览」查找缺集。'
             : span.isBatch ? '这是一条合集资源，将提交完整合集，可能包含已有集数。' : '将向 115 提交这条资源。若源文件包含多集，会一并转存。'}
         </p>
       </div>

@@ -10,6 +10,7 @@ import ConfirmDialog from '../components/ConfirmDialog'
 import HelpTip from '../components/HelpTip'
 import StateBlock from '../components/StateBlock'
 import Icon from '../components/Icon'
+import { VERSION_LANGUAGE_TAGS, versionFilterKey, versionFilterLabel } from '../releaseUtils'
 
 function relTime(iso?: string | null) {
   if (!iso) return '—'
@@ -36,6 +37,10 @@ export default function RssPage() {
   const [editing, setEditing] = useState<Subscription | null>(null)
   const [limit, setLimit] = useState(3)
   const [season, setSeason] = useState(1)
+  const [editGroup, setEditGroup] = useState('')
+  const [editResolution, setEditResolution] = useState('')
+  const [editVersion, setEditVersion] = useState('')
+  const [editAss, setEditAss] = useState(false)
   const [addOpen, setAddOpen] = useState(false)
   const [rssUrl, setRssUrl] = useState('')
   const [busy, setBusy] = useState('')
@@ -134,7 +139,13 @@ export default function RssPage() {
     if (!editing) return
     setBusy(editing.id)
     try {
-      await api.updateSubscription({ id: editing.id, limit, season })
+      await api.updateSubscription({
+        id: editing.id, limit, season,
+        group: editGroup.trim(),
+        resolution: editResolution.trim(),
+        subtitle_tags: editVersion ? [editVersion] : [],
+        subtitle_effect: editAss ? 'ASS' : '',
+      })
       setEditing(null)
       load(true)
     } catch (e: any) {
@@ -268,9 +279,14 @@ export default function RssPage() {
               )}
               <button
                 onClick={() => {
+                  const tags = s.subtitle_tags || []
                   setEditing(s)
                   setLimit(s.limit ?? 3)
                   setSeason(s.season ?? 1)
+                  setEditGroup(s.group || '')
+                  setEditResolution(s.resolution || '')
+                  setEditVersion(tags.find(t => (VERSION_LANGUAGE_TAGS as readonly string[]).includes(t)) || '')
+                  setEditAss(s.subtitle_effect === 'ASS' || tags.includes('ASS'))
                 }}
                 className="row-action"
               >
@@ -314,9 +330,15 @@ export default function RssPage() {
                     <span className={`shrink-0 text-[11px] ${tone}`}>{label}</span>
                     {s.auto && <span className="chip rounded bg-surface-3 px-1.5 py-0.5 text-[10px]">自动追新</span>}
                   </div>
-                  <div className="mt-1 truncate text-[11.5px] text-fg-3">
-                    {[s.group, s.resolution, `S${s.season || 1}`, `已提交 ${s.total ?? 0} 条`].filter(Boolean).join(' · ')}
-                  </div>
+                  {(() => {
+                    const versionText = versionFilterKey(s.subtitle_tags, s.subtitle_effect)
+                      ? versionFilterLabel(s.subtitle_tags, s.subtitle_effect) : ''
+                    return (
+                      <div className="mt-1 truncate text-[11.5px] text-fg-3">
+                        {[s.group, s.resolution, versionText, `S${s.season || 1}`, `已提交 ${s.total ?? 0} 条`].filter(Boolean).join(' · ')}
+                      </div>
+                    )
+                  })()}
                   <div className="mt-1 text-[11px] text-fg-4">
                     更新 {relTime(s.last_check)} · 提交 {relTime(s.last_submit)}
                   </div>
@@ -402,6 +424,27 @@ export default function RssPage() {
               onChange={(e) => setSeason(Math.max(0, Number(e.target.value) || 1))}
             />
           </div>
+          <div>
+            <label className="label" htmlFor="rss-edit-group">字幕组筛选</label>
+            <input id="rss-edit-group" className="input" value={editGroup} placeholder="留空 = 全部字幕组"
+              onChange={(e) => setEditGroup(e.target.value)} />
+          </div>
+          <div>
+            <label className="label" htmlFor="rss-edit-res">分辨率筛选</label>
+            <input id="rss-edit-res" className="input" value={editResolution} placeholder="留空 = 全部分辨率"
+              onChange={(e) => setEditResolution(e.target.value)} />
+          </div>
+          <div>
+            <label className="label" htmlFor="rss-edit-version">字幕版本</label>
+            <select id="rss-edit-version" className="input" value={editVersion} onChange={(e) => setEditVersion(e.target.value)}>
+              <option value="">全部版本</option>
+              {VERSION_LANGUAGE_TAGS.map(v => <option key={v} value={v}>{v}</option>)}
+            </select>
+          </div>
+          <label className="flex items-center gap-2 self-end pb-2 text-xs text-fg-2">
+            <input type="checkbox" checked={editAss} onChange={(e) => setEditAss(e.target.checked)} />
+            仅字幕效果 ASS
+          </label>
         </div>
       </Modal>
 

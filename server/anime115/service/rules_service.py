@@ -194,7 +194,7 @@ class RuleService:
 
     # ------------------------------------------------------------------ 候选挑选
     @staticmethod
-    def pick_from_rule(items: list[dict[str, Any]], rule: dict[str, Any]) -> tuple[str, str] | None:
+    def pick_item_from_rule(items: list[dict[str, Any]], rule: dict[str, Any]) -> dict[str, Any] | None:
         groups = [str(g).strip() for g in (rule.get("groups") or []) if str(g).strip()]
         resolutions = [str(r).strip() for r in (rule.get("resolutions") or []) if str(r).strip()]
         subs = [str(x).upper() for x in (rule.get("subtitles") or []) if str(x).strip()]
@@ -235,16 +235,6 @@ class RuleService:
                     return False
             return True
 
-        def pick_res(rows: list[dict[str, Any]]) -> str:
-            have = [str(x.get("resolution") or "") for x in rows if x.get("resolution")]
-            have_low = {h.lower(): h for h in have}
-            for want in resolutions:
-                if want.lower() in have_low:
-                    return have_low[want.lower()]
-            if resolutions:
-                return resolutions[0]
-            return have[0] if have else ""
-
         pool = [it for it in items if ok(it)]
         if not pool:
             return None
@@ -253,7 +243,18 @@ class RuleService:
                 gn = g.lower()
                 gs = [it for it in pool if str(it.get("group") or "").strip().lower() == gn]
                 if gs:
-                    return str(gs[0].get("group") or g), pick_res(gs)
+                    return gs[0]
             return None
-        top = sorted(pool, key=lambda x: (str(x.get("pub") or ""), int(x.get("episode") or 0)), reverse=True)[0]
-        return str(top.get("group") or ""), pick_res(pool)
+        return sorted(pool, key=lambda x: (str(x.get("pub") or ""), int(x.get("episode") or 0)), reverse=True)[0]
+
+    @staticmethod
+    def pick_from_rule(items: list[dict[str, Any]], rule: dict[str, Any]) -> tuple[str, str] | None:
+        hit = RuleService.pick_item_from_rule(items, rule)
+        if hit is None:
+            return None
+        groups = [str(g).strip() for g in (rule.get("groups") or []) if str(g).strip()]
+        resolutions = [str(r).strip() for r in (rule.get("resolutions") or []) if str(r).strip()]
+        pick_res = str(hit.get("resolution") or "")
+        if not pick_res and resolutions:
+            pick_res = resolutions[0]
+        return str(hit.get("group") or (groups[0] if groups else "")), pick_res

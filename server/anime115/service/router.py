@@ -55,6 +55,8 @@ class SubscribeBody(BaseModel):
     poster: str | None = None
     group: str | None = None
     resolution: str | None = None
+    subtitle_tags: list[str] | None = Field(default=None, max_length=8)
+    subtitle_effect: str | None = None
     bgm: int | None = None
 
 
@@ -87,6 +89,10 @@ class SubscriptionUpdateBody(BaseModel):
     limit: int | None = None
     season: int | None = None
     enabled: bool | None = None
+    group: str | None = None
+    resolution: str | None = None
+    subtitle_tags: list[str] | None = Field(default=None, max_length=8)
+    subtitle_effect: str | None = None
 
 
 class SubscriptionCheckBody(BaseModel):
@@ -366,6 +372,8 @@ def build_router(engine) -> APIRouter:
                 group=body.group,
                 resolution=body.resolution,
                 bgm=body.bgm,
+                subtitle_tags=body.subtitle_tags,
+                subtitle_effect=body.subtitle_effect,
             )
         except ServiceError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -406,6 +414,10 @@ def build_router(engine) -> APIRouter:
                 limit=body.limit,
                 season=body.season,
                 enabled=body.enabled,
+                group=body.group,
+                resolution=body.resolution,
+                subtitle_tags=body.subtitle_tags,
+                subtitle_effect=body.subtitle_effect,
             )
         except ServiceError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -105,6 +105,8 @@ export const tasksApi = {
     poster?: string
     group?: string
     resolution?: string
+    subtitle_tags?: string[]
+    subtitle_effect?: string
     bgm?: number
   }): Promise<RefillJob> {
     return request(`${APP}/subscribe/async`, {

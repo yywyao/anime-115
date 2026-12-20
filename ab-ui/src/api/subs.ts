@@ -37,6 +37,10 @@ export const subsApi = {
     limit?: number
     season?: number
     enabled?: boolean
+    group?: string | null
+    resolution?: string | null
+    subtitle_tags?: string[]
+    subtitle_effect?: string
   }) {
     return request(`${APP}/subscriptions/update`, {
       method: 'POST',

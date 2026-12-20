@@ -542,6 +542,7 @@ class RefillService:
                     rss_url=p.get("rss_url", ""), title=p.get("title", ""),
                     season=p.get("season"), limit=p.get("limit"), poster=p.get("poster"),
                     group=p.get("group"), resolution=p.get("resolution"), bgm=p.get("bgm"),
+                    subtitle_tags=p.get("subtitle_tags"), subtitle_effect=p.get("subtitle_effect"),
                 )
             elif kind == "transfer":
                 p = dict(job["payload"])
