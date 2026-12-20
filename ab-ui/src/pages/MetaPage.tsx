@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { api, artSrc, posterSrc } from '../api'
+import { waitForJob } from '../api/tasks'
 import { useToast } from '../App'
 import { useTint } from '../useTint'
 import type { BgmCharacter, BgmMeta, BgmRelation, MetaSub, ReleasesResponse } from '../types'
@@ -402,8 +403,9 @@ export default function MetaPage() {
   async function checkSub(s: MetaSub) {
     setSubsBusy(s.id)
     try {
-      const r = await api.checkSubscriptions(s.id)
-      toast.push(...checkSummary(r))
+      const r = await waitForJob(await api.checkSubscriptions(s.id))
+      if (r.state !== 'done') throw new Error(r.error || '检查失败')
+      toast.push(...checkSummary(r.result))
       await reloadMeta()
     } catch (e: any) {
       toast.push(e?.message || '检查失败', 'err')

@@ -49,6 +49,19 @@ _lev = textmatch.levenshtein
 _fuzzy_score = textmatch.fuzzy_score
 _search_norm = textmatch.search_norm
 _norm_name = textmatch.norm_name
+# 同一字幕组在不同站点常用中英文别名；整理仅在这些已知别名间放宽匹配，避免误改其他字幕组。
+GROUP_ALIASES = {
+    "雪飘工作室": {"flsnow"},
+    "喵萌奶茶屋": {"nekomoekissaten", "nekomoe"},
+    "樱都字幕组": {"sakurato"},
+    "千夏字幕组": {"airota"},
+    "北宇治字幕组": {"kitaujisub"},
+    "星空字幕组": {"xksub"},
+    "悠哈璃羽字幕社": {"uhawings"},
+    "幻樱字幕组": {"hysub"},
+    "天使动漫论坛": {"tsdm"},
+    "字幕组": set(),
+}
 _is_jp_anime = textmatch.is_jp_anime
 _str_tags = textmatch.str_tags
 _looks_non_jp = textmatch.looks_non_jp
@@ -1354,9 +1367,11 @@ class Engine:
             cfg = notify_mod.load_config(await self.kv.get("notify_cfg") or {})
             if not cfg.get("configured"):
                 return
+            now = int(time.time())
+            if not notify_mod.allow_event(cfg, event, now):
+                return
             key = event + "|" + "|".join(str(fields.get(k) or "") for k in ("series", "episode", "title"))
             sent = await self.kv.get("notify_sent") or []
-            now = int(time.time())
             if notify_mod.is_sent(sent, key, now):
                 return
             text = notify_mod.render(event, **fields)
@@ -1432,11 +1447,46 @@ class Engine:
 
         self._size_task = asyncio.create_task(run())
 
-    async def tasks(self) -> dict[str, Any]:
-        """转存任务聚合：任务行 + 按番分组 + 各状态计数。"""
+    def _tasks_page(self, data: dict[str, Any], *, limit: int, offset: int, state: str) -> dict[str, Any]:
+        key = (state or "").strip().lower()
+        def keep(e: dict[str, Any]) -> bool:
+            if key in ("", "all"):
+                return True
+            if key == "pending":
+                return e.get("kind") == "pending"
+            if key == "done":
+                return e.get("state") == "done"
+            if key == "failed":
+                return e.get("state") in ("failed", "rename_failed", "canceled")
+            if key == "uncertain":
+                return e.get("state") in ("uncertain", "unknown")
+            if key == "paused":
+                return bool(e.get("paused_other"))
+            return str(e.get("state") or "") == key
+        items = [e for e in data["items"] if keep(e)]
+        size = max(1, min(int(limit or 300), 500))
+        start = max(0, int(offset or 0))
+        out = dict(data)
+        out["items"] = items[start:start + size]
+        out["total"] = len(items)
+        out["limit"] = size
+        out["offset"] = start
+        return out
+
+    async def tasks(self, *, limit: int = 300, offset: int = 0, state: str = "") -> dict[str, Any]:
+        """转存任务聚合：任务行 + 按番分组 + 各状态计数；支持分页与状态筛选。"""
         pending = list(await self.kv.get("pending") or [])
         history = list(await self.kv.get("history") or [])
         active = await self.active_name()
+        signature = hashlib.sha1(
+            (json.dumps(pending, sort_keys=True, ensure_ascii=False)
+             + "|" + json.dumps(history, sort_keys=True, ensure_ascii=False)
+             + "|" + str(active)).encode("utf-8")
+        ).hexdigest()
+        cache = getattr(self, "_tasks_cache", None)
+        if cache and cache[0] == signature:
+            data = cache[1]
+            return self._tasks_page(data, limit=limit, offset=offset, state=state)
         items: list[dict[str, Any]] = []
         for kind, bucket in (("pending", pending), ("history", history)):
             for raw in bucket:
@@ -1558,13 +1608,15 @@ class Engine:
             "paused": paused,
         }
         panels = sorted({e.get("panel") for e in items if e.get("panel")})
-        return {
-            "items": items[:300],
+        data = {
+            "items": items,
             "groups": list(groups.values()),
             "counts": counts,
             "panel": active,
             "panels": panels,
         }
+        self._tasks_cache = (signature, data)
+        return self._tasks_page(data, limit=limit, offset=offset, state=state)
 
     async def subscribe(
         self,
@@ -3606,6 +3658,7 @@ class Engine:
         season = entry.get("season") or entry_info.season or 1
         expected = set(entry.get("refill_episodes") or self._ep_spans(entry["title"], season)[1])
         titles = {_norm_name(v) for v in (entry["series"], entry_info.title_hint) if v}
+        entry_group = _norm_name(entry_info.group) if entry_info.group else ""
 
         def owned(name: str, *, subtitle: bool = False) -> bool:
             if not name or "/" in name or "\\" in name or name in {".", ".."}:
@@ -3613,18 +3666,23 @@ class Engine:
             info = naming.parse_release(name)
             if info.season and info.season != season:
                 return False
-            if entry_info.group and _norm_name(entry_info.group) != _norm_name(info.group):
-                return False
             if info.resolution and entry_info.resolution and info.resolution != entry_info.resolution:
                 return False
             if not subtitle and info.stem == entry_info.stem:
                 return True
-            if _norm_name(info.title_hint) not in titles:
-                return False
             eps = self._ep_spans(name, season)[1]
-            if subtitle and not eps:
-                return True  # 仅允许下面的唯一视频匹配
-            return bool(eps and eps <= expected)
+            file_group = _norm_name(info.group) if info.group else ""
+            same_group = (not entry_group or file_group == entry_group
+                          or file_group in GROUP_ALIASES.get(entry_group, set())
+                          or entry_group in GROUP_ALIASES.get(file_group, set()))
+            same_title = _norm_name(info.title_hint) in titles
+            if same_group and (same_title or (eps and eps <= expected)):
+                if subtitle and not eps:
+                    return True  # 仅允许下面的唯一视频匹配
+                return True
+            if same_title and not file_group and eps and eps <= expected:
+                return True
+            return False
 
         # 只处理提交时不存在的路径。原作品目录内的其他季、手动上传及其子目录原样保留。
         rows = await alist.fs_list(folder)
@@ -3652,7 +3710,10 @@ class Engine:
                 if not owned(name):
                     continue
                 canonical = bool(re.search(r"S\d{2}E\d{2}(?:-E\d{2})?", name)) and " - " in name
-                target = name if canonical else naming.build_episode_name(entry["series"], info, season)
+                build_info = info
+                if entry_info.group and _norm_name(info.group) != entry_group:
+                    build_info.group = entry_info.group  # 统一使用任务侧已知的字幕组显示名
+                target = name if canonical else naming.build_episode_name(entry["series"], build_info, season)
                 if target != name:
                     if target.casefold() in existing or "/" in target or "\\" in target:
                         raise ServiceError(f"文件名冲突或无效，保留原文件：{name}")
@@ -3723,8 +3784,18 @@ class Engine:
                     renamed.append(target)
                     existing.add(target.casefold())
 
-        if len(directories) > 1:
-            renamed.extend(await self._flatten(entry, alist, [d for d, _ in directories[1:]], renamed))
+            # torrent 自带外层目录也同步改成规范名，保留目录与视频/字幕的相对关系；
+            # 这样不会留下一个原名的空目录，也不再跨目录移动文件。
+            if rel_dir != folder and video_targets:
+                dir_name = rel_dir.rsplit("/", 1)[1]
+                new_dir_name = video_targets[0][1].rsplit(".", 1)[0]
+                if new_dir_name != dir_name:
+                    occupied = {r["name"].casefold() for r in await alist.fs_list(folder)}
+                    if new_dir_name.casefold() in occupied:
+                        raise ServiceError(f"目录名冲突，保留原目录：{dir_name}")
+                    await alist.fs_rename(rel_dir, new_dir_name)
+                    renamed.append(new_dir_name + "/")
+
         return list(dict.fromkeys(renamed))
 
     async def _flatten(self, entry: dict[str, Any], alist: PanClient,

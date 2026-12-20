@@ -27,6 +27,26 @@ NOTIFY_SENT_TTL = 6 * 3600   # 同一事件去重时间窗（秒）
 NOTIFY_SENT_MAX = 200
 
 
+def _valid_events(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return list(EVENTS)
+    picked = [str(x) for x in raw if str(x) in EVENT_TITLES]
+    return picked if picked else list(EVENTS)
+
+
+def _valid_clock(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        h, m = text.split(":", 1)
+        if 0 <= int(h) <= 23 and 0 <= int(m) <= 59:
+            return f"{int(h):02d}:{int(m):02d}"
+    except (TypeError, ValueError):
+        pass
+    return ""
+
+
 def load_config(kv_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     """读取通知配置（含明文，不要直接回前端）。"""
     kv_cfg = kv_cfg if isinstance(kv_cfg, dict) else {}
@@ -40,8 +60,27 @@ def load_config(kv_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
             "token": token,
             "chat_id": chat_id,
             "template": str(kv_cfg.get("template") or ""),
+            "events": _valid_events(kv_cfg.get("events")),
+            "quiet_start": _valid_clock(kv_cfg.get("quiet_start")),
+            "quiet_end": _valid_clock(kv_cfg.get("quiet_end")),
         }
     return {"configured": False, "source": None, "enabled": False}
+
+
+def allow_event(cfg: dict[str, Any], event: str, now: float | None = None) -> bool:
+    if event not in _valid_events(cfg.get("events")):
+        return False
+    start, end = cfg.get("quiet_start") or "", cfg.get("quiet_end") or ""
+    if start and end:
+        lt = time.localtime(now if now is not None else time.time())
+        minute = lt.tm_hour * 60 + lt.tm_min
+        a = int(start[:2]) * 60 + int(start[3:])
+        b = int(end[:2]) * 60 + int(end[3:])
+        if a < b and a <= minute < b:
+            return False
+        if a > b and (minute >= a or minute < b):
+            return False
+    return True
 
 
 def status(kv_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -53,6 +92,9 @@ def status(kv_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "enabled": bool(cfg.get("enabled")),
         "events": EVENTS,
         "event_titles": EVENT_TITLES,
+        "enabled_events": _valid_events(cfg.get("events")),
+        "quiet_start": cfg.get("quiet_start") or "",
+        "quiet_end": cfg.get("quiet_end") or "",
     }
 
 
@@ -98,7 +140,7 @@ async def send_telegram(cfg: dict[str, Any], text: str) -> tuple[bool, str]:
     }
     try:
         resp = await net.get_hub().post(
-            "notify", url, json_body=payload, follow_redirects=False, use_cache=False, timeout=8.0
+            "notify", url, json=payload, follow_redirects=False, use_cache=False, timeout=8.0
         )
         if resp.status_code == 200:
             try:

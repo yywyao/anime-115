@@ -476,10 +476,50 @@ class RefillService:
         }
         if job["state"] == "done":
             out["result"] = job.get("result")
-        elif job["state"] == "failed":
-            out["error"] = job.get("error") or "后台处理失败"
-            out["code"] = job.get("error_kind") or "internal"
+        elif job["state"] in ("failed", "canceled"):
+            out["error"] = job.get("error") or ("已取消" if job["state"] == "canceled" else "后台处理失败")
+            out["code"] = job.get("error_kind") or ("canceled" if job["state"] == "canceled" else "internal")
         return out
+
+    async def enqueue_action(self, kind: str, payload: dict[str, Any]) -> dict:
+        """把订阅检查、首次订阅、单条转存等可能较慢的操作放入同一后台队列。"""
+        self._ensure_worker()
+        self.engine.jobs.cleanup_bg(3600)
+        existing = self.engine.jobs.find_active_bg(kind, payload)
+        if existing:
+            return self.job_status(existing["id"])
+        if self.engine.jobs.active_bg_count() >= self._max_queue:
+            raise ServiceError("后台任务较多，请稍后再试")
+        job_id = self.engine.jobs.create_bg(kind, payload)
+        if self._wake is not None:
+            self._wake.set()
+        return self.job_status(job_id)
+
+    def list_jobs(self, *, state: str = "", kind: str = "", limit: int = 20, offset: int = 0) -> dict:
+        data = self.engine.jobs.list_bg(state=state, kind=kind, limit=limit, offset=offset)
+        data["ok"] = True
+        return data
+
+    async def cancel_job(self, job_id: str) -> dict:
+        job = self.engine.jobs.get_bg(job_id)
+        if not job:
+            raise ServiceError("后台任务不存在或已清理")
+        if not self.engine.jobs.cancel_bg(job_id):
+            raise ServiceError("任务已在运行或已结束，不能取消")
+        return self.job_status(job_id)
+
+    async def retry_job(self, job_id: str) -> dict:
+        job = self.engine.jobs.get_bg(job_id)
+        if not job:
+            raise ServiceError("后台任务不存在或已清理")
+        if job.get("kind") not in ("refill_preview", "subscription_check"):
+            raise ServiceError("该任务不能自动重试，请重新发起")
+        if not self.engine.jobs.reset_bg(job_id, ("refill_preview", "subscription_check")):
+            raise ServiceError("只有失败的后台核对任务可以重试")
+        self._ensure_worker()
+        if self._wake is not None:
+            self._wake.set()
+        return self.job_status(job_id)
 
     async def _run_bg(self, job: dict) -> None:
         kind = job.get("kind")
@@ -494,6 +534,22 @@ class RefillService:
                 expires_at = float(payload.pop("expires_at", 0) or 0)
                 req = RefillSubmit(**payload, token="background-claimed")
                 result = await self._run_submit_locked(req, fingerprint, expires_at)
+            elif kind == "subscription_check":
+                result = await self.engine.check_subscription(job["payload"].get("id"))
+            elif kind == "subscribe":
+                p = dict(job["payload"])
+                result = await self.engine.subscribe(
+                    rss_url=p.get("rss_url", ""), title=p.get("title", ""),
+                    season=p.get("season"), limit=p.get("limit"), poster=p.get("poster"),
+                    group=p.get("group"), resolution=p.get("resolution"), bgm=p.get("bgm"),
+                )
+            elif kind == "transfer":
+                p = dict(job["payload"])
+                result = await self.engine.submit(
+                    rss_url=p.get("rss_url"), torrent_url=p.get("torrent_url"),
+                    title=p.get("title", ""), season=p.get("season"), limit=p.get("limit"),
+                    source_title=p.get("source_title"),
+                )
             else:
                 raise ServiceError("未知后台任务类型")
             self.engine.jobs.finish_bg(job["id"], state="done", result=result)

@@ -77,6 +77,11 @@ export default function SettingsPage() {
   const [ntBusy, setNtBusy] = useState(false)
   const [ntSending, setNtSending] = useState(false)
   const [notifyPreview, setNotifyPreview] = useState('')
+  const [ntEvents, setNtEvents] = useState<string[]>([])
+  const [ntQuietStart, setNtQuietStart] = useState('')
+  const [ntQuietEnd, setNtQuietEnd] = useState('')
+  const [backupText, setBackupText] = useState('')
+  const [backupBusy, setBackupBusy] = useState(false)
   const [pwdOld, setPwdOld] = useState('')
   const [pwdNew, setPwdNew] = useState('')
   const [pwdNew2, setPwdNew2] = useState('')
@@ -101,7 +106,12 @@ export default function SettingsPage() {
         }
       })
       .catch(() => {})
-    api.notifyStatus().then(setNotify).catch(() => {})
+    api.notifyStatus().then((r) => {
+      setNotify(r)
+      setNtEvents(r.enabled_events || r.events || [])
+      setNtQuietStart(r.quiet_start || '')
+      setNtQuietEnd(r.quiet_end || '')
+    }).catch(() => {})
   }, [])
 
   async function testNotify() {
@@ -167,8 +177,16 @@ export default function SettingsPage() {
     try {
       const r = clear
         ? await api.saveNotifyConfig({ enabled: false, clear: true })
-        : await api.saveNotifyConfig({ enabled: true, token: ntToken.trim(), chat_id: ntChat.trim() })
+        : await api.saveNotifyConfig({
+            enabled: true, token: ntToken.trim(), chat_id: ntChat.trim(),
+            events: ntEvents, quiet_start: ntQuietStart, quiet_end: ntQuietEnd,
+          })
       setNotify(r)
+      if (!clear) {
+        setNtEvents(r.enabled_events || ntEvents)
+        setNtQuietStart(r.quiet_start || '')
+        setNtQuietEnd(r.quiet_end || '')
+      }
       if (clear) {
         setNtToken('')
         setNtChat('')
@@ -179,6 +197,30 @@ export default function SettingsPage() {
     } finally {
       setNtBusy(false)
     }
+  }
+
+  async function exportBackup() {
+    setBackupBusy(true)
+    try {
+      const r = await api.exportBackup()
+      setBackupText(JSON.stringify(r, null, 2))
+      toast.push('已导出业务配置（不含 Cookie 与密钥）', 'ok')
+    } catch (e: any) {
+      toast.push(e?.message || '导出失败', 'err')
+    } finally { setBackupBusy(false) }
+  }
+
+  async function importBackup(apply: boolean) {
+    setBackupBusy(true)
+    try {
+      const parsed = JSON.parse(backupText || '{}')
+      const data = parsed.data || parsed
+      const r = await api.importBackup(data, apply)
+      toast.push(apply ? `已恢复：${r.preview.keys.join('、') || '无字段'}` : `校验通过：${r.preview.rules} 条规则 / ${r.preview.subscriptions} 条订阅，确认后再次点击恢复`, 'ok')
+      if (apply) load()
+    } catch (e: any) {
+      toast.push(e?.message || '导入失败，请检查 JSON 格式', 'err')
+    } finally { setBackupBusy(false) }
   }
 
   async function saveTmdbPrefs() {
@@ -615,6 +657,34 @@ export default function SettingsPage() {
                 autoComplete="off"
               />
             </div>
+            <div>
+              <label className="label">通知事件</label>
+              <div className="flex flex-wrap gap-2">
+                {(notify?.events || []).map(ev => {
+                  const checked = ntEvents.includes(ev)
+                  return (
+                    <label key={ev} className="inline-flex items-center gap-1.5 rounded-full bg-surface-2 px-2.5 py-1 text-xs text-fg-2">
+                      <input type="checkbox" checked={checked} onChange={e => {
+                        setNtEvents(cur => e.target.checked ? Array.from(new Set([...cur, ev])) : cur.filter(x => x !== ev))
+                      }} />
+                      {notify?.event_titles?.[ev] || ev}
+                    </label>
+                  )
+                })}
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="label" htmlFor="set-nt-quiet-start">静默开始（HH:MM）</label>
+                <input id="set-nt-quiet-start" className="input !py-2 !text-[12.5px]" value={ntQuietStart}
+                  onChange={e => setNtQuietStart(e.target.value)} placeholder="23:00" />
+              </div>
+              <div>
+                <label className="label" htmlFor="set-nt-quiet-end">静默结束（HH:MM）</label>
+                <input id="set-nt-quiet-end" className="input !py-2 !text-[12.5px]" value={ntQuietEnd}
+                  onChange={e => setNtQuietEnd(e.target.value)} placeholder="07:00" />
+              </div>
+            </div>
             <div className="flex gap-2">
               <button className="btn-primary btn-sm" onClick={() => saveNotify(false)} disabled={ntBusy}>
                 保存
@@ -625,6 +695,19 @@ export default function SettingsPage() {
             </div>
           </div>
         )}
+      </section>
+
+      <section className="card mb-4" aria-label="业务配置备份恢复">
+        <h2 className="section-title mb-3">业务配置备份与恢复</h2>
+        <p className="mb-3 text-xs leading-5 text-fg-3">导出订阅、规则、任务记录等业务配置；不包含 Cookie、账号令牌或通知密钥。</p>
+        <div className="mb-2 flex flex-wrap gap-2">
+          <button className="btn-secondary btn-sm" disabled={backupBusy} onClick={exportBackup}>导出备份</button>
+          <button className="btn-secondary btn-sm" disabled={backupBusy || !backupText.trim()} onClick={() => importBackup(false)}>校验导入</button>
+          <button className="btn-primary btn-sm" disabled={backupBusy || !backupText.trim()} onClick={() => importBackup(true)}>确认恢复</button>
+        </div>
+        <label className="sr-only" htmlFor="backup-json">业务配置 JSON</label>
+        <textarea id="backup-json" rows={4} value={backupText} onChange={e => setBackupText(e.target.value)}
+          placeholder="点击“导出备份”生成，或粘贴备份 JSON 后先校验再恢复" className="input w-full font-mono text-xs" />
       </section>
 
       {/* Bangumi 绑定 / 用 Bangumi 登录 / 收藏同步 */}

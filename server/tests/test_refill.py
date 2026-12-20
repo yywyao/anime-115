@@ -385,7 +385,121 @@ async def test_background_preview_merges_inflight_requests(app, monkeypatch):
 
 
 @run_async
-async def test_background_refill_does_not_block_health(app, monkeypatch):
+async def test_background_job_center_store_cancel_and_retry(app):
+    jobs = app.engine.jobs
+    queued = jobs.create_bg("refill_preview", {"bgm": 7, "season": 2})
+    listing = jobs.list_bg(limit=10)
+    assert listing["total"] == 1 and listing["items"][0]["id"] == queued
+    assert jobs.cancel_bg(queued) is True
+    assert jobs.cancel_bg(queued) is False
+    assert jobs.get_bg(queued)["state"] == "canceled"
+
+    failed_preview = jobs.create_bg("refill_preview", {"bgm": 7, "season": 2})
+    jobs.finish_bg(failed_preview, state="failed", error="timeout", error_kind="timeout")
+    assert jobs.reset_bg(failed_preview, ("refill_preview",)) is True
+    assert jobs.get_bg(failed_preview)["state"] == "queued"
+
+    failed_submit = jobs.create_bg("refill_submit", {"bgm": 7, "season": 2, "title": "x"})
+    jobs.finish_bg(failed_submit, state="failed", error="recheck", error_kind="recheck")
+    assert jobs.reset_bg(failed_submit, ("refill_preview",)) is False
+    assert jobs.get_bg(failed_submit)["state"] == "failed"
+
+
+@run_async
+async def test_http_slow_actions_are_background_jobs(app, monkeypatch):
+    calls = []
+    async def fake_submit(**kwargs):
+        calls.append(("submit", kwargs))
+        return {"ok": True, "submitted": 1, "results": []}
+    async def fake_subscribe(**kwargs):
+        calls.append(("subscribe", kwargs))
+        return {"ok": True, "saved": True, "transfer": {"ok": True, "submitted": 1}}
+    async def fake_check(sid=None):
+        calls.append(("check", sid))
+        return {"ok": True, "checked": 1, "submitted": 0, "details": []}
+    monkeypatch.setattr(app.engine, "submit", fake_submit)
+    monkeypatch.setattr(app.engine, "subscribe", fake_subscribe)
+    monkeypatch.setattr(app.engine, "check_subscription", fake_check)
+
+    web = FastAPI()
+    web.include_router(build_router(app.engine))
+    async def wait_job(c, jid):
+        for _ in range(200):
+            data = (await c.get(f"/jobs/{jid}")).json()
+            if data["state"] in ("done", "failed", "canceled"):
+                return data
+            await asyncio.sleep(0.02)
+        raise AssertionError("后台任务超时")
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web), base_url="http://test") as c:
+        r = await c.post("/transfer", json={"title": "深空列车", "torrent_url": "https://fixture.invalid/a.torrent", "season": 2})
+        assert r.status_code == 200 and r.json()["kind"] == "transfer"
+        done = await wait_job(c, r.json()["id"])
+        assert done["state"] == "done" and done["result"]["submitted"] == 1
+        r = await c.post("/subscribe", json={"rss_url": "https://fixture.invalid/rss", "title": "深空列车"})
+        done = await wait_job(c, r.json()["id"])
+        assert done["state"] == "done" and done["result"]["saved"] is True
+        r = await c.post("/subscriptions/check", json={"id": "s1"})
+        done = await wait_job(c, r.json()["id"])
+        assert done["state"] == "done" and done["result"]["checked"] == 1
+        listing = (await c.get("/jobs?limit=10")).json()
+        assert listing["ok"] and listing["total"] >= 3
+        assert any(x["id"] == r.json()["id"] for x in listing["items"])
+    assert [x[0] for x in calls] == ["submit", "subscribe", "check"]
+
+
+@run_async
+async def test_rules_test_import_export_and_backup_endpoints(app):
+    web = FastAPI()
+    web.include_router(build_router(app.engine))
+    await app.engine.kv.set("cookie", "must-not-export")
+    await app.engine.kv.set("notify_cfg", {"token": "secret", "chat_id": "1", "enabled": True})
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web), base_url="http://test") as c:
+        saved = await c.post("/rules", json={
+            "id": "r1", "name": "雪飘 1080p", "enabled": True, "groups": ["雪飘工作室"],
+            "resolutions": ["1080p"], "subtitles": [], "exclude": ["预告"],
+        })
+        assert saved.status_code == 200
+        tested = (await c.post("/rules/test", json={"titles": [
+            "[雪飘工作室] 名侦探光之美少女！ - 46 [1080p][简繁日外挂]",
+            "[其他组] 名侦探光之美少女！ - 46 [720p]",
+        ]})).json()
+        assert tested["items"][0]["matched"]["name"] == "雪飘 1080p"
+        assert tested["items"][1]["matched"] is None
+        exported = (await c.get("/rules/export")).json()
+        assert exported["rules"][0]["id"] == "r1"
+        imported = (await c.post("/rules/import", json={"rules": [{"name": "新规则", "groups": ["ANi"]}], "replace": False})).json()
+        assert imported["imported"] == 1 and len(imported["items"]) == 2
+        backup = (await c.get("/backup/export")).json()
+        assert "cookie" not in backup["data"] and "notify_cfg" not in backup["data"]
+        preview = (await c.post("/backup/import", json={"data": backup["data"], "apply": False})).json()
+        assert preview["ok"] and not preview["applied"]
+        bad = await c.post("/backup/import", json={"data": {"cookie": "x"}, "apply": True})
+        assert bad.status_code == 400
+        applied = (await c.post("/backup/import", json={"data": backup["data"], "apply": True})).json()
+        assert applied["applied"] is True
+
+
+@run_async
+async def test_tasks_pagination_filters_and_cache(app):
+    now = "2026-12-20 10:00:00"
+    rows = [{"job_id": f"j{i}", "tid": f"t{i}", "title": f"[G] 深空列车 - {i % 24 + 1:02d}",
+             "series": "深空列车", "season": 1, "episode": i % 24 + 1,
+             "state": "done" if i % 2 else "failed", "done_at": now} for i in range(650)]
+    await app.engine.kv.set("history", rows)
+    first = await app.engine.tasks(limit=50, offset=0, state="all")
+    assert len(first["items"]) == 50 and first["total"] == 650 and first["counts"]["all"] == 650
+    second = await app.engine.tasks(limit=50, offset=50, state="all")
+    assert len(second["items"]) == 50 and second["items"][0]["job_id"] != first["items"][0]["job_id"]
+    done = await app.engine.tasks(limit=200, offset=0, state="done")
+    assert done["total"] == 325 and all(x["state"] == "done" for x in done["items"])
+    await app.engine.kv.set("history", rows[:10])
+    refreshed = await app.engine.tasks(limit=20)
+    assert refreshed["total"] == 10
+
+
+@run_async
+async def test_background_preview_does_not_block_health(app, monkeypatch):
     from anime115.service import refill as refill_mod
     original = refill_mod._build
     started, gate = asyncio.Event(), asyncio.Event()

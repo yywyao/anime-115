@@ -1,7 +1,7 @@
 import { request, API, APP } from './http'
 import type {
-  CheckResult,
   GroupRankResponse,
+  RefillJob,
   SubscriptionEpisodes,
   SubscriptionResponse,
   SuggestResponse,
@@ -52,8 +52,8 @@ export const subsApi = {
     })
   },
 
-  /** 立刻检查一次（不传 id 则检查全部启用的订阅） */
-  checkSubscriptions(id?: string): Promise<CheckResult> {
+  /** 立刻检查一次（不传 id 则检查全部启用的订阅），返回后台任务 */
+  checkSubscriptions(id?: string): Promise<RefillJob> {
     return request(`${APP}/subscriptions/check`, {
       method: 'POST',
       body: JSON.stringify(id ? { id } : {}),

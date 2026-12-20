@@ -20,7 +20,10 @@ export const notifyApi = {
     return request(`${APP}/notify/test-send`, { method: 'POST', body: '{}' })
   },
 
-  saveNotifyConfig(payload: { enabled: boolean; token?: string; chat_id?: string; clear?: boolean }): Promise<NotifyStatus> {
+  saveNotifyConfig(payload: {
+    enabled: boolean; token?: string; chat_id?: string; clear?: boolean;
+    events?: string[]; quiet_start?: string; quiet_end?: string
+  }): Promise<NotifyStatus> {
     return request(`${APP}/notify/config`, { method: 'POST', body: JSON.stringify(payload) })
   },
 }

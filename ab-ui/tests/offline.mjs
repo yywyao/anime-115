@@ -39,8 +39,10 @@ function api(path,body){
  }
  if(['subscribe','transfer'].includes(name)){
    writes.push({name,body:JSON.parse(body)})
-   if(name==='subscribe')return {ok:false,saved:true,created:true,subscription:{id:'a'},transfer:{ok:false,results:[],message:'模拟失败'}}
-   return {ok:true,submitted:1,results:[{ok:true,tid:'test1',title:'深空列车'}]}
+   const result=name==='subscribe'
+     ?{ok:false,saved:true,created:true,subscription:{id:'a'},transfer:{ok:false,results:[],message:'模拟失败'}}
+     :{ok:true,submitted:1,results:[{ok:true,tid:'test1',title:'深空列车'}]}
+   return {ok:true,id:name+'-'+(++nextJob),kind:name==='subscribe'?'subscribe':'transfer',state:'done',result}
  }
  if(name==='tasks')return {items:[],groups:[],tasks:[],counts:{},pending:[],history:[]}
  return {ok:true,items:[],counts:{},groups:[],subscriptions:[],rules:[],list:[],total:0,configured:false}

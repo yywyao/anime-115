@@ -1,12 +1,20 @@
 import { request, APP } from './http'
 import type {
+  JobsResponse,
   RefillJob,
-  RefillPreview,
   RefillRequest,
-  SubscribeResponse,
   TasksResponse,
-  TransferResponse,
 } from '../types'
+
+export async function waitForJob(job: RefillJob, signal?: AbortSignal): Promise<RefillJob> {
+  let current = job
+  while (!signal?.aborted && current.state !== 'done' && current.state !== 'failed' && current.state !== 'canceled') {
+    await new Promise(resolve => window.setTimeout(resolve, 650))
+    if (signal?.aborted) break
+    current = await tasksApi.refillJob(current.id, signal)
+  }
+  return current
+}
 
 export const tasksApi = {
   previewRefill(payload: RefillRequest, signal?: AbortSignal): Promise<RefillJob> {
@@ -25,6 +33,23 @@ export const tasksApi = {
     return request(`${APP}/refill/jobs/${encodeURIComponent(id)}`, { signal })
   },
 
+  listJobs(params: { state?: string; kind?: string; limit?: number; offset?: number } = {}): Promise<JobsResponse> {
+    const q = new URLSearchParams()
+    if (params.state) q.set('state', params.state)
+    if (params.kind) q.set('kind', params.kind)
+    if (params.limit != null) q.set('limit', String(params.limit))
+    if (params.offset != null) q.set('offset', String(params.offset))
+    return request(`${APP}/jobs?${q.toString()}`)
+  },
+
+  cancelJob(id: string): Promise<RefillJob> {
+    return request(`${APP}/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST', body: '{}' })
+  },
+
+  retryJob(id: string): Promise<RefillJob> {
+    return request(`${APP}/jobs/${encodeURIComponent(id)}/retry`, { method: 'POST', body: '{}' })
+  },
+
   transfer(payload: {
     rss_url?: string
     torrent_url?: string
@@ -32,7 +57,7 @@ export const tasksApi = {
     season?: number | null
     limit?: number
     source_title?: string
-  }): Promise<TransferResponse> {
+  }): Promise<RefillJob> {
     return request(`${APP}/transfer`, {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -81,7 +106,7 @@ export const tasksApi = {
     group?: string
     resolution?: string
     bgm?: number
-  }): Promise<SubscribeResponse> {
+  }): Promise<RefillJob> {
     return request(`${APP}/subscribe`, {
       method: 'POST',
       body: JSON.stringify(payload),

@@ -81,42 +81,47 @@ export default function ReleaseAction({ choice, bgm, title, poster, onClose, onB
   onCompact: (value: boolean) => void
 }) {
   const [result, setResult] = useState<Result | null>(null)
-  const [bgJob, setBgJob] = useState<RefillJob | null>(null)
+  const [bgJob, setBgJob] = useState<{ job: RefillJob; mode: 'refill' | 'transfer' | 'subscribe' } | null>(null)
   function showResult(value: Result | null) {
     onCompact(!!value)
     setResult(value)
   }
-  function acceptRefillJob(job: RefillJob) {
+  function finishJob(job: RefillJob, mode: 'refill' | 'transfer' | 'subscribe') {
     if (job.state === 'done') {
       setBgJob(null)
-      showResult({ transfer: job.result as TransferResponse })
-    } else if (job.state === 'failed') {
+      if (mode === 'subscribe') {
+        const saved = (job.result || {}) as any
+        const ok = subscriptionSaved(saved)
+        if (ok && choice.mode === 'subscribe') onSaved(choice.row)
+        showResult({
+          transfer: saved.transfer,
+          subscription: !ok ? '订阅未保存' : saved.ended ? '订阅已保存 · 已完结' : '订阅已保存',
+        })
+      } else {
+        showResult({ transfer: job.result as TransferResponse })
+      }
+    } else if (job.state === 'failed' || job.state === 'canceled') {
       setBgJob(null)
-      showResult({ error: job.error || '提交失败', stale: job.code === 'recheck' })
+      showResult({ error: job.error || (mode === 'refill' ? '提交失败' : '提交失败'), stale: mode === 'refill' && job.code === 'recheck' })
     } else {
-      setBgJob(job)
+      setBgJob({ job, mode })
     }
   }
   useEffect(() => {
     if (!bgJob) return
     let stopped = false
     const controller = new AbortController()
+    const { job: pendingJob, mode } = bgJob
     async function poll() {
       try {
-        let job = await api.refillJob(bgJob!.id, controller.signal)
-        while (!stopped && job.state !== 'done' && job.state !== 'failed') {
+        let job = await api.refillJob(pendingJob.id, controller.signal)
+        while (!stopped && job.state !== 'done' && job.state !== 'failed' && job.state !== 'canceled') {
           await new Promise(resolve => window.setTimeout(resolve, 650))
           if (stopped) return
-          job = await api.refillJob(bgJob!.id, controller.signal)
+          job = await api.refillJob(pendingJob.id, controller.signal)
         }
         if (stopped) return
-        if (job.state === 'done') {
-          setBgJob(null)
-          showResult({ transfer: job.result as TransferResponse })
-        } else {
-          setBgJob(null)
-          showResult({ error: job.error || '提交失败', stale: job.code === 'recheck' })
-        }
+        finishJob(job, mode)
       } catch (e: any) {
         if (!stopped && !controller.signal.aborted) {
           setBgJob(null)
@@ -137,25 +142,20 @@ export default function ReleaseAction({ choice, bgm, title, poster, onClose, onB
       if (choice.mode === 'refill') {
         if (!token || !ids?.length) return
         const job = await api.submitRefill({ ...choice.query, token, ids })
-        acceptRefillJob(job)
+        finishJob(job, 'refill')
       } else {
         const { row, season, limit } = choice
         if (choice.mode === 'transfer') {
-          const transfer = await api.transfer({
+          const job = await api.transfer({
             title, season, torrent_url: row.torrent, source_title: row.title,
           })
-          showResult({ transfer })
+          finishJob(job, 'transfer')
         } else {
-          const saved = await api.subscribe115({
+          const job = await api.subscribe115({
             title, season, rss_url: row.rss_url, limit, poster, group: row.group,
             resolution: row.resolution, bgm,
           })
-          const ok = subscriptionSaved(saved)
-          if (ok) onSaved(row)
-          showResult({
-            transfer: saved.transfer,
-            subscription: !ok ? '订阅未保存' : saved.ended ? '订阅已保存 · 已完结' : '订阅已保存',
-          })
+          finishJob(job, 'subscribe')
         }
       }
     } catch (error: any) {

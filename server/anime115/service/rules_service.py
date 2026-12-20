@@ -136,6 +136,62 @@ class RuleService:
         await self.kv.set("rules", rules)
         return {"ok": True, "items": rules}
 
+    async def test_titles(self, titles: list[str]) -> dict[str, Any]:
+        """规则干跑：用标题预览解析结果和最终命中的第一条启用规则。"""
+        rules = await self.get_rules()
+        rows = []
+        for raw in (titles or [])[:50]:
+            title = str(raw or "").strip()[:300]
+            if not title:
+                continue
+            info = naming.parse_release(title)
+            item = {
+                "title": title, "group": info.group, "resolution": info.resolution,
+                "episode": info.episode, "subtitle_tags": naming.classify_subtitles(title),
+                "subtitle": "",
+            }
+            hit = None
+            for rule in rules:
+                if not rule.get("enabled", True):
+                    continue
+                picked = self.pick_from_rule([item], rule)
+                if picked is not None:
+                    hit = {"id": rule["id"], "name": rule["name"], "picked": picked}
+                    break
+            rows.append({
+                "title": title, "group": info.group, "resolution": info.resolution,
+                "episode": info.episode, "subtitle_tags": item["subtitle_tags"],
+                "matched": hit,
+            })
+        return {"ok": True, "items": rows}
+
+    async def export_rules(self) -> dict[str, Any]:
+        return {"ok": True, "version": 1, "rules": await self.get_rules()}
+
+    async def import_rules(self, raw_rules: list[dict[str, Any]], *, replace: bool = False) -> dict[str, Any]:
+        if not isinstance(raw_rules, list) or len(raw_rules) > 100:
+            raise ServiceError("规则导入格式无效或数量超过 100 条")
+        incoming = []
+        for i, raw in enumerate(raw_rules):
+            if not isinstance(raw, dict):
+                raise ServiceError("规则导入项必须是对象")
+            rec = self.norm_rule(dict(raw), i)
+            self.validate_patterns(rec)
+            incoming.append(rec)
+        current = [] if replace else await self.get_rules()
+        by_id = {r["id"]: i for i, r in enumerate(current)}
+        for rec in incoming:
+            if rec["id"] in by_id:
+                current[by_id[rec["id"]]] = rec
+            else:
+                if any(r.get("id") == rec["id"] for r in current):
+                    rec["id"] = hashlib.sha1(f"{rec['name']}|{time.time()}|{len(current)}".encode()).hexdigest()[:10]
+                by_id[rec["id"]] = len(current)
+                current.append(rec)
+        current.sort(key=lambda r: (int(r.get("priority") or 0), r.get("name") or ""))
+        await self.kv.set("rules", current)
+        return {"ok": True, "imported": len(incoming), "items": current}
+
     # ------------------------------------------------------------------ 候选挑选
     @staticmethod
     def pick_from_rule(items: list[dict[str, Any]], rule: dict[str, Any]) -> tuple[str, str] | None:

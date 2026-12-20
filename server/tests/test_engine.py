@@ -571,6 +571,13 @@ class _FakeAlist:
 
     async def fs_rename(self, path: str, new_name: str):
         directory, name = path.rsplit("/", 1)
+        if path in self.tree:
+            self.tree[directory + "/" + new_name] = self.tree.pop(path)
+            for row in self.tree[directory]:
+                if row["name"] == name:
+                    row["name"] = new_name
+                    return
+            raise AssertionError(f"missing dir: {path}")
         for row in self.tree[directory]:
             if row["name"] == name:
                 row["name"] = new_name
@@ -708,4 +715,33 @@ def test_organize_flsnow_external_subtitles_with_real_filenames(monkeypatch, tmp
     names = sorted(x["name"] for x in alist.tree[folder])
     base = "[FLsnow] 名侦探光之美少女 - S01E45 [CHS-JP] [1080p]"
     assert names == sorted([base + ".mkv", base + ".CHS&JP.ass", base + ".CHT&JP.ass"])
+    assert asyncio.run(eng.organize(entry, alist)) == []
+
+
+def test_organize_flsnow_torrent_folder_and_bilingual_subtitles(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+    folder = "anime/名侦探光之美少女！"
+    raw_dir = "[FLsnow][Star-Detective_Precure][46][1080p]"
+    raw_path = folder + "/" + raw_dir
+    alist = _FakeAlist(folder, [raw_dir])
+    alist.tree[folder][0]["is_dir"] = True
+    alist.tree[raw_path] = [
+        {"name": "[FLsnow][Star-Detective_Precure][46][TVer_1080p].mkv", "is_dir": False},
+        {"name": "[FLsnow][Star-Detective_Precure][46][TVer_1080p].chs&jpn.ass", "is_dir": False},
+        {"name": "[FLsnow][Star-Detective_Precure][46][TVer_1080p].cht&jpn.ass", "is_dir": False},
+    ]
+    entry = {
+        "folder": folder,
+        "series": "名侦探光之美少女！",
+        "before_names": ["【fsd粉羽社】名侦探光之美少女[44][演出必须继续].mp4"],
+        "season": 1,
+        "title": "[雪飘工作室][名探侦プリキュア！/Star Detective Precure！/名侦探光之美少女！][1080p][46][简繁日外挂](检索:Q娃)",
+    }
+    renamed = asyncio.run(eng.organize(entry, alist))
+    base = "[雪飘工作室] 名侦探光之美少女！ - S01E46 [CHS-JP] [1080p]"
+    assert [r["name"] for r in alist.tree[folder]] == [base]
+    assert sorted(r["name"] for r in alist.tree[folder + "/" + base]) == sorted([
+        base + ".mkv", base + ".CHS&JP.ass", base + ".CHT&JP.ass",
+    ])
+    assert (base + "/") in renamed and (base + ".mkv") in renamed
     assert asyncio.run(eng.organize(entry, alist)) == []

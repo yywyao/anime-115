@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api } from '../api'
 import { useToast } from '../App'
-import type { TaskItem, TasksResponse } from '../types'
+import type { BackgroundJob, TaskItem, TasksResponse } from '../types'
 import ConfirmDialog from '../components/ConfirmDialog'
 import StateBlock from '../components/StateBlock'
 import Icon from '../components/Icon'
@@ -68,6 +68,8 @@ export default function TasksPage() {
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
   const [busy, setBusy] = useState('')
   const [dropTarget, setDropTarget] = useState<TaskItem | null>(null)
+  const [jobs, setJobs] = useState<BackgroundJob[]>([])
+  const [jobBusy, setJobBusy] = useState('')
 
   const load = useCallback(() => {
     api
@@ -81,6 +83,7 @@ export default function TasksPage() {
         setLoading(false)
         setLoadError(e?.message || '读取失败，请稍后重试')
       })
+    api.listJobs({ limit: 20 }).then(r => setJobs(r.items || [])).catch(() => {})
   }, [])
 
   useEffect(() => {
@@ -168,6 +171,38 @@ export default function TasksPage() {
 
   const canRetry = (t: TaskItem) => category(t) === 'failed' && !!t.tid && t.retryable !== false
 
+  async function cancelBg(job: BackgroundJob) {
+    if (jobBusy) return
+    setJobBusy(job.id)
+    try {
+      await api.cancelJob(job.id)
+      toast.push('后台任务已取消', 'ok')
+      load()
+    } catch (e: any) {
+      toast.push(e?.message || '取消失败', 'err')
+    } finally { setJobBusy('') }
+  }
+
+  async function retryBg(job: BackgroundJob) {
+    if (jobBusy) return
+    setJobBusy(job.id)
+    try {
+      await api.retryJob(job.id)
+      toast.push('已重新加入后台队列', 'ok')
+      load()
+    } catch (e: any) {
+      toast.push(e?.message || '重试失败', 'err')
+    } finally { setJobBusy('') }
+  }
+
+  const JOB_KINDS: Record<string, string> = {
+    refill_preview: '补齐预览', refill_submit: '补齐提交', subscription_check: '订阅检查',
+    subscribe: '首次订阅', transfer: '单条转存',
+  }
+  const JOB_STATES: Record<string, string> = {
+    queued: '排队中', running: '运行中', done: '已完成', failed: '失败', canceled: '已取消',
+  }
+
   return (
     <div className="page-shell">
       <header className="page-head">
@@ -203,6 +238,30 @@ export default function TasksPage() {
           </button>
         ))}
       </div>
+      {jobs.length > 0 && (
+        <section className="card mb-4 !p-4" aria-label="后台任务">
+          <div className="mb-2 flex items-center justify-between">
+            <h2 className="section-title">后台任务</h2>
+            <span className="text-xs text-fg-3">共 {jobs.length} 条</span>
+          </div>
+          <div className="divide-y divide-line-1">
+            {jobs.slice(0, 8).map(job => (
+              <div key={job.id} className="flex flex-wrap items-center gap-2 py-2.5 text-[13px]">
+                <span className="font-medium text-fg-1">{JOB_KINDS[job.kind] || job.kind}</span>
+                <span className="text-xs text-fg-3">{JOB_STATES[job.state] || job.state}</span>
+                {job.error && <span className="min-w-0 flex-1 break-words text-xs text-state-warn">{job.error}</span>}
+                <span className="ml-auto text-xs text-fg-3">{rel(new Date(job.created_at * 1000).toISOString())}</span>
+                {job.state === 'queued' && (
+                  <button className="row-action min-h-9" disabled={!!jobBusy} onClick={() => cancelBg(job)}>取消</button>
+                )}
+                {job.state === 'failed' && ['refill_preview', 'subscription_check'].includes(job.kind) && (
+                  <button className="row-action min-h-9" disabled={!!jobBusy} onClick={() => retryBg(job)}>重试</button>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
       {!!data && loadError && <p role="alert" className="mt-3 text-sm text-state-warn">刷新失败，以下为上次结果。{loadError}</p>}
       {!!data && data.counts?.all > items.length && <p className="mt-3 text-xs text-fg-3">仅展示最近 {items.length} 条记录</p>}
 

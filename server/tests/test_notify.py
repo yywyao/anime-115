@@ -63,3 +63,23 @@ def test_test_send_success_and_failure(monkeypatch):
     monkeypatch.setattr(notify, "send_telegram", fail_send)
     res2 = asyncio.run(notify.test_send(cfg))
     assert res2["ok"] is False and res2["sent"] is False and res2["error"] == "HTTP 401"
+
+
+def test_event_filters_and_quiet_hours():
+    cfg = notify.load_config({
+        "enabled": True, "token": "t", "chat_id": "1",
+        "events": ["transfer_done", "cookie_invalid"],
+        "quiet_start": "23:00", "quiet_end": "07:00",
+    })
+    assert cfg["events"] == ["transfer_done", "cookie_invalid"]
+    # 用明确的本地时间构造边界，避免依赖具体测试机时区
+    import time as _time
+    base = _time.mktime((2026, 12, 20, 12, 0, 0, 0, 0, -1))
+    assert notify.allow_event(cfg, "transfer_done", base) is True
+    assert notify.allow_event(cfg, "subscribe", base) is False
+    quiet = _time.mktime((2026, 12, 20, 23, 30, 0, 0, 0, -1))
+    night = _time.mktime((2026, 12, 21, 3, 0, 0, 0, 0, -1))
+    assert notify.allow_event(cfg, "transfer_done", quiet) is False
+    assert notify.allow_event(cfg, "transfer_done", night) is False
+    st = notify.status({"enabled": True, "token": "t", "chat_id": "1", "events": ["transfer_done"]})
+    assert st["enabled_events"] == ["transfer_done"] and "token" not in st

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api, posterSrc } from '../api'
+import { waitForJob } from '../api/tasks'
 import { useToast } from '../App'
 import type { PluginStatus, Subscription } from '../types'
 import { checkSummary, subscriptionSaved, submissionError, transferSummary } from '../transferFeedback'
@@ -118,8 +119,9 @@ export default function RssPage() {
   async function checkNow(s: Subscription) {
     setChecking(s.id)
     try {
-      const r = await api.checkSubscriptions(s.id)
-      toast.push(...checkSummary(r))
+      const r = await waitForJob(await api.checkSubscriptions(s.id))
+      if (r.state !== 'done') throw new Error(r.error || '检查失败')
+      toast.push(...checkSummary(r.result))
       load(true)
     } catch (e: any) {
       toast.push(e?.message || '检查失败', 'err')
@@ -162,14 +164,16 @@ export default function RssPage() {
         throw new Error('解析 RSS 超时，上游响应较慢，请稍后重试')
       }
       const title = info.official_title || info.title_raw || url
-      const r = await api.subscribe115({
+      const job = await waitForJob(await api.subscribe115({
         rss_url: url,
         title,
         season: info.season ?? null,
         limit: 3,
         poster: info.poster_link || undefined,
         group: (info.group_name as string) || undefined,
-      })
+      }))
+      if (job.state !== 'done') throw new Error(job.error || '订阅失败')
+      const r = job.result || {}
       const saved = subscriptionSaved(r)
       const [summary, tone] = transferSummary(r.transfer)
       toast.push(`${saved ? '订阅已保存' : '订阅未保存'} · ${summary}`, saved ? tone : 'err')

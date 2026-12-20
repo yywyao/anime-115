@@ -26,6 +26,15 @@ def _idem(series: str, season: Any, key: str) -> str:
     return f"transfer:{series}|{int(season or 1)}|{key}"
 
 
+def _json_obj(text: Any) -> Any:
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError):
+        return None
+
+
 class JobStore:
     def __init__(self, path: Path, *, max_attempts: int = 3) -> None:
         self.path = Path(path)
@@ -404,11 +413,93 @@ class JobStore:
         cutoff = time.time() - older_than
         with self._lock:
             cur = self._conn.execute(
-                "DELETE FROM bg_jobs WHERE state IN ('done','failed') AND finished_at > 0 AND finished_at < ?",
+                "DELETE FROM bg_jobs WHERE state IN ('done','failed','canceled') AND finished_at > 0 AND finished_at < ?",
                 (cutoff,),
             )
             self._conn.commit()
             return int(cur.rowcount or 0)
+
+    def list_bg(self, *, state: str = "", kind: str = "", limit: int = 20, offset: int = 0) -> dict[str, Any]:
+        clauses, args = [], []
+        if state:
+            clauses.append("state=?")
+            args.append(state)
+        if kind:
+            clauses.append("kind=?")
+            args.append(kind)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        limit = max(1, min(int(limit or 20), 100))
+        offset = max(0, int(offset or 0))
+        with self._lock:
+            total = int(self._conn.execute(
+                "SELECT COUNT(*) AS n FROM bg_jobs" + where, args
+            ).fetchone()["n"] or 0)
+            rows = self._conn.execute(
+                "SELECT id,kind,state,payload,result,error,error_kind,created_at,updated_at,finished_at "
+                "FROM bg_jobs" + where + " ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                (*args, limit, offset),
+            ).fetchall()
+        items = []
+        for row in rows:
+            item = dict(row)
+            payload = _json_obj(item.pop("payload", ""))
+            result = _json_obj(item.pop("result", ""))
+            # 列表只返回结果摘要，完整结果通过单任务接口在需要时获取。
+            item["payload_brief"] = {
+                k: payload.get(k) for k in ("bgm", "season", "id", "title", "rss_url")
+                if k in payload and k != "rss_url"
+            }
+            if isinstance(result, dict):
+                item["result_brief"] = {
+                    k: result.get(k) for k in ("ok", "submitted", "failed", "uncertain",
+                                               "code", "saved", "checked", "count", "total")
+                    if k in result
+                }
+            else:
+                item["result_brief"] = None
+            items.append(item)
+        return {"items": items, "total": total, "limit": limit, "offset": offset}
+
+    def cancel_bg(self, job_id: str) -> bool:
+        """仅取消尚未被 worker 领取的 queued 任务；运行中的任务不允许假装取消。"""
+        now = time.time()
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE bg_jobs SET state='canceled', error='已取消', error_kind='canceled', "
+                "updated_at=?, finished_at=? WHERE id=? AND state='queued'",
+                (now, now, job_id),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def reset_bg(self, job_id: str, kinds: tuple[str, ...]) -> bool:
+        """只把可安全重放的失败任务重新排队，提交类任务禁止盲目重试。"""
+        if not kinds:
+            return False
+        marks = ",".join("?" for _ in kinds)
+        with self._lock:
+            cur = self._conn.execute(
+                f"UPDATE bg_jobs SET state='queued', error='', error_kind='', result='', "
+                f"updated_at=?, finished_at=0 WHERE id=? AND state='failed' AND kind IN ({marks})",
+                (time.time(), job_id, *kinds),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def find_active_bg(self, kind: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        key = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM bg_jobs WHERE kind=? AND state IN ('queued','running') "
+                "ORDER BY created_at LIMIT 20", (kind,),
+            ).fetchall()
+        for row in rows:
+            try:
+                if json.dumps(json.loads(row["payload"] or "{}"), sort_keys=True, ensure_ascii=False) == key:
+                    return self.get_bg(row["id"])
+            except ValueError:
+                continue
+        return None
 
     def delete_by_tid(self, tid: str) -> None:
         if not tid:

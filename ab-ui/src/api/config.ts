@@ -65,4 +65,19 @@ export const configApi = {
   > {
     return request(`${APP}/rss/analysis`, { method: 'POST', body: JSON.stringify(rss) })
   },
+
+  /** 导出不含密钥的业务配置备份 */
+  exportBackup(): Promise<{ ok: boolean; version: number; data: Record<string, any> }> {
+    return request(`${APP}/backup/export`)
+  },
+
+  /** 导入业务配置：apply=false 先预览，apply=true 才写入 */
+  importBackup(data: Record<string, any>, apply = false): Promise<{
+    ok: boolean; applied: boolean; preview: { keys: string[]; rules: number; subscriptions: number }
+  }> {
+    return request(`${APP}/backup/import`, {
+      method: 'POST',
+      body: JSON.stringify({ data, apply }),
+    })
+  },
 }

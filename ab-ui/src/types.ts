@@ -106,11 +106,32 @@ export interface RefillPreview {
 export interface RefillJob {
   ok: boolean
   id: string
-  kind: 'refill_preview' | 'refill_submit'
-  state: 'queued' | 'running' | 'done' | 'failed'
-  result?: RefillPreview | TransferResponse
+  kind: string
+  state: 'queued' | 'running' | 'done' | 'failed' | 'canceled'
+  result?: any
   error?: string
   code?: string
+}
+
+export interface BackgroundJob {
+  id: string
+  kind: string
+  state: string
+  error?: string
+  error_kind?: string
+  created_at: number
+  updated_at: number
+  finished_at?: number
+  payload_brief?: Record<string, any>
+  result_brief?: Record<string, any> | null
+}
+
+export interface JobsResponse {
+  ok: boolean
+  items: BackgroundJob[]
+  total: number
+  limit: number
+  offset: number
 }
 
 export interface QueueEntry {
@@ -205,6 +226,9 @@ export interface TasksResponse {
   counts: { all: number; pending: number; done: number; failed: number; paused: number; uncertain?: number }
   panel: string
   panels: string[]
+  total?: number
+  limit?: number
+  offset?: number
 }
 
 export interface SubscriptionResponse {
@@ -503,6 +527,9 @@ export interface NotifyStatus {
   enabled: boolean
   events?: string[]
   event_titles?: Record<string, string>
+  enabled_events?: string[]
+  quiet_start?: string
+  quiet_end?: string
 }
 
 export interface NotifyTestResult {

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { api, posterSrc } from '../api'
+import { waitForJob } from '../api/tasks'
 import { useToast } from '../App'
 import type { PluginStatus, QueueEntry, Subscription, SubscriptionEpisodes } from '../types'
 import { checkSummary, TASK_STATES } from '../transferFeedback'
@@ -73,8 +74,9 @@ export default function SeriesPage() {
   async function check() {
     setBusy('check')
     try {
-      const r = await api.checkSubscriptions(id)
-      toast.push(...checkSummary(r))
+      const r = await waitForJob(await api.checkSubscriptions(id))
+      if (r.state !== 'done') throw new Error(r.error || '检查失败')
+      toast.push(...checkSummary(r.result))
       load()
     } catch (e: any) {
       toast.push(e?.message || '检查失败', 'err')

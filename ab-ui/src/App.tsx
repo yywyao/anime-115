@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { useViewPosition } from './useViewPosition'
 import { Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { api } from './api'
@@ -6,15 +6,15 @@ import { invalidateCollectionsCache } from './collectionCache'
 import LoginPage from './pages/LoginPage'
 import DiscoverPage from './pages/DiscoverPage'
 import CalendarPage from './pages/CalendarPage'
-import RulesPage from './pages/RulesPage'
 import RssPage from './pages/RssPage'
 import TasksPage from './pages/TasksPage'
-import SettingsPage from './pages/SettingsPage'
 import SeriesPage from './pages/SeriesPage'
 import LibraryPage from './pages/LibraryPage'
 import MetaPage from './pages/MetaPage'
 import CollectionPage from './pages/CollectionPage'
-import StatusPage from './pages/StatusPage'
+const RulesPage = lazy(() => import('./pages/RulesPage'))
+const SettingsPage = lazy(() => import('./pages/SettingsPage'))
+const StatusPage = lazy(() => import('./pages/StatusPage'))
 import Sidebar from './components/Sidebar'
 import MobileTabBar from './components/MobileTabBar'
 import CookieBanner from './components/CookieBanner'
@@ -53,6 +53,20 @@ export default function App() {
   useEffect(() => {
     if ('scrollRestoration' in history) history.scrollRestoration = 'manual'
   }, [])
+  useEffect(() => {
+    if (!authed) return
+    const run = () => {
+      import('./pages/SettingsPage').catch(() => {})
+      import('./pages/StatusPage').catch(() => {})
+      import('./pages/RulesPage').catch(() => {})
+    }
+    const w = window as any
+    const id = w.requestIdleCallback ? w.requestIdleCallback(run, { timeout: 2500 }) : window.setTimeout(run, 1200)
+    return () => {
+      if (w.cancelIdleCallback) w.cancelIdleCallback(id)
+      else window.clearTimeout(id)
+    }
+  }, [authed])
 
   useEffect(() => {
     api
@@ -118,6 +132,7 @@ export default function App() {
             <Sidebar />
           </div>
           <main ref={mainRef} className="h-full min-w-0 overflow-y-auto pb-[calc(6.5rem+env(safe-area-inset-bottom))] md:pb-0 md:pl-[68px]">
+            <Suspense fallback={null}>
             <Routes location={location} key={location.pathname}>
               <Route path="/" element={<Navigate to="/discover" replace />} />
               <Route path="/home" element={<Navigate to="/discover" replace />} />
@@ -136,6 +151,7 @@ export default function App() {
               <Route path="/settings" element={<SettingsPage />} />
               <Route path="*" element={<Navigate to="/discover" replace />} />
             </Routes>
+            </Suspense>
           </main>
           <MobileTabBar />
           <CookieBanner />

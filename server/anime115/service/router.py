@@ -63,6 +63,9 @@ class NotifyConfigBody(BaseModel):
     token: str = ""
     chat_id: str = ""
     clear: bool = False
+    events: list[str] | None = None
+    quiet_start: str = ""
+    quiet_end: str = ""
 
 
 class SeasonCheckBody(BaseModel):
@@ -128,6 +131,20 @@ class ReorderBody(BaseModel):
     ids: list[str] = Field(default_factory=list)
 
 
+class RuleTestBody(BaseModel):
+    titles: list[str] = Field(default_factory=list, max_length=50)
+
+
+class RuleImportBody(BaseModel):
+    rules: list[dict[str, Any]] = Field(default_factory=list)
+    replace: bool = False
+
+
+class BackupImportBody(BaseModel):
+    data: dict[str, Any] = Field(default_factory=dict)
+    apply: bool = False
+
+
 class SuggestBody(BaseModel):
     bgm: int
 
@@ -191,6 +208,31 @@ def build_router(engine) -> APIRouter:
             return refill.job_status(job_id)
         except ServiceError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.get("/jobs")
+    async def jobs_list(state: str = "", kind: str = "", limit: int = 20, offset: int = 0) -> dict[str, Any]:
+        return refill.list_jobs(state=state, kind=kind, limit=limit, offset=offset)
+
+    @router.get("/jobs/{job_id}")
+    async def job_detail(job_id: str) -> dict[str, Any]:
+        try:
+            return refill.job_status(job_id)
+        except ServiceError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/jobs/{job_id}/cancel")
+    async def job_cancel(job_id: str) -> dict[str, Any]:
+        try:
+            return await refill.cancel_job(job_id)
+        except ServiceError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.post("/jobs/{job_id}/retry")
+    async def job_retry(job_id: str) -> dict[str, Any]:
+        try:
+            return await refill.retry_job(job_id)
+        except ServiceError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @router.get("/status")
     async def status() -> dict[str, Any]:
@@ -268,18 +310,12 @@ def build_router(engine) -> APIRouter:
     @router.post("/transfer")
     async def transfer(body: TransferBody) -> dict[str, Any]:
         try:
-            return await engine.submit(
-                rss_url=body.rss_url,
-                torrent_url=body.torrent_url,
-                title=body.title,
-                season=body.season,
-                limit=body.limit,
-                source_title=body.source_title,
-            )
+            payload = body.model_dump()
+            if not (payload.get("rss_url") or payload.get("torrent_url")):
+                raise ServiceError("缺少 RSS 或 torrent 地址")
+            return await refill.enqueue_action("transfer", payload)
         except ServiceError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(status_code=500, detail=f"转存失败：{exc}") from exc
 
     @router.post("/rss/analysis")
     async def rss_analysis(body: dict[str, Any]) -> dict[str, Any]:
@@ -302,20 +338,9 @@ def build_router(engine) -> APIRouter:
     @router.post("/subscribe")
     async def subscribe(body: SubscribeBody) -> dict[str, Any]:
         try:
-            return await engine.subscribe(
-                rss_url=body.rss_url,
-                title=body.title,
-                season=body.season,
-                limit=body.limit,
-                poster=body.poster,
-                group=body.group,
-                resolution=body.resolution,
-                bgm=body.bgm,
-            )
+            return await refill.enqueue_action("subscribe", body.model_dump())
         except ServiceError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(status_code=500, detail=f"订阅失败：{describe(exc)}") from exc
 
     @router.post("/subscriptions/toggle")
     async def subscriptions_toggle(body: SubscriptionBody) -> dict[str, Any]:
@@ -350,7 +375,8 @@ def build_router(engine) -> APIRouter:
     @router.post("/subscriptions/check")
     async def subscriptions_check(body: SubscriptionCheckBody) -> dict[str, Any]:
         try:
-            return await engine.check_subscription(body.id)
+            payload = {"id": body.id} if body.id else {}
+            return await refill.enqueue_action("subscription_check", payload)
         except ServiceError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -475,6 +501,64 @@ def build_router(engine) -> APIRouter:
     async def reorder_rules(body: ReorderBody) -> dict[str, Any]:
         return await engine.reorder_rules(body.ids)
 
+    @router.post("/rules/test")
+    async def test_rules(body: RuleTestBody) -> dict[str, Any]:
+        return await engine.rules.test_titles(body.titles)
+
+    @router.get("/rules/export")
+    async def export_rules() -> dict[str, Any]:
+        return await engine.rules.export_rules()
+
+    @router.post("/rules/import")
+    async def import_rules(body: RuleImportBody) -> dict[str, Any]:
+        try:
+            return await engine.rules.import_rules(body.rules, replace=body.replace)
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/backup/export")
+    async def backup_export() -> dict[str, Any]:
+        keys = ("subscriptions", "rules", "pending", "history", "ep_index",
+                "root_input", "pause_hint", "poster_cache_limit_mb")
+        data = {k: await engine.kv.get(k) for k in keys}
+        return {"ok": True, "version": 1, "data": {k: v for k, v in data.items() if v is not None}}
+
+    @router.post("/backup/import")
+    async def backup_import(body: BackupImportBody) -> dict[str, Any]:
+        allowed = {"subscriptions", "rules", "pending", "history", "ep_index",
+                   "root_input", "pause_hint", "poster_cache_limit_mb"}
+        data = body.data or {}
+        if set(data) - allowed:
+            raise HTTPException(status_code=400, detail="备份包含不支持或敏感的字段")
+        if len(str(data)) > 2_000_000:
+            raise HTTPException(status_code=400, detail="备份文件过大")
+        if "rules" in data:
+            rules = data["rules"]
+            if not isinstance(rules, list) or len(rules) > 100:
+                raise HTTPException(status_code=400, detail="规则数据无效")
+            for raw in rules:
+                if not isinstance(raw, dict):
+                    raise HTTPException(status_code=400, detail="规则项无效")
+                try:
+                    engine._validate_rule_patterns(engine._norm_rule(raw))
+                except ServiceError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if "subscriptions" in data and (not isinstance(data["subscriptions"], list)
+                                        or len(data["subscriptions"]) > 1000):
+            raise HTTPException(status_code=400, detail="订阅数据无效")
+        preview = {
+            "keys": sorted(data.keys()),
+            "rules": len(data.get("rules") or []) if isinstance(data.get("rules"), list) else 0,
+            "subscriptions": len(data.get("subscriptions") or []) if isinstance(data.get("subscriptions"), list) else 0,
+        }
+        if not body.apply:
+            return {"ok": True, "preview": preview, "applied": False}
+        snapshot = {k: await engine.kv.get(k) for k in allowed}
+        await engine.kv.set("_restore_snapshot", snapshot)
+        for key, value in data.items():
+            await engine.kv.set(key, value)
+        return {"ok": True, "preview": preview, "applied": True}
+
     @router.post("/subscriptions/suggest")
     async def suggest(body: SuggestBody) -> dict[str, Any]:
         return await engine.suggest(body.bgm)
@@ -580,9 +664,11 @@ def build_router(engine) -> APIRouter:
             cur = await engine.kv.get("notify_cfg") or {}
             token = body.token.strip() or str(cur.get("token") or "")
             chat_id = body.chat_id.strip() or str(cur.get("chat_id") or "")
+            events = body.events if body.events is not None else cur.get("events")
             await engine.kv.set(
                 "notify_cfg",
-                {"enabled": bool(body.enabled), "token": token, "chat_id": chat_id},
+                {"enabled": bool(body.enabled), "token": token, "chat_id": chat_id,
+                 "events": events, "quiet_start": body.quiet_start, "quiet_end": body.quiet_end},
             )
         return await engine.notify_status()
 
@@ -591,8 +677,8 @@ def build_router(engine) -> APIRouter:
         return await engine.check_seasons(push=True if body is None else bool(body.push))
 
     @router.get("/tasks")
-    async def tasks() -> dict[str, Any]:
-        return await engine.tasks()
+    async def tasks(limit: int = 300, offset: int = 0, state: str = "") -> dict[str, Any]:
+        return await engine.tasks(limit=limit, offset=offset, state=state)
 
     @router.post("/tasks/retry")
     async def tasks_retry(body: TaskRetryBody) -> dict[str, Any]:
