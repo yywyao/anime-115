@@ -801,3 +801,31 @@ def test_organize_does_not_touch_unrelated_new_directory(monkeypatch, tmp_path):
     }
     assert asyncio.run(eng.organize(entry, alist)) == []
     assert alist.tree[folder] == [{"name": raw_dir, "is_dir": True}]
+
+
+def test_reorganize_preserves_renamed_on_idempotent_rerun(monkeypatch, tmp_path):
+    eng = make_engine(tmp_path, monkeypatch)
+    entry = {"tid": "t1", "state": "done", "before_names": [], "renamed": [], "name_after": ""}
+
+    async def fake_active():
+        return object()
+
+    async def fake_active_name():
+        return "alist"
+
+    calls = []
+
+    async def fake_organize(entry, alist):
+        calls.append(1)
+        return ["a.mkv", "b.mkv"] if len(calls) == 1 else []
+
+    monkeypatch.setattr(eng, "active", fake_active)
+    monkeypatch.setattr(eng, "active_name", fake_active_name)
+    monkeypatch.setattr(eng, "organize", fake_organize)
+    asyncio.run(eng.kv.set("history", [entry]))
+    first = asyncio.run(eng._reorganize("t1", True))
+    assert first["results"][0]["renamed"] == ["a.mkv", "b.mkv"]
+    second = asyncio.run(eng._reorganize("t1", True))
+    assert second["results"][0]["renamed"] == []
+    saved = asyncio.run(eng.kv.get("history"))[0]
+    assert saved["renamed"] == ["a.mkv", "b.mkv"] and saved["name_after"] == "a.mkv"

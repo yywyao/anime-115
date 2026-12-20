@@ -3319,11 +3319,18 @@ class Engine:
             if not tid and entry.get("state") == "done" and not force:
                 continue
             try:
-                entry["renamed"] = await self.organize(entry, alist)
+                newly = await self.organize(entry, alist)
+                previous = entry.get("renamed") or []
+                if isinstance(previous, str):
+                    previous = [previous]
+                merged = list(dict.fromkeys([*previous, *newly]))
+                entry["renamed"] = merged
+                if merged and not entry.get("name_after"):
+                    entry["name_after"] = merged[0]
                 entry["state"] = "done"
                 entry.pop("message", None)
                 self.jobs.update_by_tid(str(entry.get("tid") or ""), "done", entry=entry)
-                done.append({"tid": entry.get("tid"), "ok": True, "renamed": entry["renamed"]})
+                done.append({"tid": entry.get("tid"), "ok": True, "renamed": newly})
             except Exception as exc:  # noqa: BLE001
                 entry["state"] = "rename_failed"
                 entry["message"] = str(exc).strip() or type(exc).__name__
