@@ -88,10 +88,19 @@ async def organize_entry(engine: Any, entry: dict[str, Any], alist: PanClient) -
             if subtitle and not eps:
                 return True  # 仅允许下面的唯一视频匹配
             return True
-        # 转载组/搬运组常与发布组不同；新文件标题与集号同时命中时仍归本任务。
-        if same_title and eps and eps <= expected:
+        if same_title and not info.group and eps and eps <= expected:
             return True
         return False
+
+    def title_episode_matches(name: str) -> bool:
+        """单集文件被其他压制组转载时，仅凭标题 + 集号确认归属；由调用方限制为唯一新增视频。"""
+        info = naming.parse_release(name.strip())
+        if info.season and info.season != season:
+            return False
+        if info.resolution and entry_info.resolution and info.resolution != entry_info.resolution:
+            return False
+        eps = engine._ep_spans(name.strip(), season)[1]
+        return title_matches(info.title_hint) and bool(eps) and eps <= expected
 
     def archive_label(name: str) -> str | None:
         low = name.lower()
@@ -204,13 +213,14 @@ async def organize_entry(engine: Any, entry: dict[str, Any], alist: PanClient) -
         files = [r["name"] for r in rows if not r.get("is_dir")
                  and (rel_dir != folder or r["name"].casefold() not in before)]
         video_names = [f for f in files if naming.is_video(f)]
+        single_new_root_video = rel_dir == folder and len(video_names) == 1
         video_targets: list[tuple[int | None, str, str]] = []
         video_renames: list[tuple[str, str]] = []
         all_video_eps: set[int | None] = set()
         for name in video_names:
             info = naming.parse_release(name)
             all_video_eps.add(info.episode)
-            if not (trusted or owned(name)):
+            if not (trusted or owned(name) or (single_new_root_video and title_episode_matches(name))):
                 continue
             if info.episode is None and len(video_names) > 1:
                 continue  # 多文件合集里无法解析集号的视频保留原名，避免互相覆盖
@@ -235,7 +245,9 @@ async def organize_entry(engine: Any, entry: dict[str, Any], alist: PanClient) -
             await alist.fs_rename(f"{rel_dir}/{old}", new)
             renamed.append(new)
 
-        subtitles = [f for f in files if naming.is_subtitle(f) and (trusted or owned(f, subtitle=True))]
+        subtitles = [f for f in files if naming.is_subtitle(f) and (
+            trusted or owned(f, subtitle=True) or (single_new_root_video and title_episode_matches(f))
+        )]
         if subtitles and video_targets:
 
             def match_video(sub_name: str):
