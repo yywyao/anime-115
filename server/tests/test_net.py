@@ -75,6 +75,7 @@ def test_fixed_ua_cache_etag_and_negative_cache(tmp_path, monkeypatch):
         assert mode["calls"] == 3
         snap = hub.snapshot()["sources"]["bangumi"]
         assert snap["cache_hits"] >= 1 and snap["cache_negative"] >= 1
+        assert snap["cache_hit_rate"] == 2 / 5
         await hub.aclose()
 
     run(scenario())
@@ -296,13 +297,14 @@ def test_job_store_idempotency_recovery_and_migration(tmp_path):
                                [{"title": "[G] C - 03.mp4", "series": "C", "season": 1, "key": "k3", "tid": "t3", "state": "done"}])
     assert n == 2 and store2.stats()["total"] == 2
     assert store2.migrate_entries([], []) == 0
-    # 超过租约的 submitting 在重启恢复时进入失败队列
+    # 可能已经送达的提交，重启时只能待核对，不能变成可重试的失败任务
     conn = sqlite3.connect(tmp_path / "jobs2.sqlite")
     conn.execute("UPDATE jobs SET state='submitting', lease_until=0 WHERE idem_key LIKE '%k2'")
     conn.commit()
     conn.close()
     store2 = JobStore(tmp_path / "jobs2.sqlite")
-    assert store2.stats()["failed"] == 1
+    assert store2.stats()["counts"]["uncertain"] == 1
+    assert store2.failed() == []
     store.close()
     store2.close()
 

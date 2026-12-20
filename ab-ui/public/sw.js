@@ -3,7 +3,7 @@
  * 只缓存应用壳（index.html / manifest / 图标 / 带哈希的静态资源），
  * 所有业务接口（登录、状态、元数据、封面代理、任务、订阅……）一律直连网络，绝不缓存。
  */
-const CACHE = 'anime115-shell-v52'
+const CACHE = 'anime115-shell-v52-local1'
 
 const APP_ROOT = new URL('./', self.location.href).pathname // 根作用域 '/'
 const PRECACHE = [
@@ -33,7 +33,7 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches
       .keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith('anime115-shell-') && k !== CACHE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim()),
   )
 })
@@ -96,7 +96,7 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url)
   if (url.origin !== self.location.origin) return
   // 只接管应用壳路径下的请求；其余（含所有业务 API）一律不拦截
-  if (!url.pathname.startsWith(APP_ROOT)) return
+  if (!url.pathname.startsWith(APP_ROOT) || url.pathname.startsWith(APP_ROOT + 'api/')) return
 
   const isNavigation = req.mode === 'navigate' || url.pathname.endsWith('/index.html')
   if (isNavigation) {

@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from .clients import ServiceError
+from .refill import RecheckRequired, RefillRequest, RefillService, RefillSubmit
 from . import feedback, maintenance
 from .. import observability
 
@@ -161,6 +163,29 @@ class FeedbackBody(BaseModel):
 
 def build_router(engine) -> APIRouter:
     router = APIRouter()
+    refill = RefillService(engine)
+
+    @router.post("/refill/preview")
+    async def refill_preview(body: RefillRequest) -> dict[str, Any]:
+        if os.environ.get("ANIME115_REFILL_ENABLED") == "0":
+            raise HTTPException(status_code=409, detail="补齐功能已暂停")
+        try:
+            return await refill.preview(body)
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except TimeoutError as exc:
+            raise HTTPException(status_code=504, detail="核对目录超时，请稍后再试") from exc
+
+    @router.post("/refill/submit")
+    async def refill_submit(body: RefillSubmit) -> dict[str, Any]:
+        if os.environ.get("ANIME115_REFILL_ENABLED") == "0":
+            raise HTTPException(status_code=409, detail="补齐功能已暂停")
+        try:
+            return await refill.submit(body)
+        except RecheckRequired as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ServiceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/status")
     async def status() -> dict[str, Any]:

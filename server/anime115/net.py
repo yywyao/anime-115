@@ -256,7 +256,7 @@ class Metrics:
                 lat = sorted(d["latencies_ms"])
                 p95 = lat[min(len(lat) - 1, int(round(0.95 * (len(lat) - 1))))] if lat else 0.0
                 req = d["requests"]
-                lookups = d["cache_hits"] + d["cache_misses"] + d["cache_stale"]
+                lookups = d["cache_hits"] + d["cache_negative"] + d["cache_misses"] + d["cache_stale"]
                 out[source] = {
                     "requests": req,
                     "success": d["success"],
@@ -555,6 +555,7 @@ class UpstreamClient:
         negative_ttl: float | None = None,
         stale_ttl: float | None = None,
         coalesce: bool = True,
+        allow_retries: bool = True,
         **kwargs: Any,
     ) -> httpx.Response:
         """发起请求；kwarg ``json`` 由兼容包装器转成 json_body。"""
@@ -587,7 +588,7 @@ class UpstreamClient:
             self.hub.metrics.record_cache(self.source, "miss")
 
         flight_key = f"{self.source}|{_cache_key(method_u, url, params)}"
-        if is_get and coalesce:
+        if is_get and coalesce and allow_retries:
             running = self.hub._inflight.get(flight_key)
             if running is not None and not running.done():
                 self.hub.metrics.record_coalesced(self.source)
@@ -615,6 +616,7 @@ class UpstreamClient:
         return await self._fetch_with_policy(
             method_u, url, params, request_headers, content, data, json_body, files,
             follow_redirects, timeout, cacheable, key, ttl, neg_ttl, stale, cached,
+            allow_retries=allow_retries,
         )
 
     async def _fetch_with_policy(
@@ -622,6 +624,7 @@ class UpstreamClient:
         content: bytes | str | None, data: Any, json_body: Any, files: Any,
         follow_redirects: bool | None, timeout: Any, cacheable: bool, key: str,
         ttl: float, neg_ttl: float, stale: float, cached: dict[str, Any] | None,
+        *, allow_retries: bool = True,
     ) -> httpx.Response:
         if not self.breaker.allow():
             self.hub.metrics.record_circuit_rejected(self.source)
@@ -636,7 +639,8 @@ class UpstreamClient:
             if cached.get("last_modified"):
                 conditional.setdefault("If-Modified-Since", cached["last_modified"])
 
-        max_retries = max(0, int(self.policy.max_retries))
+        # 创建离线任务、文件改名等请求收到超时并不代表服务端未执行。
+        max_retries = max(0, int(self.policy.max_retries)) if allow_retries else 0
         last_exc: Exception | None = None
         last_status: int | None = None
         attempt = 0
@@ -658,7 +662,7 @@ class UpstreamClient:
                     resp = await self._client.request(
                         method, url, params=params, headers=conditional,
                         follow_redirects=bool(follow_redirects) if follow_redirects is not None else True,
-                        timeout=timeout, **req_kwargs,
+                        **({"timeout": timeout} if timeout is not None else {}), **req_kwargs,
                     )
                 status = resp.status_code
                 duration_ms = (time.monotonic() - started) * 1000.0

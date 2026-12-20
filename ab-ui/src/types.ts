@@ -41,6 +41,9 @@ export interface TransferResult {
   title?: string
   tid?: string
   message?: string
+  job_id?: string
+  state?: string
+  duplicate?: boolean
 }
 
 export interface TransferResponse {
@@ -48,6 +51,56 @@ export interface TransferResponse {
   series?: string
   folder?: string
   results: TransferResult[]
+  message?: string
+  partial?: boolean
+  submitted?: number
+  failed?: number
+  uncertain?: number
+  duplicates?: number
+}
+
+export interface SubscribeResponse {
+  ok: boolean
+  subscription?: Subscription & { removed?: boolean }
+  saved?: boolean
+  ended?: boolean
+  created?: boolean
+  transfer: TransferResponse
+}
+
+export interface RefillRequest {
+  bgm: number
+  season: number
+  group?: string
+  resolution?: string
+  subtitle?: string
+}
+
+export interface RefillItem {
+  id: string
+  title: string
+  episodes: number[]
+  overlap: number[]
+  restore: number[]
+  selected: boolean
+  size: number
+  group: string
+  resolution: string
+}
+
+export interface RefillPreview {
+  ok: boolean
+  token: string
+  folder: string
+  season: number
+  total: number | null
+  present: number[]
+  pending: number[]
+  missing: number[]
+  unavailable: number[]
+  unknown: string[]
+  warnings: string[]
+  items: RefillItem[]
 }
 
 export interface QueueEntry {
@@ -95,6 +148,8 @@ export interface Subscription {
 }
 
 export interface TaskItem {
+  job_id?: string
+  retryable?: boolean
   key?: string
   title: string
   display_name: string
@@ -137,7 +192,7 @@ export interface TaskGroup {
 export interface TasksResponse {
   items: TaskItem[]
   groups: TaskGroup[]
-  counts: { all: number; pending: number; done: number; failed: number; paused: number }
+  counts: { all: number; pending: number; done: number; failed: number; paused: number; uncertain?: number }
   panel: string
   panels: string[]
 }
@@ -167,6 +222,9 @@ export interface CheckResultItem {
   series: string
   checked: boolean
   submitted: number
+  failed?: number
+  uncertain?: number
+  duplicates?: number
   error?: string
 }
 
@@ -174,6 +232,9 @@ export interface CheckResult {
   ok: boolean
   checked: number
   submitted: number
+  failed?: number
+  uncertain?: number
+  duplicates?: number
   items: CheckResultItem[]
 }
 
@@ -212,6 +273,7 @@ export interface PluginStatus {
 
 export interface BgmItem {
   bgm: number
+  eps?: number
   name: string
   name_cn?: string
   date?: string

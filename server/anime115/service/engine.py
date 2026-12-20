@@ -34,11 +34,12 @@ from .cover_service import CoverService
 from .poster_cache import PosterCacheService
 from .episodes import ep_spans
 from .pan115_util import classify_offline_state, describe_light, pick_115_driver, split_root
-from .jobs import JobStore
+from .jobs import UNCERTAIN, JobStore
 from .rules_service import RuleService
 from .clients import (
     Pan115,
     PanClient,
+    OfflineRejected,
     ServiceError,
     normalize_cookie,
 )
@@ -112,6 +113,31 @@ def _cookie_auth_error(msg: str) -> bool:
     )
 
 
+def _submitted_count(result: dict[str, Any]) -> int:
+    return sum(1 for r in result.get("results", []) if r.get("ok") and not r.get("duplicate"))
+
+
+def _transfer_result(series: str, folder: str, results: list[dict[str, Any]]) -> dict[str, Any]:
+    """这里只统计网盘受理情况。完成、整理结果由轮询任务单独报告。"""
+    submitted = _submitted_count({"results": results})
+    uncertain = sum(1 for r in results if r.get("state") in ("uncertain", "unknown"))
+    failed = sum(1 for r in results if r.get("state") in ("failed", "canceled", "rename_failed"))
+    duplicates = sum(1 for r in results if r.get("duplicate") and r.get("ok"))
+    message = [f"已提交 {submitted} 条"]
+    if duplicates:
+        message.append(f"重复 {duplicates} 条")
+    if failed:
+        message.append(f"失败 {failed} 条")
+    if uncertain:
+        message.append(f"待核对 {uncertain} 条")
+    return {
+        "ok": bool(results) and all(r.get("ok") for r in results),
+        "series": series, "folder": folder, "results": results,
+        "submitted": submitted, "duplicates": duplicates, "failed": failed, "uncertain": uncertain,
+        "partial": bool(submitted and (failed or uncertain)), "message": "，".join(message),
+    }
+
+
 ALLOWED_POSTER_HOSTS = ("image.tmdb.org", "lain.bgm.tv", "mikanani.me", "api.bgm.tv", "anilist.co")
 
 
@@ -128,6 +154,10 @@ class Engine:
         self._lock = asyncio.Lock()
         self._subs_lock = asyncio.Lock()   # 订阅表的读改写串行化（只包 KV 读改写，绝不跨网络 await）
         self._pending_lock = asyncio.Lock()  # 转存队列表的读改写串行化
+        self._transfer_lock = asyncio.Lock()  # 复核补齐范围与新任务占位互斥
+        self._poll_lock = asyncio.Lock()  # 轮询、取消和重新整理只允许一个写入者
+        self._next_reconcile = 0.0
+        self._reconcile_cursor = 0
         self._rss_refreshing: set[str] = set()
         self._rss_errors: dict[str, tuple[float, str]] = {}
         self._browse_cache: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -148,7 +178,8 @@ class Engine:
         )
         self.panel_cache: str | None = None
         self._cookie_probe_at = 0.0
-        self._search_index_cache: tuple[tuple[int, int], list[dict[str, Any]], dict[int, dict[str, Any]]] | None = None
+        self._index_snapshot: tuple[tuple[Path, int, int, int], dict[str, Any]] | None = None
+        self._search_index_cache: tuple[list[dict[str, Any]], dict[int, dict[str, Any]]] | None = None
         self._search_api_cache: dict[str, tuple[float, list[dict[str, Any]], float]] = {}
         # 持久化任务账本（与 kv.json 同目录，测试里也自动隔离）
         kv_path = Path(getattr(self.kv, "path", paths.KV_FILE))
@@ -411,6 +442,8 @@ class Engine:
         out["root"] = await self.root()
         out["pending"] = await self.kv.get("pending") or []
         out["history"] = (await self.kv.get("history") or [])[-20:]
+        for entry in out["pending"] + out["history"]:
+            entry.pop("before_names", None)
         out["provision"] = self.provision_state()
         active = self.panel_cache or await self.panel()
         out["panel"] = {"name": active, "label": PANEL_LABEL[active],
@@ -432,17 +465,19 @@ class Engine:
 
     # ---------------------------------------------------------------- 目录
     async def ensure_dir(self, client: PanClient, path: str) -> None:
-        parts = [p for p in path.split("/") if p]
-        current = ""
-        for part in parts:
+        if not path.startswith(MOUNT_PATH + "/"):
+            raise ServiceError("目标目录必须位于 115 挂载点下")
+        current = MOUNT_PATH
+        for part in path[len(MOUNT_PATH) + 1:].split("/"):
+            if part in ("", ".", "..") or "\\" in part:
+                raise ServiceError("转存目录无效")
+            rows = await client.fs_list(current)
+            matches = [r for r in rows if str(r.get("name", "")).casefold() == part.casefold()]
             current = f"{current}/{part}"
-            try:
-                rows = await client.fs_list(current)
-                if rows is not None:
-                    continue
-            except ServiceError:
-                pass
-            await client.fs_mkdir(current)
+            if not matches:
+                await client.fs_mkdir(current)
+            elif len(matches) != 1 or matches[0].get("name") != part or not matches[0].get("is_dir"):
+                raise ServiceError(f"115 路径存在同名或不明确的目录：{part}")
 
     async def offline_tool(self, client: PanClient, path: str) -> str:
         """问 alist 该目录可用哪些云下载工具，取第一个（115 驱动下即 115 Cloud）。"""
@@ -917,6 +952,7 @@ class Engine:
         group: str | None = None,
         retry: bool = False,
         priority: int = 100,
+        subscription_id: str | None = None,
     ) -> dict[str, Any]:
         cookie = await self.cookie()
         if not cookie:
@@ -941,11 +977,10 @@ class Engine:
                 _x.setdefault("group", _i.group)
             if not items:
                 raise ServiceError("RSS 里没有可转存的资源")
-            fresh = await self._fresh_items(items, series=series, season=season)
-            if resolution:
-                fresh = [x for x in fresh if (x.get("resolution") or "") == resolution]
-            if group:
-                fresh = [x for x in fresh if _same_group(group, x.get("title") or "")]
+            fresh = await self._subscription_candidates(
+                items, series=series, season=season, group=group, resolution=resolution,
+                sid=subscription_id, limit=count,
+            )
             if not fresh:
                 raise ServiceError("这一组的最新资源都已经转存过了（可在 115 控制台里查看队列）")
             targets = fresh[:count]
@@ -953,6 +988,27 @@ class Engine:
             raise ServiceError("缺少转存目标")
 
         return await self._submit_targets(targets, series=series, season=season, allow_retry=retry, priority=priority)
+
+    async def _subscription_candidates(
+        self, items, *, series, season, group, resolution, sid, limit
+    ) -> list[dict[str, Any]]:
+        matched = [x for x in items if (not resolution or x.get("resolution") == resolution)
+                   and (not group or _same_group(group, x.get("title") or ""))]
+        if sid:
+            async with self._subs_lock:
+                subs = await self.kv.get("subscriptions") or []
+                rec = next((s for s in subs if s.get("id") == sid), None)
+                if not rec:
+                    return []
+                # 首次订阅只选最新 N 条，定时追新不能一轮轮把更早的旧集全部下载。
+                # 既有订阅无此字段，沿用原规则。主动补齐不读取此列表。
+                if "initial_skipped" in rec and rec["initial_skipped"] is None and matched:
+                    selected = {self._key(x["title"]) for x in matched[:limit]}
+                    rec["initial_skipped"] = sorted({self._key(x["title"]) for x in matched[limit:]} - selected)
+                    await self.kv.set("subscriptions", subs)
+                skipped = set(rec.get("initial_skipped") or [])
+            matched = [x for x in matched if self._key(x["title"]) not in skipped]
+        return await self._fresh_items(matched, series=series, season=season)
 
     def _ep_spans(self, title: str, season: int | None) -> tuple[int, set[int]]:
         """季 + 集号集合（合集展开成区间）；实现见 episodes.ep_spans。"""
@@ -989,7 +1045,7 @@ class Engine:
             idx = await self._ep_index_unlocked()
             changed = False
             for item, res in zip(targets, results):
-                if not res.get("ok"):
+                if not res.get("ok") or res.get("duplicate"):
                     continue
                 sn, eps = self._ep_spans(item.get("title") or "", season)
                 key = f"{series}|{sn}"
@@ -1009,7 +1065,7 @@ class Engine:
         season: int | None,
     ) -> list[dict[str, Any]]:
         """过滤掉标题重复的、以及集号已经下过的资源（合集按区间展开）。"""
-        seen = await self._transferred_keys()
+        seen = await self._transferred_keys(series, season)
         async with self._ep_lock:
             idx = await self._ep_index_unlocked()
         fresh: list[dict[str, Any]] = []
@@ -1032,12 +1088,18 @@ class Engine:
         season: int | None,
         allow_retry: bool = False,
         priority: int = 100,
+        locked: bool = False,
     ) -> dict[str, Any]:
         root_text = (await self.kv.get("root_input") or self.config.root_path or "anime").strip("/")
         folder = f"{MOUNT_PATH}/{root_text}/{series}"
         active = await self.active_name()
+        if any(t.get("refill") and (not locked or t.get("refill_folder") != folder
+                or t.get("refill_panel") != active) for t in targets):
+            raise ServiceError("补齐目标目录或面板已变化，请重新核对")
         panel = await self.active()
         await self.ensure_dir(panel, folder)
+        # 只对提交前不存在的文件做整理。既有子目录整体排除，无需递归扫描整部作品。
+        before = [r["name"].casefold() for r in await panel.fs_list(folder)]
 
         results: list[dict[str, Any]] = []
         for item in targets:
@@ -1055,51 +1117,74 @@ class Engine:
                 "pub": item.get("pub") or "",
                 "torrent": item.get("torrent") or "",
                 "folder": folder,
+                "before_names": before,
+                "panel": active,
                 "created": time.strftime("%Y-%m-%d %H:%M:%S"),
             }
-            # 先落持久化账本并占用幂等键，再调用 115；重复/并发请求不会再次转存
-            job_id, existing = self.jobs.claim_transfer(
-                series=series, season=entry["season"], key=entry["key"],
-                entry=entry, allow_retry=allow_retry, priority=priority,
-            )
+            if item.get("refill"):
+                entry.update({k: item[k] for k in ("refill", "restore_key", "bgm", "refill_episodes")})
+
+            def claim():
+                return self.jobs.claim_transfer(
+                    series=series, season=entry["season"], key=entry.get("restore_key") or entry["key"],
+                    entry=entry, allow_retry=allow_retry or bool(item.get("refill")), priority=priority,
+                )
+
+            if locked:
+                job_id, existing = claim()
+            else:
+                async with self._transfer_lock:
+                    job_id, existing = claim()
             if job_id is None:
                 state = (existing or {}).get("state") or ""
+                row = {"title": item["title"], "duplicate": True, "state": state,
+                       "tid": (existing or {}).get("tid") or (existing or {}).get("id")}
                 if state in ("failed", "rename_failed", "canceled"):
                     msg = "该任务已进入失败队列，请在任务页手动重试"
-                    results.append({"ok": False, "title": item["title"], "duplicate": True, "message": msg})
+                    results.append({**row, "ok": False, "message": msg})
+                elif state in ("uncertain", "unknown", "submitting"):
+                    results.append({**row, "ok": False, "state": "uncertain", "message": UNCERTAIN})
                 else:
-                    results.append({
-                        "ok": True, "title": item["title"], "duplicate": True,
-                        "tid": (existing or {}).get("tid") or "", "message": "已存在相同任务，未重复提交",
-                    })
+                    results.append({**row, "ok": True, "message": "已存在相同任务，未重复提交"})
                     self.log.info("跳过重复转存：%s", item["title"])
                 continue
             entry["job_id"] = job_id
+            sent = False
             try:
                 async with self._transfer_sem:
                     tool = await self.offline_tool(panel, folder)
                     target_url = await self._normalize_target_url(item["torrent"])
                     entry["url"] = target_url
-                    entry["panel"] = active
+                    if active != await self.active_name() or root_text != (
+                        await self.kv.get("root_input") or self.config.root_path or "anime"
+                    ).strip("/"):
+                        raise ServiceError("转存目录或面板已变化，未提交")
+                    sent = True
                     tid = await panel.add_offline(folder, [target_url], tool)
+                    if not tid:
+                        raise ServiceError("没有返回任务 ID")
                 entry.update({"tid": tid, "state": "submitted"})
-                # 锁内只做队列读改写，避免并发转存丢任务记录
-                async with self._pending_lock:
-                    pending = await self.kv.get("pending") or []
-                    if not any(
-                        p.get("tid") == tid or (p.get("job_id") == job_id)
-                        for p in pending
-                    ):
-                        pending.append(entry)
-                    await self.kv.set("pending", pending)
                 self.jobs.mark_submitted(job_id, tid=tid, entry=entry)
-                results.append({"ok": True, "title": item["title"], "tid": tid})
+                await self._append_pending(entry)
+                results.append({"ok": True, "state": "submitted", "title": item["title"], "tid": tid})
                 self.log.info("115 转存已提交：%s -> %s (%s)", item["title"], folder, tid)
+            except asyncio.CancelledError:
+                if sent:
+                    self.jobs.mark_uncertain(job_id, entry)
+                else:
+                    self.jobs.mark_failed(job_id, error="请求在发送前取消", entry=entry)
+                raise
             except Exception as exc:  # noqa: BLE001
+                if sent and not isinstance(exc, OfflineRejected):
+                    self.jobs.mark_uncertain(job_id, entry)
+                    results.append({"ok": False, "state": "uncertain", "title": item["title"],
+                                    "tid": entry.get("tid") or job_id, "message": UNCERTAIN})
+                    self.log.warning("转存待核对：%s，%s", job_id, type(exc).__name__)
+                    continue
                 msg = str(exc).strip() or type(exc).__name__
                 failed_entry = {**entry, "state": "failed", "message": msg}
                 self.jobs.mark_failed(job_id, error=msg, entry=failed_entry)
-                results.append({"ok": False, "title": item["title"], "message": msg})
+                results.append({"ok": False, "state": "failed", "tid": job_id, "title": item["title"], "message": msg})
                 self.log.warning("115 转存失败：%s -> %s", item["title"], exc)
                 self._notify_bg(
                     "transfer_failed",
@@ -1109,7 +1194,14 @@ class Engine:
                     message=msg,
                 )
         await self._remember_eps(targets, results, series=series, season=season)
-        return {"ok": any(r["ok"] for r in results), "series": series, "folder": folder, "results": results}
+        return _transfer_result(series, folder, results)
+
+    async def _append_pending(self, entry: dict[str, Any]) -> None:
+        async with self._pending_lock:
+            pending = await self.kv.get("pending") or []
+            if not any(p.get("tid") == entry["tid"] or p.get("job_id") == entry["job_id"] for p in pending):
+                pending.append(entry)
+                await self.kv.set("pending", pending)
 
     async def subscriptions(self) -> list[dict[str, Any]]:
         async with self._subs_lock:
@@ -1117,6 +1209,7 @@ class Engine:
         pending = await self.kv.get("pending") or []
         history = await self.kv.get("history") or []
         for rec in subs:
+            rec.pop("initial_skipped", None)
             series = rec.get("series")
             related = [t for t in (pending + history) if t.get("series") == series]
             if not related:
@@ -1132,11 +1225,26 @@ class Engine:
 
     # ---------------------------------------------------------------- 订阅状态 / 通知 / 初始化
     def _load_index(self) -> dict[str, Any]:
+        """详情、订阅、发现、搜索共用一个只读快照。采集器原子替换后自动失效。"""
+        path = self.META_DIR / "index.json"
         try:
-            data = json.loads((self.META_DIR / "index.json").read_text("utf-8"))
-            return data.get("items") or {} if isinstance(data, dict) else {}
+            stat = path.stat()
+            stamp = (path, stat.st_ino, stat.st_mtime_ns, stat.st_size)
+            if self._index_snapshot and self._index_snapshot[0] == stamp:
+                return self._index_snapshot[1]
+            self._index_snapshot = None
+            self._search_index_cache = None
+            data = json.loads(path.read_bytes())
         except (OSError, ValueError):
+            self._index_snapshot = None
+            self._search_index_cache = None
             return {}
+        items = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(items, dict):
+            return {}
+        if stat.st_size <= 32 * 1024 * 1024:
+            self._index_snapshot = (stamp, items)
+        return items
 
     def _read_meta_file(self, bgm: Any) -> dict[str, Any] | None:
         try:
@@ -1330,10 +1438,10 @@ class Engine:
         history = list(await self.kv.get("history") or [])
         active = await self.active_name()
         items: list[dict[str, Any]] = []
-        dirty_hist = False
         for kind, bucket in (("pending", pending), ("history", history)):
             for raw in bucket:
                 e = dict(raw)
+                e.pop("before_names", None)
                 info = naming.parse_release(e.get("title") or "")
                 e["group"] = e.get("group") or info.group
                 e["season"] = e.get("season") or info.season or 1
@@ -1365,19 +1473,15 @@ class Engine:
                     cached = self._folder_cache.get(e.get("folder") or "")
                     if cached and time.time() - cached[0] < FOLDER_TTL:
                         e["size"] = self._match_size(cached[1], e)
-                        if e["size"] and kind == "history":
-                            raw["size"] = e["size"]
-                            dirty_hist = True
                 items.append(e)
-        items.sort(key=lambda x: x.get("at") or "", reverse=True)
-        # 并入持久化失败队列（提交阶段失败、尚未生成 115 任务号的任务也能在任务页看到并手动重试）
-        known = {(e.get("job_id") or "", e.get("tid") or "") for e in items}
+        # 并入仅有账本记录的任务（包含没有收到云端任务号的提交）。
         known_ids = {e.get("job_id") for e in items if e.get("job_id")}
         known_tids = {e.get("tid") for e in items if e.get("tid")}
-        for f in self.jobs.failed():
+        for f in self.jobs.list_active_entries() + self.jobs.failed():
             if (f.get("job_id") in known_ids) or (f.get("tid") and f.get("tid") in known_tids):
                 continue
             e = dict(f)
+            e.pop("before_names", None)
             info = naming.parse_release(e.get("title") or "")
             e["group"] = e.get("group") or info.group
             e["season"] = e.get("season") or info.season or 1
@@ -1400,9 +1504,8 @@ class Engine:
                     name_after = ""
             e["name_after"] = name_after
             e["display_name"] = name_after or e.get("title") or ""
-            e["kind"] = "failed"
-            e["state"] = "failed"
-            e["message"] = e.get("error") or e.get("message") or "转存失败"
+            e["kind"] = "failed" if e["state"] in ("failed", "rename_failed", "canceled") else "pending"
+            e["message"] = e.get("error") or e.get("message") or ""
             updated = float(e.get("updated_at") or 0)
             e["at"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(updated)) if updated else (e.get("created") or "")
             e["panel_label"] = PANEL_LABEL.get(e.get("panel") or "", e.get("panel") or "")
@@ -1410,6 +1513,7 @@ class Engine:
             e.setdefault("tid", e.get("job_id") or "")
             items.append(e)
 
+        items.sort(key=lambda x: x.get("at") or "", reverse=True)
         groups: dict[str, dict[str, Any]] = {}
         for e in items:
             key = e.get("series") or e.get("title") or "未命名"
@@ -1438,8 +1542,6 @@ class Engine:
             if e.get("group") and e["group"] not in g["groups"]:
                 g["groups"].append(e["group"])
 
-        if dirty_hist:
-            await self.kv.set("history", history[-200:])
         paused = len([e for e in items if e.get("paused_other")])
         try:
             await self.backfill_sizes(items)
@@ -1450,8 +1552,9 @@ class Engine:
             "pending": len([e for e in items if e.get("kind") == "pending"]),
             "done": len([e for e in items if e.get("state") == "done"]),
             "failed": len(
-                [e for e in items if e.get("state") in ("failed", "rename_failed", "canceled", "unknown")]
+                [e for e in items if e.get("state") in ("failed", "rename_failed", "canceled")]
             ),
+            "uncertain": sum(e.get("state") in ("uncertain", "unknown") for e in items),
             "paused": paused,
         }
         panels = sorted({e.get("panel") for e in items if e.get("panel")})
@@ -1524,6 +1627,7 @@ class Engine:
                     "ended": False,
                     "auto": bool(auto),
                     "from_bgm": from_bgm,
+                    "initial_skipped": None,
                     "followed_seasons": [],
                 }
                 subs.append(rec)
@@ -1553,8 +1657,6 @@ class Engine:
                 rec["ended"] = False
                 rec.pop("ended_at", None)
             send_limit = rec["limit"]
-            if finished is True:
-                send_limit = max(int(send_limit or 3), 30)   # 已完结：一次性把 RSS 能拿到的都补上
             rec_group = rec.get("group")
             rec_resolution = rec.get("resolution")
             await self.kv.set("subscriptions", subs)
@@ -1568,18 +1670,20 @@ class Engine:
                 limit=send_limit,
                 resolution=rec_resolution,
                 group=rec_group,
+                subscription_id=sid,
             )
-        except ServiceError as exc:
-            transfer = {"ok": False, "series": series, "folder": "", "results": [], "message": str(exc)}
+        except Exception as exc:  # 已保存与提交是否成功分开返回
+            transfer = {**_transfer_result(series, "", []), "failed": 1, "message": describe_light(exc)}
 
-        ok_count = len([r for r in transfer.get("results", []) if r.get("ok")]) if transfer.get("ok") else 0
+        ok_count = _submitted_count(transfer)
         async with self._subs_lock:
             subs = await self.kv.get("subscriptions") or []
             cur = next((s for s in subs if s.get("id") == sid), None)
             if cur is not None:
-                if transfer.get("ok"):
+                if ok_count:
                     cur["total"] = int(cur.get("total") or 0) + ok_count
                     cur["last_submit"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                if transfer.get("ok"):
                     cur.pop("last_error", None)
                 elif transfer.get("message"):
                     cur["last_error"] = str(transfer.get("message"))[:160]
@@ -1589,11 +1693,13 @@ class Engine:
                 snap = dict(snap)
                 snap["removed"] = True
 
+        snap.pop("initial_skipped", None)
         if created and not snap.get("removed"):
-            msg = f"已加入，一次性转存 {int(snap.get('total') or 0)} 集" if finished else "已订阅"
+            msg = "订阅已保存，" + (transfer.get("message") or f"已提交 {ok_count} 条")
             self._notify_bg("subscribe", series=series, title=series, message=msg)
         return {
             "ok": bool(transfer.get("ok")),
+            "saved": not snap.get("removed", False),
             "created": created,
             "ended": bool(snap.get("ended")),
             "subscription": snap,
@@ -1677,98 +1783,7 @@ class Engine:
         if health.get("ok") is False:
             self.log.debug("115 CK 已失效，暂停本轮订阅转存")
             return {"checked": 0, "submitted": 0, "ended": [], "paused": True}
-        async with self._subs_lock:
-            subs = await self.kv.get("subscriptions") or []
-            enabled = [dict(s) for s in subs if s.get("enabled", True) and not s.get("ended")]
-        if not enabled:
-            return {"checked": 0, "submitted": 0, "ended": []}
-        checked = 0
-        submitted = 0
-        updates: dict[str, dict[str, Any]] = {}
-        for rec in enabled:
-            sid = str(rec.get("id") or "")
-            if not sid:
-                continue
-            up: dict[str, Any] = {}
-            finished = self._bgm_finished(rec.get("bgm"))
-            try:
-                items = await self.fetch_rss(rec["rss_url"])
-            except Exception as exc:  # noqa: BLE001
-                up["last_error"] = describe_light(exc)[:160]
-                updates[sid] = up
-                continue
-            for _x in items:
-                _i = naming.parse_release(_x.get("title") or "")
-                _x.setdefault("resolution", _i.resolution)
-                _x.setdefault("group", _i.group)
-            checked += 1
-            up["last_check"] = time.strftime("%Y-%m-%d %H:%M:%S")
-            up["last_scan"] = len(items)
-            try:
-                fresh = await self._fresh_items(items, series=rec["series"], season=rec.get("season"))
-            except Exception as exc:  # noqa: BLE001
-                up["last_error"] = describe_light(exc)[:160]
-                updates[sid] = up
-                continue
-            want = rec.get("resolution")
-            if want:
-                fresh = [x for x in fresh if (x.get("resolution") or "") == want]
-            want_g = rec.get("group")
-            if want_g:
-                fresh = [x for x in fresh if _same_group(want_g, x.get("title") or "")]
-            if finished is True:
-                up["ended"] = True
-            if not fresh:
-                up["clear_error"] = True
-                updates[sid] = up
-                continue
-            cap = 30 if finished is True else max(1, min(int(rec.get("limit") or self.config.transfer_limit), 30))
-            try:
-                res = await self._submit_targets(fresh[:cap], series=rec["series"], season=rec.get("season"), priority=10)
-            except Exception as exc:  # noqa: BLE001
-                up["last_error"] = describe_light(exc)[:160]
-                updates[sid] = up
-                continue
-            ok_count = len([r for r in res.get("results", []) if r.get("ok")])
-            if ok_count:
-                submitted += ok_count
-                up["add_total"] = ok_count
-                up["last_submit"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                up["clear_error"] = True
-                self.log.info("订阅自动转存：%s 新增 %s 集", rec.get("series"), ok_count)
-            updates[sid] = up
-
-        finished_now: list[str] = []
-        async with self._subs_lock:
-            subs = await self.kv.get("subscriptions") or []
-            changed = False
-            for rec in subs:
-                sid = str(rec.get("id") or "")
-                up = updates.get(sid)
-                if not up:
-                    continue
-                changed = True
-                if "last_check" in up:
-                    rec["last_check"] = up["last_check"]
-                if "last_scan" in up:
-                    rec["last_scan"] = up["last_scan"]
-                if up.get("add_total"):
-                    rec["total"] = int(rec.get("total") or 0) + int(up["add_total"])
-                if up.get("last_submit"):
-                    rec["last_submit"] = up["last_submit"]
-                if up.get("clear_error"):
-                    rec.pop("last_error", None)
-                if "last_error" in up:
-                    rec["last_error"] = up["last_error"]
-                if up.get("ended") and not rec.get("ended"):
-                    rec["ended"] = True
-                    rec["ended_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                    finished_now.append(rec.get("series") or "")
-            if changed:
-                await self.kv.set("subscriptions", subs)
-        for series in finished_now:
-            self._notify_bg("ended", series=series, title=series, message="已完结，停止追新")
-        return {"checked": checked, "submitted": submitted, "ended": finished_now}
+        return await self._check_subscriptions(sid=None, automatic=True)
 
     async def subscription(self, sid: str) -> dict[str, Any]:
         for rec in await self.kv.get("subscriptions") or []:
@@ -1821,109 +1836,69 @@ class Engine:
     async def check_subscription(self, sid: str | None = None) -> dict[str, Any]:
         """立刻检查一次订阅；sid 为空则检查所有启用的订阅。
         锁只用于读取订阅快照与最后合并回写，逐条检查（网络）在锁外执行。"""
+        return await self._check_subscriptions(sid=sid, automatic=False)
+
+    async def _check_subscriptions(self, *, sid: str | None, automatic: bool) -> dict[str, Any]:
         async with self._subs_lock:
             subs = await self.kv.get("subscriptions") or []
-            if sid and not any(s.get("id") == sid for s in subs):
-                raise ServiceError("订阅不存在")
-            if sid:
-                picked = [dict(s) for s in subs if s.get("id") == sid]
-            else:
-                picked = [dict(s) for s in subs if s.get("enabled", True)]
-        checked = 0
-        submitted = 0
-        details: list[dict[str, Any]] = []
-        updates: dict[str, dict[str, Any]] = {}
+            picked = [dict(r) for r in subs if r.get("id") == sid] if sid else [
+                dict(r) for r in subs if r.get("enabled", True) and not (automatic and r.get("ended"))
+            ]
+        if sid and not picked:
+            raise ServiceError("订阅不存在")
+        ended = []
+        details = []
         for rec in picked:
-            rec_id = str(rec.get("id") or "")
-            item: dict[str, Any] = {
-                "id": rec_id,
-                "series": rec.get("series"),
-                "checked": False,
-                "submitted": 0,
-            }
-            up: dict[str, Any] = {}
+            item = {"id": rec["id"], "series": rec["series"], "checked": False, "submitted": 0}
+            details.append(item)
+            finished = automatic and self._bgm_finished(rec.get("bgm")) is True
             try:
                 items = await self.fetch_rss(rec["rss_url"])
-            except Exception as exc:  # noqa: BLE001
-                msg = describe_light(exc)[:160]
-                up["last_error"] = msg
-                updates[rec_id] = up
-                item["error"] = msg
-                details.append(item)
-                continue
-            for _x in items:
-                _i = naming.parse_release(_x.get("title") or "")
-                _x.setdefault("resolution", _i.resolution)
-                _x.setdefault("group", _i.group)
-            checked += 1
-            item["checked"] = True
-            up["last_check"] = time.strftime("%Y-%m-%d %H:%M:%S")
-            up["last_scan"] = len(items)
-            try:
-                fresh = await self._fresh_items(items, series=rec["series"], season=rec.get("season"))
-            except Exception as exc:  # noqa: BLE001
-                msg = describe_light(exc)[:160]
-                up["last_error"] = msg
-                updates[rec_id] = up
-                item["error"] = msg
-                details.append(item)
-                continue
-            want_r = rec.get("resolution")
-            if want_r:
-                fresh = [x for x in fresh if (x.get("resolution") or "") == want_r]
-            want_g = rec.get("group")
-            if want_g:
-                fresh = [x for x in fresh if _same_group(want_g, x.get("title") or "")]
-            if not fresh:
-                up["clear_error"] = True
-                updates[rec_id] = up
-                details.append(item)
-                continue
-            cap = max(1, min(int(rec.get("limit") or self.config.transfer_limit), 30))
-            try:
-                res = await self._submit_targets(fresh[:cap], series=rec["series"], season=rec.get("season"), priority=10)
-            except Exception as exc:  # noqa: BLE001
-                msg = describe_light(exc)[:160]
-                up["last_error"] = msg
-                updates[rec_id] = up
-                item["error"] = msg
-                details.append(item)
-                continue
-            ok_count = len([r for r in res.get("results", []) if r.get("ok")])
-            item["submitted"] = ok_count
-            submitted += ok_count
-            if ok_count:
-                up["add_total"] = ok_count
-                up["last_submit"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                up["clear_error"] = True
-            updates[rec_id] = up
-            details.append(item)
-
-        if updates:
+                item["checked"] = True
+                for row in items:
+                    if not row.get("resolution"):
+                        row["resolution"] = naming.parse_release(row.get("title") or "").resolution
+                limit = max(1, min(int(rec.get("limit") or self.config.transfer_limit), 30))
+                fresh = await self._subscription_candidates(
+                    items, series=rec["series"], season=rec.get("season"), group=rec.get("group"),
+                    resolution=rec.get("resolution"), sid=rec["id"], limit=limit,
+                )
+                if fresh:
+                    res = await self._submit_targets(
+                        fresh[:limit], series=rec["series"], season=rec.get("season"), priority=10,
+                    )
+                    item["submitted"] = _submitted_count(res)
+                    for field in ("uncertain", "failed", "duplicates"):
+                        item[field] = res.get(field, 0)
+                    if not res.get("ok"):
+                        item["error"] = res.get("message") or "转存未全部提交"
+            except Exception as exc:  # 一条订阅失败不阻塞其余订阅
+                item.update(error=describe_light(exc)[:160], failed=1)
             async with self._subs_lock:
                 subs = await self.kv.get("subscriptions") or []
-                changed = False
-                for rec in subs:
-                    rid = str(rec.get("id") or "")
-                    up = updates.get(rid)
-                    if not up:
-                        continue
-                    changed = True
-                    if "last_check" in up:
-                        rec["last_check"] = up["last_check"]
-                    if "last_scan" in up:
-                        rec["last_scan"] = up["last_scan"]
-                    if up.get("add_total"):
-                        rec["total"] = int(rec.get("total") or 0) + int(up["add_total"])
-                    if up.get("last_submit"):
-                        rec["last_submit"] = up["last_submit"]
-                    if up.get("clear_error"):
-                        rec.pop("last_error", None)
-                    if "last_error" in up:
-                        rec["last_error"] = up["last_error"]
-                if changed:
-                    await self.kv.set("subscriptions", subs)
-        return {"ok": True, "checked": checked, "submitted": submitted, "items": details}
+                cur = next((row for row in subs if row.get("id") == rec["id"]), None)
+                if not cur:
+                    continue
+                now = time.strftime("%Y-%m-%d %H:%M:%S")
+                if item["checked"]:
+                    cur.update(last_check=now, last_scan=len(items))
+                if item["submitted"]:
+                    cur["total"] = int(cur.get("total") or 0) + item["submitted"]
+                    cur["last_submit"] = now
+                if item.get("error"):
+                    cur["last_error"] = item["error"]
+                else:
+                    cur.pop("last_error", None)
+                    if finished and not cur.get("ended"):
+                        cur.update(ended=True, ended_at=now)
+                        ended.append(cur["series"])
+                await self.kv.set("subscriptions", subs)
+
+        for title in ended:
+            self._notify_bg("ended", series=title, title=title, message="已完结，停止追新")
+        counters = {k: sum(item.get(k, 0) for item in details)
+                    for k in ("checked", "submitted", "failed", "duplicates", "uncertain")}
+        return {"ok": not any(x.get("error") for x in details), **counters, "ended": ended, "items": details}
 
     async def check_seasons(self, push: bool = True) -> dict[str, Any]:
         """追过的番出现「续集」且续集已开播 → 自动建下一季订阅（继承字幕组/分辨率，按 bgm 去重）。"""
@@ -2211,11 +2186,7 @@ class Engine:
                 )
                 # 仅在 meta 没有 Mikan 映射时才读取大索引确认是否在播缺映射，避免每次详情请求重复解析 index.json
                 if not incomplete and not (data.get("mikan") or []):
-                    try:
-                        idx = json.loads((self.META_DIR / "index.json").read_text("utf-8"))
-                        it = (idx.get("items") or {}).get(str(bgm)) or {}
-                    except (OSError, ValueError):
-                        it = {}
+                    it = self._load_index().get(str(bgm)) or {}
                     mikan = it.get("mikan") if isinstance(it.get("mikan"), list) else (data.get("mikan") or [])
                     airing = bool(it.get("air_weekday") if "air_weekday" in it else data.get("air_weekday"))
                     if airing and not mikan:
@@ -2277,12 +2248,11 @@ class Engine:
         except (OSError, ValueError) as exc:
             raise ServiceError("元数据读取失败") from exc
         try:
-            idx = json.loads((self.META_DIR / "index.json").read_text("utf-8"))
-            it = (idx.get("items") or {}).get(str(bgm)) or {}
+            it = self._load_index().get(str(bgm)) or {}
             if it.get("air_weekday") is not None:
                 data["air_weekday"] = it.get("air_weekday")
             if isinstance(it.get("genres"), list):
-                data["genres"] = it.get("genres")
+                data["genres"] = list(it["genres"])
             for k in ("poster_tl", "backdrop_tl"):
                 if it.get(k):
                     data[k] = it.get(k)
@@ -2292,7 +2262,7 @@ class Engine:
             if "region" in it:
                 data["region"] = it.get("region")
             if isinstance(it.get("mikan"), list):
-                data["mikan"] = it.get("mikan")
+                data["mikan"] = list(it["mikan"])
             if "has_res" in it:
                 data["has_res"] = bool(it.get("has_res"))
             prefs = self._tmdb_prefs()
@@ -2325,7 +2295,7 @@ class Engine:
             if "has_res" in it and "has_res" not in data:
                 data["has_res"] = it.get("has_res")
             if not isinstance(data.get("ratings"), dict) and isinstance(it.get("ratings"), dict):
-                data["ratings"] = it.get("ratings")
+                data["ratings"] = dict(it["ratings"])
             data["poster_lang"] = prefs["poster_lang"]
             data["backdrop_lang"] = prefs["backdrop_lang"]
         except (OSError, ValueError):
@@ -2521,22 +2491,12 @@ class Engine:
                 "message": f"订阅已创建，但首次转存失败：{tmsg}" if tmsg else "订阅已创建，但首次转存未成功"}
 
     def _load_search_index(self) -> tuple[list[dict[str, Any]], dict[int, dict[str, Any]]]:
-        """按 index.json 的 mtime/size 缓存本地搜索索引，避免每次请求重新解析大 JSON。"""
-        path = self.META_DIR / "index.json"
-        try:
-            st = path.stat()
-        except OSError:
-            return [], {}
-        stamp = (st.st_mtime_ns, st.st_size)
-        if self._search_index_cache and self._search_index_cache[0] == stamp:
-            return self._search_index_cache[1], self._search_index_cache[2]
+        """搜索衍生数据与 _load_index 的原始快照同步失效。"""
+        items = self._load_index()
+        if self._search_index_cache is not None:
+            return self._search_index_cache
         entries: list[dict[str, Any]] = []
         by: dict[int, dict[str, Any]] = {}
-        try:
-            data = json.loads(path.read_text("utf-8"))
-            items = data.get("items") or {}
-        except (OSError, ValueError):
-            items = {}
         if isinstance(items, dict):
             for it in items.values():
                 if not isinstance(it, dict) or not it.get("bgm"):
@@ -2560,7 +2520,7 @@ class Engine:
                     "tags": tags,
                 }
                 if isinstance(it.get("ratings"), dict):
-                    row["ratings"] = it["ratings"]
+                    row["ratings"] = dict(it["ratings"])
                 elif row.get("score"):
                     row["ratings"] = {"bgm": row["score"], "tmdb": None, "mal": None, "anilist": None}
                 entries.append(
@@ -2574,7 +2534,8 @@ class Engine:
                     }
                 )
                 by[bid] = row
-        self._search_index_cache = (stamp, entries, by)
+        if self._index_snapshot:
+            self._search_index_cache = (entries, by)
         return entries, by
 
     def _remember_search(self, nq: str, result: dict[str, Any]) -> None:
@@ -2766,12 +2727,7 @@ class Engine:
         except Exception:  # noqa: BLE001
             rel = {"items": []}
         items = rel.get("items") or []
-        air_wd = None
-        try:
-            idx = json.loads((self.META_DIR / "index.json").read_text("utf-8"))
-            air_wd = ((idx.get("items") or {}).get(str(bgm)) or {}).get("air_weekday")
-        except (OSError, ValueError):
-            pass
+        air_wd = (self._load_index().get(str(bgm)) or {}).get("air_weekday")
         if items:
             for rule in rules:
                 if rule.get("airing_only") and not air_wd:
@@ -2901,11 +2857,6 @@ class Engine:
     def _discover_build(self) -> dict[str, Any]:
         from datetime import date
 
-        try:
-            raw = json.loads((self.META_DIR / "index.json").read_text("utf-8"))
-        except (OSError, ValueError):
-            raw = {}
-
         def _score(it: dict[str, Any]) -> float:
             try:
                 return float(it.get("score") or 0)
@@ -2923,7 +2874,7 @@ class Engine:
         week_seen: set[int] = set()
         prefs = self._tmdb_prefs()
         cover = self.cover_prefs()
-        for raw_it in (raw.get("items") or {}).values():
+        for raw_it in self._load_index().values():
             if not (
                 isinstance(raw_it, dict)
                 and raw_it.get("bgm")
@@ -3292,58 +3243,83 @@ class Engine:
 
     async def reorganize(self, tid: str | None = None, force: bool = False) -> dict[str, Any]:
         """对已完成/改名失败的任务重跑一次改名（不会重新下载）。"""
+        async with self._poll_lock:
+            return await self._reorganize(tid, force)
+
+    async def _reorganize(self, tid: str | None, force: bool) -> dict[str, Any]:
         alist = await self.active()
         active = await self.active_name()
-        pending = await self.kv.get("pending") or []
         history = await self.kv.get("history") or []
         done: list[dict[str, Any]] = []
-        for bucket in (pending, history):
-            for entry in bucket:
-                if tid and entry.get("tid") != tid:
-                    continue
-                if entry.get("panel") and entry["panel"] != active:
-                    done.append({"tid": entry.get("tid"), "ok": False,
-                                 "message": f"该任务由 {PANEL_LABEL[entry['panel']]} 提交，请先切回再改名"})
-                    continue
-                if not tid and entry.get("state") == "done" and not force:
-                    continue
-                try:
-                    entry["renamed"] = await self.organize(entry, alist)
-                    entry["state"] = "done"
-                    entry.pop("message", None)
-                    self.jobs.update_by_tid(str(entry.get("tid") or ""), "done", entry=entry)
-                    done.append({"tid": entry.get("tid"), "ok": True, "renamed": entry["renamed"]})
-                except Exception as exc:  # noqa: BLE001
-                    entry["state"] = "rename_failed"
-                    entry["message"] = str(exc).strip() or type(exc).__name__
-                    self.jobs.update_by_tid(
-                        str(entry.get("tid") or ""), "rename_failed", entry=entry,
-                        error=entry["message"],
-                    )
-                    done.append({"tid": entry.get("tid"), "ok": False, "message": entry["message"]})
-        await self.kv.set("pending", pending)
+        for entry in history:
+            if entry.get("state") not in {"done", "rename_failed"}:
+                continue
+            if tid and entry.get("tid") != tid:
+                continue
+            if "before_names" not in entry:
+                if tid:
+                    done.append({"tid": tid, "ok": False, "message": "旧任务缺少提交前的文件清单，无法安全整理"})
+                continue
+            if entry.get("panel") and entry["panel"] != active:
+                done.append({"tid": entry.get("tid"), "ok": False,
+                             "message": f"该任务由 {PANEL_LABEL[entry['panel']]} 提交，请先切回再改名"})
+                continue
+            if not tid and entry.get("state") == "done" and not force:
+                continue
+            try:
+                entry["renamed"] = await self.organize(entry, alist)
+                entry["state"] = "done"
+                entry.pop("message", None)
+                self.jobs.update_by_tid(str(entry.get("tid") or ""), "done", entry=entry)
+                done.append({"tid": entry.get("tid"), "ok": True, "renamed": entry["renamed"]})
+            except Exception as exc:  # noqa: BLE001
+                entry["state"] = "rename_failed"
+                entry["message"] = str(exc).strip() or type(exc).__name__
+                self.jobs.update_by_tid(
+                    str(entry.get("tid") or ""), "rename_failed", entry=entry,
+                    error=entry["message"],
+                )
+                done.append({"tid": entry.get("tid"), "ok": False, "message": entry["message"]})
         await self.kv.set("history", history[-200:])
         return {"ok": all(d["ok"] for d in done) if done else False, "results": done}
 
     async def drop_task(self, tid: str) -> dict[str, Any]:
         """取消云下载任务并从队列里移除（失败/卡住时可以重来）。"""
-        try:
+        async with self._poll_lock:
+            return await self._drop_task(tid)
+
+    async def _drop_task(self, tid: str) -> dict[str, Any]:
+        if not tid:
+            raise ServiceError("缺少任务号")
+        job = self.jobs.get_by_tid(tid)
+        if job and job.get("state") in {"submitting", "unknown", "uncertain"}:
+            raise ServiceError("任务状态待核对，不能直接移除")
+        pending = await self.kv.get("pending") or []
+        target = next((e for e in pending if e.get("tid") == tid), None)
+        if target:
+            if target.get("state") == "unknown" or target.get("panel") not in (None, await self.active_name()):
+                raise ServiceError("请先确认原面板中的任务状态")
             alist = await self.active()
             await alist.cancel_task(tid)
-        except Exception as exc:  # noqa: BLE001
-            self.log.debug("取消 115 任务失败（可能已结束）：%s", exc)
-        pending = await self.kv.get("pending") or []
-        keep = [p for p in pending if p.get("tid") != tid]
-        removed = len(pending) - len(keep)
-        await self.kv.set("pending", keep)
+        async with self._pending_lock:
+            pending = await self.kv.get("pending") or []
+            keep = [p for p in pending if p.get("tid") != tid]
+            removed = len(pending) - len(keep)
+            if removed:
+                await self.kv.set("pending", keep)
         history = await self.kv.get("history") or []
+        removed += sum(h.get("tid") == tid for h in history)
         history = [h for h in history if h.get("tid") != tid]
         await self.kv.set("history", history)
         self.jobs.delete_by_tid(tid)
-        return {"ok": removed > 0, "removed": removed}
+        return {"ok": bool(removed or job), "removed": removed or int(bool(job))}
 
     async def retry_task(self, tid: str) -> dict[str, Any]:
-        """重试失败任务：改名失败 → 重跑改名；失败/取消/未知 → 用原链接重新提交这一集。"""
+        """仅重试明确失败的步骤，网盘受理情况不明时禁止重发。"""
+        async with self._poll_lock:
+            return await self._retry_task(tid)
+
+    async def _retry_task(self, tid: str) -> dict[str, Any]:
         if not tid:
             raise ServiceError("缺少任务号")
         pending = list(await self.kv.get("pending") or [])
@@ -3360,6 +3336,8 @@ class Engine:
         job_only = False
         if old is None:
             job = self.jobs.get_by_tid(tid)
+            if job and job["state"] in ("uncertain", "unknown", "submitting"):
+                raise ServiceError(UNCERTAIN)
             if job and job.get("state") in ("failed", "rename_failed", "canceled"):
                 old = dict(job.get("entry") or {})
                 old["state"] = job.get("state")
@@ -3374,19 +3352,24 @@ class Engine:
             if job_only:
                 self.jobs.update_by_tid(tid, "rename_failed", error="任务不在活动队列中")
                 raise ServiceError("该任务不在活动队列中，无法改名重试")
-            res = await self.reorganize(tid)
+            res = await self._reorganize(tid, False)
             row = (res.get("results") or [{}])[0]
             if row.get("ok"):
                 return {"ok": True, "action": "rename", "tid": tid, "message": "已重新改名"}
             raise ServiceError(row.get("message") or "改名仍失败")
-        if not old_in_history:
+        if state in ("uncertain", "unknown", "submitting"):
+            raise ServiceError(UNCERTAIN)
+        if not old_in_history or state not in ("failed", "canceled"):
             raise ServiceError("任务还在进行中，无需重试")
+        if old.get("refill"):
+            raise ServiceError("补齐任务须先复核网盘文件，请在片源页重新预览并提交失败项")
         key = old.get("key") or self._key(old.get("title") or "")
         for bucket in (pending, history):
             for e in bucket:
                 if e is old:
                     continue
-                if (e.get("key") or "") == key and (e.get("state") == "done" or e in pending):
+                if (e.get("series") == old.get("series") and e.get("season") == old.get("season")
+                        and (e.get("key") or "") == key and (e.get("state") == "done" or e in pending)):
                     raise ServiceError("这一集已有任务（已完成或进行中），不重复提交")
         url = old.get("url") or old.get("torrent") or ""
         title = old.get("title") or ""
@@ -3403,7 +3386,7 @@ class Engine:
             source_title=title,
             retry=True,
         )
-        if not res.get("ok"):
+        if not res.get("ok") or not _submitted_count(res):
             msg = ""
             for r in res.get("results") or []:
                 if not r.get("ok"):
@@ -3445,19 +3428,63 @@ class Engine:
         info = naming.parse_release(title)
         return f"{sanitize(info.title_hint).lower()}|{info.season}|{info.episode}|{info.episode_end}"
 
-    async def _transferred_keys(self) -> set[str]:
+    async def _transferred_keys(self, series: str, season: int | None) -> set[str]:
         keys = set()
         for row in (await self.kv.get("history") or []) + (await self.kv.get("pending") or []):
-            if row.get("key"):
+            if (row.get("key") and row.get("series") == series and
+                    (row.get("season") or 1) == (season or 1)):
                 keys.add(row["key"])
         return keys
 
     # ---------------------------------------------------------------- 轮询
     async def poll_once(self) -> None:
+        async with self._poll_lock:
+            await self._poll_once()
+
+    async def _reconcile_uncertain(self) -> None:
+        """限频核对未返回任务号的转存。只认新增、同源同名且大小一致的单个视频。"""
+        if time.monotonic() < self._next_reconcile:
+            return
+        active = await self.active_name()
+        candidates = [e for e in self.jobs.list_active_entries()
+                      if e["state"] == "uncertain" and e.get("panel") == active
+                      and "before_names" in e and e.get("size") and e.get("folder")]
+        if not candidates:
+            return
+        self._next_reconcile = time.monotonic() + FOLDER_MIN_GAP
+        entry = candidates[self._reconcile_cursor % len(candidates)]
+        self._reconcile_cursor += 1
+        info = naming.parse_release(entry["title"])
+        if info.is_batch or info.episode is None:
+            return
+        base = (await self.kv.get("root_input") or self.config.root_path or "anime").strip("/")
+        if entry["folder"] != f"{MOUNT_PATH}/{base}/{entry['series']}":
+            return
+        panel = await self.active()
+        matches = [row for row in await panel.fs_list(entry["folder"])
+                   if not row["is_dir"] and naming.is_video(row["name"])
+                   and naming.parse_release(row["name"]).stem == info.stem]
+        if len(matches) != 1:
+            return
+        name = matches[0]["name"]
+        if name.casefold() in entry["before_names"] or int(matches[0].get("size") or 0) != entry["size"]:
+            return
+        entry.update(state="done", done_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+                     name_after=name, message="已核对新增文件，保留原名", reconciled=True)
+        if self.jobs.confirm_file(entry["job_id"], entry):
+            history = await self.kv.get("history") or []
+            await self.kv.set("history", (history + [entry])[-200:])
+            await self._remember_eps([entry], [{"ok": True}], series=entry["series"], season=entry["season"])
+
+    async def _poll_once(self) -> None:
         health = await self.cookie_health()
         if health.get("ok") is False:
             self.log.debug("115 CK 已失效，跳过本轮转存轮询（队列已暂停）")
             return
+        try:
+            await self._reconcile_uncertain()
+        except Exception as exc:
+            self.log.debug("待核对任务暂未确认：%s", type(exc).__name__)
         pending = await self.kv.get("pending") or []
         if not pending:
             return
@@ -3465,6 +3492,7 @@ class Engine:
         active = await self.active_name()
         history = await self.kv.get("history") or []
         keep: list[dict[str, Any]] = []
+        polled = {p.get("tid") for p in pending}
         for entry in pending:
             tid = entry.get("tid")
             if entry.get("panel") and entry["panel"] != active:
@@ -3486,6 +3514,7 @@ class Engine:
                 keep.append(entry)
                 continue
             raw_state = info.get("state")
+            entry.pop("message", None)
             status_text = str(info.get("status") or "")
             state = classify_offline_state(raw_state, status_text)
             entry["state"] = state
@@ -3550,7 +3579,10 @@ class Engine:
             else:
                 self.jobs.update_by_tid(str(tid or ""), state if state in ("running", "organizing", "submitted") else "submitted")
                 keep.append(entry)
-        await self.kv.set("pending", keep)
+        # 轮询期间还会有提交完成，不用旧快照覆盖这些新任务。
+        async with self._pending_lock:
+            keep.extend(e for e in await self.kv.get("pending") or [] if e.get("tid") not in polled)
+            await self.kv.set("pending", keep)
         await self.kv.set("history", history[-200:])
 
     async def organize(self, entry: dict[str, Any], alist: PanClient) -> list[str]:
@@ -3559,45 +3591,72 @@ class Engine:
         renamed: list[str] = []
         if not self.config.auto_rename:
             return renamed
+        if "before_names" not in entry:
+            raise ServiceError("缺少提交前的文件清单，已保留原文件，请手动核对")
+        before = set(entry["before_names"])
         entry_info = naming.parse_release(entry.get("title") or "")
-        entry_ep = entry_info.episode
-        async for rel_dir, files in self._walk(alist, folder):
+        season = entry.get("season") or entry_info.season or 1
+        expected = set(entry.get("refill_episodes") or self._ep_spans(entry["title"], season)[1])
+        titles = {_norm_name(v) for v in (entry["series"], entry_info.title_hint) if v}
+
+        def owned(name: str, *, subtitle: bool = False) -> bool:
+            if not name or "/" in name or "\\" in name or name in {".", ".."}:
+                return False
+            info = naming.parse_release(name)
+            if info.season and info.season != season:
+                return False
+            if entry_info.group and _norm_name(entry_info.group) != _norm_name(info.group):
+                return False
+            if info.resolution and entry_info.resolution and info.resolution != entry_info.resolution:
+                return False
+            if not subtitle and info.stem == entry_info.stem:
+                return True
+            if _norm_name(info.title_hint) not in titles:
+                return False
+            eps = self._ep_spans(name, season)[1]
+            if subtitle and not eps:
+                return True  # 仅允许下面的唯一视频匹配
+            return bool(eps and eps <= expected)
+
+        # 只处理提交时不存在的路径。原作品目录内的其他季、手动上传及其子目录原样保留。
+        rows = await alist.fs_list(folder)
+        directories = [(folder, rows)]
+        for row in rows:
+            name = row["name"]
+            if (row.get("is_dir") and name.casefold() not in before
+                    and "/" not in name and "\\" not in name
+                    and (owned(name) or re.fullmatch(r"[0-9a-fA-F]{40}", name))):
+                path = f"{folder}/{name}"
+                directories.append((path, await alist.fs_list(path)))
+
+        for rel_dir, rows in directories:
+            existing = {r["name"].casefold() for r in rows}
+            files = [r["name"] for r in rows if not r.get("is_dir")
+                     and (rel_dir != folder or r["name"].casefold() not in before)]
             video_targets: list[tuple[int | None, str, str]] = []
             video_renames: list[tuple[str, str]] = []
             all_video_eps: set[int | None] = set()
             for name in files:
                 if not naming.is_video(name):
                     continue
-                # 已经是规范名（含 SxxEyy）就别再动，避免和其他任务的成果打架
-                canonical = bool(re.search(r"S\d{2}E\d{2}(?:-E\d{2})?", name)) and " - " in name
                 info = naming.parse_release(name)
-                if canonical:
-                    target = name
-                else:
-                    if info.episode is None:
-                        # 文件名里没集数时（例如被上一轮改懵了），回退用任务标题里的集数
-                        info.episode = entry_info.episode
-                        info.episode_end = entry_info.episode_end
-                        if info.season is None:
-                            info.season = entry_info.season
-                    info.group = info.group or self._group_from(entry["title"])
-                    if entry_ep and info.episode and info.episode != entry_ep:
-                        all_video_eps.add(info.episode)
-                        continue  # 同一目录里别的集，不属于这次任务
-                    target = naming.build_episode_name(entry["series"], info, entry.get("season"))
-                    if target != name:
-                        video_renames.append((name, target))
                 all_video_eps.add(info.episode)
+                if not owned(name):
+                    continue
+                canonical = bool(re.search(r"S\d{2}E\d{2}(?:-E\d{2})?", name)) and " - " in name
+                target = name if canonical else naming.build_episode_name(entry["series"], info, season)
+                if target != name:
+                    if target.casefold() in existing or "/" in target or "\\" in target:
+                        raise ServiceError(f"文件名冲突或无效，保留原文件：{name}")
+                    existing.add(target.casefold())
+                    video_renames.append((name, target))
                 video_targets.append((info.episode, target, info.resolution))
 
-            existing = {str(f).lower() for f in files}
             for old, new in video_renames:
-                await alist.fs_rename(f"{rel_dir}/{old}".replace("//", "/"), new)
+                await alist.fs_rename(f"{rel_dir}/{old}", new)
                 renamed.append(new)
-                existing.discard(old.lower())
-                existing.add(new.lower())
 
-            subtitles = [f for f in files if naming.is_subtitle(f)]
+            subtitles = [f for f in files if naming.is_subtitle(f) and owned(f, subtitle=True)]
             if not subtitles or not video_targets:
                 continue
 
@@ -3614,7 +3673,7 @@ class Engine:
                     by_res = [v for v in cands if v[2] == sinfo.resolution]
                     if len(by_res) == 1:
                         return by_res[0]
-                return cands[0]
+                return cands[0] if len(cands) == 1 else None
 
             # 按目标视频归类字幕；同一原文名（仅扩展名不同，如 idx+sub）视为一组
             plans: dict[str, list[tuple[str, str, str]]] = {}
@@ -3650,92 +3709,32 @@ class Engine:
                     target = f"{stem}{ext}" if single else f"{stem}.{tags[logical]}{ext}"
                     if target == name:
                         continue
-                    if target.lower() in existing and target.lower() != name.lower():
-                        self.log.warning("字幕目标已存在，跳过改名：%s -> %s", name, target)
-                        continue
-                    try:
-                        await alist.fs_rename(f"{rel_dir}/{name}".replace("//", "/"), target)
-                    except Exception as exc:  # noqa: BLE001
-                        self.log.warning("字幕改名失败：%s（%s）", name, exc)
-                        continue
+                    if target.casefold() in existing:
+                        raise ServiceError(f"字幕文件名冲突，保留原文件：{name}")
+                    await alist.fs_rename(f"{rel_dir}/{name}", target)
                     renamed.append(target)
-                    existing.discard(name.lower())
-                    existing.add(target.lower())
-        try:
-            renamed.extend(await self._flatten(entry))
-        except Exception as exc:  # noqa: BLE001
-            self.log.warning("扁平化目录失败：%s", exc)
-        renamed = list(dict.fromkeys(renamed))  # 去重：同一文件可能被改名+扁平化各命中一次
-        return renamed
+                    existing.add(target.casefold())
 
-    async def _flatten(self, entry: dict[str, Any]) -> list[str]:
-        """115 会把单文件种子下到一个「种子名.mp4」外壳目录里。
+        if len(directories) > 1:
+            renamed.extend(await self._flatten(entry, alist, [d for d, _ in directories[1:]], renamed))
+        return list(dict.fromkeys(renamed))
 
-        这里用 115 自己的 files/move 把文件搬到剧目录（服务端移动，不复制不重传），
-        再删掉空壳；如果目标位置已有同名文件，直接删掉外壳里的重复件。
-        """
-        cookie = await self.cookie()
-        if not cookie:
-            return []
-        pan = Pan115(cookie)
-        parts = split_root(await self.kv.get("root_input") or self.config.root_path)
-        parts.append(entry["series"])
-        root = await pan.ensure_path(parts)
-        cid = root["cid"]
-        moved: list[str] = []
-        items = await pan.list_dir(cid)
-        files_at_root = {str(it.get("n")) for it in items if it.get("fid")}
-        for item in items:
-            if item.get("fid"):
-                continue
-            name = str(item.get("n") or "")
-            lower = name.lower()
-            if not (lower.endswith(VIDEO_EXTS) or re.fullmatch(r"[0-9a-fA-F]{40}", name)):
-                continue
-            wrapper_cid = str(item.get("cid") or "")
-            if not wrapper_cid:
-                continue
-            inner = await pan.list_dir(wrapper_cid)
-            if any(not x.get("fid") for x in inner):
-                continue  # 里面还有目录，说明是真目录，别动
-            to_move: list[str] = []
-            to_delete: list[str] = []
-            for child in inner:
-                fid = str(child.get("fid") or "")
-                if not fid:
-                    continue
-                child_name = str(child.get("n") or "")
-                if child_name in files_at_root:
-                    to_delete.append(fid)      # 顶层已有同名文件，删重复
-                else:
-                    to_move.append(fid)
-                    files_at_root.add(child_name)
-            if to_move:
-                await pan.move_items(to_move, cid)
-                moved.extend(
-                    str(x.get("n")) for x in inner if str(x.get("fid")) in to_move
-                )
-            if to_delete:
-                await pan.delete_items(to_delete)
-            try:
-                await pan.delete_items([wrapper_cid])
-            except ServiceError as exc:
-                self.log.debug("删除空壳目录失败：%s", exc)
+    async def _flatten(self, entry: dict[str, Any], alist: PanClient,
+                       sources: list[str], renamed: list[str]) -> list[str]:
+        """只移动本轮已安全改名的文件，遇重名保留两份，不删除目录或重复件。"""
+        target = entry["folder"]
+        occupied = {r["name"].casefold() for r in await alist.fs_list(target)}
+        moved = []
+        for path in sources:
+            names = [r["name"] for r in await alist.fs_list(path)
+                     if not r.get("is_dir") and r["name"] in renamed]
+            if any(n.casefold() in occupied for n in names):
+                raise ServiceError("目标目录存在同名文件，原件与新文件均已保留")
+            if names:
+                await alist.fs_move(path, target, names)
+                occupied.update(n.casefold() for n in names)
+                moved.extend(names)
         return moved
-
-    @staticmethod
-    def _group_from(title: str) -> str:
-        info = naming.parse_release(title)
-        return info.group
-
-    async def _walk(self, alist: PanClient, folder: str, depth: int = 0):
-        yield folder, [row.get("name", "") for row in await alist.fs_list(folder) if not row.get("is_dir")]
-        if depth >= 2:
-            return
-        for row in await alist.fs_list(folder):
-            if row.get("is_dir"):
-                async for item in self._walk(alist, f"{folder}/{row['name']}", depth + 1):
-                    yield item
 
     # ---------------------------------------------------------------- 后台任务
     async def _loop(self) -> None:
@@ -3803,6 +3802,11 @@ class Engine:
         if saved_root:
             self._root_text = saved_root
         try:
+            self.jobs.recover_interrupted(startup=True)
+            # 在云端受理落账后、KV 镜像写入前重启时恢复已有任务号，不再提交。
+            for entry in self.jobs.list_active_entries():
+                if entry.get("state") not in {"uncertain", "submitting"} and entry["tid"] != entry["job_id"]:
+                    await self._append_pending(entry)
             added = self.jobs.migrate_entries(
                 await self.kv.get("pending") or [], await self.kv.get("history") or []
             )

@@ -7,7 +7,7 @@ export interface ToastItem {
 export function ToastHost({ items }: { items: ToastItem[] }) {
   return (
     <div
-      className="pointer-events-none fixed bottom-5 right-5 z-toast flex w-[min(92vw,400px)] flex-col gap-2"
+      className="pointer-events-none fixed bottom-[calc(6rem+env(safe-area-inset-bottom))] right-[4vw] z-toast flex w-[min(92vw,400px)] flex-col gap-2 md:bottom-5 md:right-5"
       role="status"
       aria-live="polite"
       aria-atomic="false"

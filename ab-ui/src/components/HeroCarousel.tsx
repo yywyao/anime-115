@@ -74,7 +74,9 @@ export default function HeroCarousel({ items, compact = false, className = '', o
     if (hover || list.length <= 1) return
     const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches
     if (reduce) return
-    const t = window.setInterval(() => setIdx((v) => (v + 1) % list.length), AUTOPLAY_MS)
+    const t = window.setInterval(() => {
+      if (!document.hidden) setIdx((v) => (v + 1) % list.length)
+    }, AUTOPLAY_MS)
     return () => window.clearInterval(t)
   }, [hover, list.length])
 
@@ -83,14 +85,14 @@ export default function HeroCarousel({ items, compact = false, className = '', o
   const mobileArt = cur ? mobileArtOf(cur) : ''
   const desktopArt = cur ? desktopArtOf(cur) : ''
   const tintArt = isDesktop ? desktopArt : mobileArt
-  const tint = useTint(tintArt ? artSrc(tintArt, 780) : '')
+  const tint = useTint(tintArt ? artSrc(tintArt, isDesktop ? 1280 : 780) : '')
   useEffect(() => {
     onTint?.(tint)
   }, [tint, onTint])
 
   if (!list.length) return null
-  // Hero 只展示中文名；没有中文名时留空，不回退日文原名
-  const title = cur.name_cn || ''
+  // 未采集到中文名时，仍然提供可读的检索入口。
+  const title = cur.name_cn || cur.name || ''
   const genres = pickGenres(cur.genres)
   const score = Number(cur.score) || 0
 
@@ -263,6 +265,12 @@ export default function HeroCarousel({ items, compact = false, className = '', o
   return (
     <div
       className={`relative w-full cursor-pointer overflow-hidden ${className}`}
+      role="link"
+      tabIndex={0}
+      aria-label={`进入《${title}》详情`}
+      onKeyDown={e => {
+        if (e.target === e.currentTarget && e.key === 'Enter') nav(`/meta/${cur.bgm}`)
+      }}
       // 移动端 Hero 高度 = 详情页顶部竖图 + 到白色「订阅」按钮底部的距离（129px），两页切换时底部对齐
       style={{ height: compact ? '34rem' : 'calc(clamp(340px, 50vh, 460px) + 129px)' }}
       onClick={() => nav(`/meta/${cur.bgm}`)}
@@ -351,7 +359,7 @@ export default function HeroCarousel({ items, compact = false, className = '', o
 
         {/* 圆点 */}
         {list.length > 1 && (
-          <div className="relative z-10 mb-3 flex items-center justify-center gap-2">
+          <div className="relative z-10 mb-1 flex items-center justify-center">
             {list.map((it, i) => (
               <button
                 key={it.bgm}
@@ -360,10 +368,11 @@ export default function HeroCarousel({ items, compact = false, className = '', o
                   e.stopPropagation()
                   go(i)
                 }}
-                className={`h-1.5 rounded-full transition-all duration-300 ${
-                  i === idx ? 'w-5 bg-white/90' : 'w-1.5 bg-white/30'
-                }`}
-              />
+                aria-current={i === idx}
+                className="grid h-8 w-6 place-items-center"
+              >
+                <span className={`h-1.5 rounded-full transition-all duration-300 ${i === idx ? 'w-5 bg-white/90' : 'w-1.5 bg-white/40'}`} />
+              </button>
             ))}
           </div>
         )}

@@ -30,6 +30,7 @@ function BgmCard({ item, overlay, onOpen }: BgmCardProps) {
   const nav = useNavigate()
   const [armed, setArmed] = useState(false)
   const [loaded, setLoaded] = useState(false)
+  const [broken, setBroken] = useState('')
   const timer = useRef<number | undefined>(undefined)
 
   useEffect(
@@ -75,20 +76,23 @@ function BgmCard({ item, overlay, onOpen }: BgmCardProps) {
   }
 
   return (
-    <div className="group/card relative z-0 h-full hover:z-30" onMouseEnter={enter} onMouseLeave={leave}>
+    <div data-card={item.bgm} className="group/card relative z-0 h-full hover:z-30" onMouseEnter={enter} onMouseLeave={leave}>
       <div
         role="button"
         tabIndex={0}
         onClick={open}
         onKeyDown={(e) => {
-          if (e.key === 'Enter') open()
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault()
+            open()
+          }
         }}
         aria-label={`${title}${year ? `（${year}）` : ''}`}
         className="block w-full cursor-pointer rounded-[10px] text-left outline-none focus-visible:ring-2 focus-visible:ring-brand-400/70"
       >
         <div className="relative aspect-[6/8] w-full overflow-hidden rounded-[10px] bg-surface-2">
-          {!loaded && <div className="shimmer absolute inset-0" />}
-          {poster ? (
+          {!loaded && poster && broken !== poster && <div className="shimmer absolute inset-0" />}
+          {poster && broken !== poster ? (
             <img
               src={poster}
               srcSet={posterSrcSet}
@@ -98,6 +102,7 @@ function BgmCard({ item, overlay, onOpen }: BgmCardProps) {
               decoding="async"
               draggable={false}
               onLoad={() => setLoaded(true)}
+              onError={() => setBroken(poster)}
               className={`absolute inset-0 h-full w-full object-cover transition-[transform,opacity] duration-[400ms] ease-out group-hover/card:scale-110 ${
                 loaded ? 'opacity-100' : 'opacity-0 scale-[0.95]'
               }`}

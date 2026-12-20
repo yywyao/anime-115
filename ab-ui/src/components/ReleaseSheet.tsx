@@ -1,8 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Link } from 'react-router-dom'
-import { api, artSrc, posterSrc } from '../api'
-import { useToast } from '../App'
+import { api, artSrc } from '../api'
+import ReleaseAction, { type ReleaseChoice } from './ReleaseAction'
 import type { BgmMeta, ReleaseItem, ReleasesResponse, SuggestResponse } from '../types'
 import MarqueeText from './MarqueeText'
 import StateBlock from './StateBlock'
@@ -33,90 +32,85 @@ function resWeight(r?: string) {
 export default function ReleaseSheet({
   bgm,
   onClose,
+  onSaved,
+  meta,
+  data,
+  loading,
+  onReload,
   initialEpisode,
   initialGroup,
   initialResolution,
 }: {
   bgm: number
   onClose: () => void
+  onSaved: () => void
+  meta: BgmMeta
+  data: ReleasesResponse | null
+  loading: boolean
+  onReload: () => void
   initialEpisode?: number
   initialGroup?: string
   initialResolution?: string
 }) {
-  const toast = useToast()
-  const [meta, setMeta] = useState<BgmMeta | null>(null)
-  const [data, setData] = useState<ReleasesResponse | null>(null)
-  const [loading, setLoading] = useState(true)
   const [suggest, setSuggest] = useState<SuggestResponse | null>(null)
   const [group, setGroup] = useState(initialGroup || '')
   const [res, setRes] = useState(initialResolution || '')
   const [sub, setSub] = useState('')
   // 默认「全部集」（''），可再单选某一集
   const [episode, setEpisode] = useState<number | ''>(initialEpisode ?? '')
-  const [busy, setBusy] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [choice, setChoice] = useState<ReleaseChoice | null>(null)
+  const [visibleCount, setVisibleCount] = useState(40)
   const [done, setDone] = useState<Set<string>>(new Set())
-  const [error, setError] = useState('')
+  const [compact, setCompact] = useState(false)
   const appliedSuggest = useRef(false)
-  const panelRef = useRef<HTMLDivElement>(null)
-
-  // Escape 关闭 + 打开时把焦点移进抽屉
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKey)
-    const t = window.setTimeout(() => panelRef.current?.focus(), 0)
-    return () => {
-      window.removeEventListener('keydown', onKey)
-      window.clearTimeout(t)
-    }
-  }, [onClose])
+  const panelRef = useRef<HTMLDialogElement>(null)
+  const originRef = useRef<HTMLElement | null>(null)
 
   useEffect(() => {
-    setLoading(true)
-    setError('')
-    api
-      .bgmMeta(bgm)
-      .then(setMeta)
-      .catch(() => {})
-    api
-      .releases(bgm)
-      .then((r) => {
-        setData(r)
-        setEpisode(initialEpisode ?? '')
-        if (initialGroup) setGroup(initialGroup)
-        if (initialResolution) setRes(initialResolution)
-      })
-      .catch((e: any) => setError(e?.message || '片源加载失败'))
-      .finally(() => setLoading(false))
-    api
-      .suggestSub(bgm)
-      .then(setSuggest)
-      .catch(() => {})
-    api.pushScope(bgm).catch(() => {})
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    const panel = panelRef.current!
+    panel.showModal()
+    return () => panel.close()
+  }, [])
+
+  function choose(next: ReleaseChoice) {
+    originRef.current = document.activeElement as HTMLElement
+    setCompact(next.mode !== 'refill')
+    setChoice(next)
+  }
+
+  useEffect(() => {
+    if (choice) panelRef.current?.focus({ preventScroll: true })
+    else if (originRef.current?.isConnected && !originRef.current.matches(':disabled')) {
+      originRef.current.focus({ preventScroll: true })
+    }
+  }, [choice])
+
+  // 详情页持有片源和元数据，并负责轮询。切换到选源页时只请求订阅建议。
+  useEffect(() => {
+    let active = true
+    api.suggestSub(bgm).then(r => { if (active) setSuggest(r) }).catch(() => {})
+    return () => { active = false }
   }, [bgm])
 
   const items = data?.items || []
 
   // 规则推荐：数据与推荐都到齐后，只在「该组/分辨率真实存在」时预选
   useEffect(() => {
-    if (appliedSuggest.current || !data || !suggest) return
+    if (appliedSuggest.current || !data?.items?.length || !suggest || choice) return
     appliedSuggest.current = true
     const rows = data.items || []
     const groupsHave = new Set(rows.map((x) => (x.group || '').trim()).filter(Boolean))
-    const resHave = new Set(rows.map((x) => (x.resolution || '').trim()).filter(Boolean))
+    const preferred = initialGroup || (suggest.group && groupsHave.has(suggest.group.trim()) ? suggest.group.trim() : '')
+    const resHave = new Set(rows.filter(x => !preferred || (x.group || '').trim() === preferred)
+      .map((x) => (x.resolution || '').trim()).filter(Boolean))
     if (!initialGroup && suggest.group && groupsHave.has(suggest.group.trim())) setGroup(suggest.group.trim())
     if (!initialResolution && suggest.resolution && resHave.has(suggest.resolution.trim())) {
       setRes(suggest.resolution.trim())
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data, suggest])
+  }, [data, suggest, choice, initialGroup, initialResolution])
 
-  // 换字幕组 / 分辨率 / 字幕 → 回退「全部集」，避免选中不存在的集出现空列表
-  useEffect(() => {
-    setEpisode('')
-  }, [group, res, sub])
+  useEffect(() => setVisibleCount(40), [episode, group, res, sub])
 
   const groupRank = useMemo(() => {
     const map = new Map<string, { eps: Set<number>; n: number; latest: number; hasBatch: boolean }>()
@@ -210,10 +204,7 @@ export default function ReleaseSheet({
   }, [base, effEpisode, suggest])
 
   const preferredPoster = meta?.preferred_poster || ''
-  const preferredBackdrop = meta?.preferred_backdrop || ''
-  // 服务端统一解析；同类型回退，不再前端用横图裁切充竖图
-  const backdrop = preferredBackdrop ? { path: preferredBackdrop } : null
-  const poster = preferredPoster ? { path: preferredPoster } : null
+  const backdrop = meta.preferred_backdrop
 
   const keyOf = (g?: string | null, r?: string | null) => `${(g || '').trim().toLowerCase()}|${(r || '').trim().toLowerCase()}`
   const cover = preferredPoster || undefined
@@ -226,236 +217,143 @@ export default function ReleaseSheet({
     return set
   }, [meta])
 
-  async function subscribe(row: ReleaseItem) {
-    const key = keyOf(row.group, row.resolution)
-    setBusy(row.torrent)
-    const rule = suggest?.rule
-    const lim = rule ? (suggest?.limit_mode === 'recent_n' ? Math.max(1, Math.min(30, suggest?.recent_n || 1)) : 1) : 3
-    try {
-      const r = await api.subscribe115({
-        rss_url: row.rss_url,
-        title: data?.title || meta?.name_cn || meta?.name || String(bgm),
-        season: row.season || meta?.tmdb?.[0]?.season || 1,
-        limit: lim,
-        poster: cover,
-        group: row.group,
-        resolution: row.resolution,
-        bgm,
-      })
-      setDone((prev) => new Set(prev).add(key))
-      const n = (r?.results || []).filter((x) => x.ok).length
-      if (r?.ended) toast.push(`已加入，一次性转存 ${n || r?.subscription?.total || 0} 集`, 'ok')
-      else toast.push('已订阅此组，会自动转存到 115', 'ok')
-    } catch (e: any) {
-      toast.push(e?.message || '订阅失败', 'err')
-    } finally {
-      setBusy('')
-    }
-  }
-
-  const headTitle = data?.title || meta?.name_cn || meta?.name || '选择片源'
-
-  const epSelect = (
-    <select
-      value={effEpisode}
-      onChange={(e) => setEpisode(e.target.value === '' ? '' : Number(e.target.value))}
-      className="w-full rounded-lg bg-surface-2 px-2 py-1.5 text-[12px] text-white outline-none"
-    >
-      <option value="">全部集</option>
-      {episodes.map((e) => (
-        <option key={e} value={e}>
-          E{e}
-        </option>
-      ))}
-    </select>
+  const headTitle = data?.title || meta.name_cn || meta.name || String(bgm)
+  const seasons = useMemo(() => Array.from(new Set([
+    ...(meta.tmdb || []), ...(meta.subs || []), ...items,
+  ].map(it => it.season).filter(n => Number.isInteger(n) && n > 0 && n <= 99))), [items, meta])
+  const [preferredSeason, setPreferredSeason] = useState<number>()
+  const season = seasons.includes(preferredSeason) ? preferredSeason : seasons[0] || 1
+  const limit = !suggest?.rule ? 3 : suggest.limit_mode === 'recent_n' ? Math.max(1, Math.min(30, suggest.recent_n || 1)) : 1
+  const filterClass = 'min-h-10 w-full min-w-0 truncate rounded-lg bg-surface-3 px-2 text-[13px] text-white focus-visible:ring-1 focus-visible:ring-brand-400'
+  const labelClass = 'flex min-w-0 flex-col gap-1 text-xs text-fg-3'
+  const filters = (
+    <div className="grid grid-cols-2 gap-x-3 gap-y-2 md:gap-y-4" onChange={() => { appliedSuggest.current = true }}>
+      <label className={labelClass}>
+        集号
+        <select value={effEpisode} className={filterClass} onChange={e => setEpisode(e.target.value ? Number(e.target.value) : '')}>
+          <option value="">全部集</option>
+          {episodes.map(n => <option key={n} value={n}>第 {n} 集</option>)}
+        </select>
+      </label>
+      <label className={labelClass}>
+        字幕组
+        <select value={group} className={filterClass} onChange={e => { setGroup(e.target.value); setEpisode('') }}>
+          <option value="">全部字幕组</option>
+          {groups.map(g => <option key={g} value={g}>{groupOptionLabel(g)}</option>)}
+        </select>
+      </label>
+      <label className={labelClass}>
+        分辨率
+        <select value={res} className={filterClass} onChange={e => { setRes(e.target.value); setEpisode('') }}>
+          <option value="">全部</option>
+          {resList.map(r => <option key={r} value={r}>{r}</option>)}
+        </select>
+      </label>
+      <label className={labelClass}>
+        字幕
+        <select value={sub} className={filterClass} onChange={e => { setSub(e.target.value); setEpisode('') }}>
+          <option value="">全部</option>
+          {subList.map(s => <option key={s.value} value={s.value}>{s.label}</option>)}
+        </select>
+      </label>
+    </div>
   )
 
+  const clear = () => {
+    appliedSuggest.current = true
+    setGroup('')
+    setRes('')
+    setSub('')
+    setEpisode('')
+  }
+  const previewing = choice?.mode === 'refill'
+  const hasFilters = !!(group || sub || res || effEpisode)
   return createPortal(
-    <div
-      className="fixed inset-0 z-overlay flex items-end justify-center bg-black/70 backdrop-blur-[2px] sm:items-center"
-      onClick={onClose}
+    <dialog
+      ref={panelRef}
+      aria-label={headTitle}
+      className="fixed inset-0 m-0 h-[100dvh] max-h-none w-full max-w-none overflow-hidden bg-transparent p-0 text-fg-2 outline-none backdrop:bg-black/75 backdrop:backdrop-blur-sm open:flex open:items-end open:justify-center sm:open:items-center"
+      onCancel={e => {
+        e.preventDefault()
+        if (!busy) choice ? setChoice(null) : onClose()
+      }}
+      onClick={e => { if (!busy && e.target === e.currentTarget) onClose() }}
     >
-      <div
-        ref={panelRef}
-        tabIndex={-1}
-        role="dialog"
-        aria-modal="true"
-        aria-label={headTitle}
-        className="flex h-[92dvh] w-full max-w-[1120px] flex-col overflow-hidden rounded-t-2xl bg-[#0f0f11] shadow-2xl outline-none sm:h-[86vh] sm:rounded-2xl"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="flex items-center gap-3 px-5 py-3">
-          <MarqueeText text={headTitle} className="flex-1 text-left text-[13px] font-medium text-fg-2" />
-          <Link to={`/meta/${bgm}`} className="shrink-0 text-[11.5px] text-fg-3 hover:text-white" onClick={onClose}>
-            详情
-          </Link>
+      <div className={`flex max-h-[94dvh] w-full flex-col overflow-hidden rounded-t-3xl bg-[#111113] shadow-2xl ring-1 ring-white/10 sm:max-h-[86dvh] sm:w-[94vw] sm:rounded-2xl ${
+        choice && compact ? 'max-w-xl' : 'h-[94dvh] max-w-[1100px] sm:h-[86dvh]'
+      }`}>
+        <div className="flex shrink-0 items-center gap-2 border-b border-line-1 px-4 py-3 md:px-5">
+          <div className="min-w-0 flex-1">
+            <p className="mb-0.5 text-[11px] font-medium text-brand-300">{previewing ? '补齐预览' : choice ? '转存与订阅' : '选择片源'}</p>
+            <MarqueeText text={headTitle} className="text-left text-[15px] font-semibold text-white" />
+          </div>
+          {!choice && (
+            <button
+              onClick={() => choose({ mode: 'refill', query: { bgm, season, group, resolution: res, subtitle: sub } })}
+              className="btn-secondary min-h-10 shrink-0 px-3 text-brand-200 ring-1 ring-inset ring-brand-300/20"
+            >
+              <Icon name="library" size={16} />补齐预览
+            </button>
+          )}
           <button
+            disabled={busy}
             onClick={onClose}
             aria-label="关闭"
-            className="grid h-9 w-9 shrink-0 place-items-center rounded-full text-fg-3 hover:bg-surface-3 hover:text-white"
+            className="grid h-10 w-10 shrink-0 place-items-center rounded-full text-fg-3 hover:bg-surface-3 hover:text-white disabled:opacity-40"
           >
-            <Icon name="close" size={16} />
+            <Icon name="close" size={18} />
           </button>
         </div>
 
-        <div className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[340px_1fr]">
-          <div className="hidden min-h-0 flex-col border-r border-line-1 p-5 md:flex">
-            <div className="overflow-hidden rounded-xl bg-surface-2">
-              {backdrop ? (
-                <img src={artSrc(backdrop?.path, 780)} alt="" className="aspect-video w-full object-cover" />
-              ) : cover ? (
-                <img src={artSrc(cover, 780)} alt="" className="aspect-video w-full object-cover" />
-              ) : poster ? (
-                <img src={artSrc(poster?.path, 342)} alt="" className="aspect-video w-full object-cover" />
-              ) : (
-                <div className="aspect-video w-full bg-surface-1" />
-              )}
-            </div>
-            <div className="mt-4 text-[17px] font-semibold leading-snug text-white">{meta?.name_cn || meta?.name || '…'}</div>
-            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-fg-4">
-              <span>{effEpisode !== '' ? `第 ${effEpisode} 集` : '全部集'}</span>
-              <span>·</span>
-              <span>{shown.length} 条</span>
-              {suggest?.rule && <span className="text-brand-300/75">· 规则 · {suggest.rule.name}</span>}
-            </div>
-            {meta?.subject?.summary && (
-              <p className="mt-3 line-clamp-4 text-[12px] leading-6 text-fg-3">{meta.subject.summary}</p>
-            )}
+        {choice && (
+          <ReleaseAction choice={choice} bgm={bgm} title={headTitle} poster={cover} busy={busy} setBusy={setBusy}
+            onCompact={setCompact} onClose={onClose} onBack={() => setChoice(null)} onSaved={row => {
+              setDone(prev => new Set(prev).add(keyOf(row.group, row.resolution)))
+              onSaved()
+            }} />
+        )}
 
-            <div className="mt-5 grid grid-cols-2 gap-2">
-              <label className="flex flex-col gap-1 text-[10.5px] text-fg-4">
-                集号
-                {epSelect}
-              </label>
-              <label className="flex flex-col gap-1 text-[10.5px] text-fg-4">
-                字幕组
-                <select
-                  value={group}
-                  onChange={(e) => setGroup(e.target.value)}
-                  className="w-full rounded-lg bg-surface-2 px-2 py-1.5 text-[12px] text-white outline-none"
-                >
-                  <option value="">全部字幕组</option>
-                  {groups.map((g) => (
-                    <option key={g} value={g}>
-                      {groupOptionLabel(g)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="flex flex-col gap-1 text-[10.5px] text-fg-4">
-                分辨率
-                <select
-                  value={res}
-                  onChange={(e) => setRes(e.target.value)}
-                  className="rounded-lg bg-surface-2 px-2 py-1.5 text-[12px] text-white outline-none"
-                >
-                  <option value="">全部</option>
-                  {resList.map((r) => (
-                    <option key={r} value={r}>
-                      {r}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="flex flex-col gap-1 text-[10.5px] text-fg-4">
-                字幕
-                <select
-                  value={sub}
-                  onChange={(e) => setSub(e.target.value)}
-                  className="rounded-lg bg-surface-2 px-2 py-1.5 text-[12px] text-white outline-none"
-                >
-                  <option value="">全部</option>
-                  {subList.map((s) => (
-                    <option key={s.value} value={s.value}>
-                      {s.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
+        <div className={choice ? 'hidden' : 'grid min-h-0 flex-1 grid-cols-1 content-start overflow-y-auto overscroll-contain md:grid-cols-[minmax(260px,30%)_minmax(0,1fr)] md:grid-rows-1 md:overflow-hidden'}>
+          <div className="min-w-0 p-4 pb-2 md:overflow-y-auto md:border-r md:border-line-1 md:p-5">
+            {backdrop && (
+              <div className="mb-5 hidden overflow-hidden rounded-xl bg-surface-2 md:block">
+                <img src={artSrc(backdrop, 780)} alt="" className="aspect-video w-full object-cover" />
+              </div>
+            )}
+            {filters}
+            <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-fg-3">
+              {seasons.length > 1 ? (
+                <label className="flex items-center gap-2">补齐季度
+                  <select value={season} onChange={e => setPreferredSeason(Number(e.target.value))}
+                    className="min-h-10 rounded-lg bg-surface-3 px-2 text-[13px] text-white">
+                    {seasons.map(n => <option key={n} value={n}>第 {n} 季</option>)}
+                  </select>
+                </label>
+              ) : <span>第 {season} 季</span>}
+              <span aria-live="polite">· {shown.length} 条片源</span>
+              {hasFilters && <button className="row-action ml-auto text-brand-300" onClick={clear}>清空筛选</button>}
             </div>
+            {suggest?.rule && <p className="mt-1 text-xs text-brand-300">规则 · {suggest.rule.name}</p>}
+            <p className="mt-4 hidden text-xs leading-5 text-fg-3 md:block">
+              选择单条可直接转存。想查看这一季缺少哪些集，打开「补齐预览」核对网盘。
+            </p>
           </div>
-
-          <div className="min-h-0 overflow-y-auto px-4 pb-8 pt-1 sm:px-5">
-            {/* 手机端筛选：两行（集号/字幕组 + 分辨率/字幕），同样保留「全部集」 */}
-            <div className="mb-2 grid grid-cols-2 gap-2 md:hidden">
-              <label className="flex flex-col gap-1 text-[10px] text-fg-4">
-                集号
-                {epSelect}
-              </label>
-              <label className="flex min-w-0 flex-col gap-1 text-[10px] text-fg-4">
-                字幕组
-                <select
-                  value={group}
-                  onChange={(e) => setGroup(e.target.value)}
-                  className="w-full min-w-0 truncate rounded-lg bg-surface-2 px-2 py-1.5 text-[11.5px] text-white"
-                >
-                  <option value="">全部字幕组</option>
-                  {groups.map((g) => (
-                    <option key={g} value={g}>
-                      {groupOptionLabel(g)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="flex flex-col gap-1 text-[10px] text-fg-4">
-                分辨率
-                <select
-                  value={res}
-                  onChange={(e) => setRes(e.target.value)}
-                  className="w-full rounded-lg bg-surface-2 px-2 py-1.5 text-[11.5px] text-white"
-                >
-                  <option value="">全部</option>
-                  {resList.map((r) => (
-                    <option key={r} value={r}>
-                      {r}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="flex flex-col gap-1 text-[10px] text-fg-4">
-                字幕
-                <select
-                  value={sub}
-                  onChange={(e) => setSub(e.target.value)}
-                  className="w-full rounded-lg bg-surface-2 px-2 py-1.5 text-[11.5px] text-white"
-                >
-                  <option value="">全部</option>
-                  {subList.map((s) => (
-                    <option key={s.value} value={s.value}>
-                      {s.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-
-            {suggest?.rule && <div className="mb-2 text-[10.5px] text-brand-300/70 md:hidden">规则 · {suggest.rule.name}</div>}
-
-            {loading && <StateBlock kind="loading" title="正在读取片源…" className="!py-10" />}
-            {!loading && error && (
+          <div className="min-w-0 px-4 pb-8 md:overflow-y-auto md:px-5 md:pt-4">
+            {!items.length && loading && <StateBlock kind="loading" title="正在读取片源…" className="!py-10" />}
+            {!loading && !items.length && (
               <StateBlock
-                kind="error"
-                title="片源没加载出来"
-                desc={error}
-                action={
-                  <button className="btn-secondary btn-sm" onClick={onClose}>
-                    关闭
-                  </button>
-                }
-                className="!py-10"
+                kind={data ? 'empty' : 'error'}
+                title={data ? '暂无可用片源' : '片源加载失败'}
+                desc={data?.pending ? '片源还在同步，稍后可以重新加载。' : undefined}
+                action={<button className="btn-secondary btn-sm" onClick={onReload}>重新加载</button>}
               />
             )}
-            {!loading && !error && shown.length === 0 && (
-              <StateBlock
-                kind="empty"
-                title="没有匹配的资源"
-                desc="换个字幕组、分辨率或集号再试。"
-                className="!py-10"
-              />
+            {!!items.length && shown.length === 0 && (
+              <StateBlock kind="empty" title="没有匹配的资源" action={<button className="btn-secondary btn-sm" onClick={clear}>清空筛选</button>} />
             )}
 
             <div className="flex flex-col gap-1.5">
-              {shown.slice(0, 120).map((row) => {
+              {shown.slice(0, visibleCount).map((row) => {
                 const rk = keyOf(row.group, row.resolution)
                 const isSub = done.has(rk) || subscribed.has(rk)
                 const subText = subtitleLabel(row.subtitle)
@@ -468,69 +366,78 @@ export default function ReleaseSheet({
                   (!suggest.resolution || (row.resolution || '').trim() === suggest.resolution)
                 return (
                   <div
-                    key={row.torrent}
-                    className="group flex items-start gap-3 rounded-xl bg-surface-1 px-3 py-2.5 hover:bg-surface-2"
+                    key={row.torrent || row.title}
+                    className="flex flex-col gap-3 rounded-xl bg-surface-2 p-3.5 transition-colors hover:bg-surface-3 lg:flex-row lg:items-center"
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                        <span className="max-w-[55%] truncate text-[12.5px] font-semibold text-fg-2">
+                        {span.label && (
+                          <span className="rounded-md bg-brand-500/20 px-1.5 py-0.5 text-xs font-semibold tabular-nums text-brand-200">
+                            {seasons.length > 1 && row.season ? `S${row.season} · ` : ''}{span.label}
+                          </span>
+                        )}
+                        <span className="max-w-[60%] truncate text-sm font-semibold text-white">
                           {row.group || '未知字幕组'}
                         </span>
                         {row.resolution && (
-                          <span className="shrink-0 rounded bg-surface-3 px-1.5 py-0.5 text-[10px] text-fg-3">
+                          <span className="shrink-0 rounded bg-surface-3 px-1.5 py-0.5 text-[11px] text-fg-3">
                             {row.resolution}
                           </span>
                         )}
                         {subText && (
-                          <span className="shrink-0 rounded bg-surface-2 px-1.5 py-0.5 text-[10px] text-fg-3">
+                          <span className="shrink-0 rounded bg-surface-2 px-1.5 py-0.5 text-[11px] text-fg-3">
                             {subText}
                           </span>
                         )}
-                        {span.isBatch && (
-                          <span className="shrink-0 rounded bg-brand-500/20 px-1.5 py-0.5 text-[10px] font-medium text-brand-200">
-                            {span.label}
-                          </span>
-                        )}
                         {isRec && (
-                          <span className="shrink-0 rounded bg-brand-500/20 px-1.5 py-0.5 text-[10px] font-medium text-brand-200">
+                          <span className="shrink-0 rounded bg-brand-500/20 px-1.5 py-0.5 text-[11px] font-medium text-brand-200">
                             推荐
                           </span>
                         )}
                       </div>
                       <div
-                        className="mt-1 line-clamp-2 break-all text-[11.5px] leading-[1.5] text-fg-3 md:line-clamp-1"
+                        className="mt-1.5 line-clamp-2 break-all text-[13px] leading-[1.5] text-fg-2"
                         title={row.title}
                       >
                         {row.title}
                       </div>
-                      <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[10.5px] text-fg-4">
+                      <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-fg-3">
                         {info.source && <span className="rounded bg-surface-2 px-1.5 py-0.5">{info.source}</span>}
                         {info.format && <span className="rounded bg-surface-2 px-1.5 py-0.5">{info.format}</span>}
                         {info.codec && <span className="rounded bg-surface-2 px-1.5 py-0.5">{info.codec}</span>}
                         <span className="tabular-nums">{fmtSize(row.size)}</span>
                         {rel(row.pub) && <span>· {rel(row.pub)}</span>}
-                        {span.label && <span>· {span.label}</span>}
                       </div>
                     </div>
-                    <button
-                      disabled={busy === row.torrent || isSub}
-                      onClick={() => subscribe(row)}
-                      className={`mt-0.5 shrink-0 rounded-full px-3 py-1 text-[11px] transition-colors ${
-                        isSub
-                          ? 'bg-state-ok/15 text-state-ok'
-                          : 'bg-surface-4 text-fg-2 hover:bg-surface-4 hover:text-white'
-                      }`}
-                    >
-                      {isSub ? '已订阅' : busy === row.torrent ? '提交中…' : '订阅此组'}
-                    </button>
+                    <div className="grid shrink-0 grid-cols-2 gap-2">
+                      <button
+                        disabled={!row.torrent}
+                        onClick={() => choose({ mode: 'transfer', row, season: row.season || season, limit: 1 })}
+                        className="btn-secondary min-h-10 px-3 text-xs"
+                      >
+                        仅转此条
+                      </button>
+                      <button
+                        disabled={isSub || !row.rss_url}
+                        onClick={() => choose({ mode: 'subscribe', row, season: row.season || season, limit })}
+                        className={isSub ? 'btn min-h-10 bg-state-ok/10 px-3 text-xs text-state-ok disabled:opacity-100' : 'btn-primary min-h-10 px-3 text-xs'}
+                      >
+                        {isSub ? '已订阅' : '订阅此组'}
+                      </button>
+                    </div>
                   </div>
                 )
               })}
+              {shown.length > visibleCount && (
+                <button className="btn-secondary mt-2" onClick={() => setVisibleCount(n => n + 40)}>
+                  加载更多 · 还有 {shown.length - visibleCount} 条
+                </button>
+              )}
             </div>
           </div>
         </div>
       </div>
-    </div>,
+    </dialog>,
     document.body,
   )
 }

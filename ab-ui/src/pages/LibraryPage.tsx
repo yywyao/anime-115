@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { api } from '../api'
 import type { BgmItem, DiscoverItem } from '../types'
@@ -33,6 +33,7 @@ function toCard(it: BgmItem): DiscoverItem {
     date: it.date,
     score: it.score,
     ratings: it.ratings,
+    eps: it.eps,
     poster: it.poster,
     summary: it.summary,
   }
@@ -43,7 +44,7 @@ const SUGGEST = ['葬送的芙莉莲', '我推的孩子', '败犬女主太多了
 export default function LibraryPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const initialQ = (searchParams.get('q') || '').trim()
-  const initialCached = initialQ ? readCache(initialQ) : null
+  const [initialCached] = useState(() => initialQ ? readCache(initialQ) : null)
   const [q, setQ] = useState(initialQ)
   const [items, setItems] = useState<BgmItem[]>(() => initialCached || [])
   const [busy, setBusy] = useState(false)
@@ -53,6 +54,8 @@ export default function LibraryPage() {
   const abortRef = useRef<AbortController | null>(null)
   const seqRef = useRef(0)
   const debounceRef = useRef<number | null>(null)
+  const composing = useRef(false)
+  const cards = useMemo(() => items.map(toCard), [items])
 
   function syncUrlQuery(kw: string) {
     const next = new URLSearchParams(searchParams)
@@ -134,7 +137,10 @@ export default function LibraryPage() {
 
   function onQueryChange(value: string) {
     setQ(value)
-    if (debounceRef.current !== null) window.clearTimeout(debounceRef.current)
+    cancelPending()
+    setBusy(false)
+    setErr('')
+    if (composing.current) return
     const kw = value.trim()
     if (!kw) {
       cancelPending()
@@ -155,17 +161,25 @@ export default function LibraryPage() {
     <div className="pb-24">
       <header className="page-sticky-head">
         <div className="page-sticky-inner">
-          <h1 className="page-title">搜索</h1>
+          <div className="flex items-baseline justify-between gap-3">
+            <h1 className="page-title">搜索</h1>
+            <span className="text-xs tabular-nums text-fg-3" role="status">
+              {done && !busy && !err && items.length > 0 && initialQ === q.trim() ? `找到 ${items.length} 部番剧` : ''}
+            </span>
+          </div>
           <div className="pill-input mt-3">
             <Icon name="search" size={18} className="text-fg-4" />
             <input
               ref={inputRef}
               value={q}
               onChange={(e) => onQueryChange(e.target.value)}
+              onCompositionStart={() => { composing.current = true; cancelPending() }}
+              onCompositionEnd={(e) => { composing.current = false; onQueryChange(e.currentTarget.value) }}
+              enterKeyHint="search"
               onKeyDown={(e) => {
-                if (e.key === 'Enter') run()
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing && !composing.current) run()
               }}
-              placeholder="番剧名"
+              placeholder="输入中文名或日文名"
               aria-label="搜索番剧"
               className="min-w-0 flex-1 bg-transparent text-[15px] text-fg-1 outline-none placeholder:text-fg-4"
             />
@@ -181,7 +195,7 @@ export default function LibraryPage() {
                   setBusy(false)
                   inputRef.current?.focus()
                 }}
-                className="grid h-6 w-6 shrink-0 place-items-center rounded-full text-fg-4 transition-colors hover:bg-surface-4 hover:text-fg-1"
+                className="grid h-10 w-10 shrink-0 place-items-center rounded-full text-fg-3 transition-colors hover:bg-surface-4 hover:text-fg-1"
                 aria-label="清空搜索词"
               >
                 <Icon name="close" size={14} />
@@ -204,8 +218,8 @@ export default function LibraryPage() {
           <div className="pt-10">
             <StateBlock
               kind="empty"
-              title="搜点什么"
-              desc="输入番剧的中文或日文名，回车或点搜索。只收录日漫，结果按相关度排序。"
+              title="搜索日本动画"
+              desc="输入片名即可搜索，也可以试试下方的关键词。"
             />
             <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
               {SUGGEST.map((s) => (
@@ -255,10 +269,10 @@ export default function LibraryPage() {
           />
         )}
 
-        <div className="grid grid-cols-2 gap-x-4 gap-y-8 sm:grid-cols-3 sm:gap-x-5 md:grid-cols-4 lg:grid-cols-5">
+        <div aria-busy={busy} className="grid grid-cols-2 gap-x-4 gap-y-6 sm:grid-cols-3 sm:gap-x-5 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
           {busy && !items.length && Array.from({ length: 10 }).map((_, i) => <CardSkeleton key={`sk-${i}`} />)}
-          {items.map((it) => (
-            <BgmCard key={it.bgm} item={toCard(it)} />
+          {cards.map((it) => (
+            <BgmCard key={it.bgm} item={it} />
           ))}
         </div>
       </div>

@@ -26,6 +26,25 @@ body {
   @apply bg-surface-0 text-fg-2 font-sans antialiased;
 }
 
+main {
+  scroll-padding-block: 9rem 6rem;
+}
+@media (max-height: 660px) {
+  .desktop-nav { overflow-y: auto; scrollbar-width: none; }
+  .desktop-nav nav { gap: 0; }
+}
+.pill-input:focus-within {
+  box-shadow: 0 0 0 2px #a69cff;
+}
+.pill-input input:focus-visible { outline: none; }
+@media (max-width: 767px) {
+  main input:not([type=checkbox]):not([type=radio]), main select, dialog select {
+    font-size: 16px;
+  }
+  main .page-title { font-size: 22px; }
+}
+[data-card] { scroll-margin-top: 12px; }
+
 /* 细滚动条 */
 * {
   scrollbar-width: thin;

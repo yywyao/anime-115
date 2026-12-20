@@ -36,7 +36,7 @@ function Section({ title, items, action }: { title: string; items: DiscoverItem[
 export default function DiscoverPage() {
   const location = useLocation()
   const [data, setData] = useState<DiscoverResponse | null>(() => peekDiscover())
-  const [loading, setLoading] = useState(!peekDiscover())
+  const [loading, setLoading] = useState(!data)
   const [error, setError] = useState('')
   const [reloadKey, setReloadKey] = useState(0)
   // 当前 Hero 图片主色的深色版：整页（含向下滚动后的卡片带）都铺这层底色

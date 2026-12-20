@@ -14,8 +14,12 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from .episodes import ep_spans
+
 TERMINAL = {"done", "failed", "canceled", "rename_failed"}
-ACTIVE = {"queued", "submitting", "submitted", "running", "organizing", "paused", "retry_wait"}
+ACTIVE = {"queued", "submitting", "submitted", "running", "organizing", "paused", "retry_wait",
+          "pending", "downloading", "unknown", "uncertain"}
+UNCERTAIN = "提交结果待核对，网盘可能已受理。请先检查网盘和离线任务，系统不会自动重发。"
 
 
 def _idem(series: str, season: Any, key: str) -> str:
@@ -70,14 +74,16 @@ class JobStore:
             out["entry"] = {}
         return out
 
-    def recover_interrupted(self) -> int:
-        """启动时把超过租约仍停在 submitting 的任务转入失败队列，避免重复提交。"""
+    def recover_interrupted(self, *, startup: bool = False) -> int:
+        """独占队列的 Web 实例启动时，旧进程所有未确认的请求都不可直接重发。"""
         now = time.time()
         with self._lock:
             cur = self._conn.execute(
-                "UPDATE jobs SET state='failed', error='服务重启时提交未确认，已转入失败队列', "
-                "updated_at=?, finished_at=? WHERE state='submitting' AND lease_until < ?",
-                (now, now, now),
+                "UPDATE jobs SET state='uncertain', error=?, updated_at=?, finished_at=0 "
+                "WHERE (state='submitting' AND (? OR lease_until < ?)) OR "
+                "(state='failed' AND tid='' AND (error LIKE '%提交未确认%' OR error LIKE '%timeout%' "
+                "OR error LIKE '%超时%' OR error LIKE '%没有返回任务 ID%'))",
+                (UNCERTAIN, now, int(startup), now),
             )
             self._conn.commit()
             return int(cur.rowcount or 0)
@@ -93,7 +99,7 @@ class JobStore:
                         continue
                     tid = str(entry.get("tid") or "")
                     key = str(entry.get("key") or self._entry_key(entry))
-                    idem = _idem(entry.get("series") or "", entry.get("season"), key)
+                    idem = _idem(entry.get("series") or "", entry.get("season"), entry.get("restore_key") or key)
                     exists = self._conn.execute(
                         "SELECT 1 FROM jobs WHERE idem_key=? OR (tid<>'' AND tid=?)", (idem, tid)
                     ).fetchone()
@@ -118,25 +124,79 @@ class JobStore:
         raw = f"{entry.get('title') or ''}|{entry.get('season') or 1}"
         return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
+    @classmethod
+    def _as_entry(cls, row: sqlite3.Row) -> dict[str, Any]:
+        job = cls._row(row)
+        entry = dict(job["entry"])
+        entry.update(state=job["state"], job_id=job["id"], tid=job["tid"] or job["id"],
+                     attempts=job["attempts"], updated_at=job["updated_at"])
+        if job["error"]:
+            entry["message"] = job["error"]
+        return entry
+
+    def list_active_entries(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM jobs WHERE state NOT IN ('done','failed','canceled','rename_failed')"
+            ).fetchall()
+            return [self._as_entry(r) for r in rows]
+
+    def done_entries(self, series: str, season: int) -> list[dict[str, Any]]:
+        # 整理失败也已经下载。按索引前缀取该季的历史，包含超过 KV 保留上限的任务。
+        prefix = _idem(series, season, "")
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM jobs WHERE idem_key>=? AND idem_key<? AND state IN ('done','rename_failed') "
+                "ORDER BY updated_at DESC", (prefix, prefix[:-1] + "}"),
+            ).fetchall()
+            return [self._as_entry(r) for r in rows]
+
+    @staticmethod
+    def _overlap(entry: dict[str, Any], prior: dict[str, Any]) -> bool:
+        if entry.get("key") and entry["key"] == prior.get("key"):
+            return True
+        if entry.get("torrent") and entry["torrent"] in (prior.get("torrent"), prior.get("url")):
+            return True
+        def spans(e):
+            return e.get("refill_episodes") or ep_spans(e.get("title") or "", e.get("season"))[1]
+        return bool(set(spans(entry)).intersection(spans(prior)))
+
     def claim_transfer(self, *, series: str, season: Any, key: str, entry: dict[str, Any],
                        allow_retry: bool = False, priority: int = 10) -> tuple[str | None, dict[str, Any] | None]:
         """原子占用幂等键；重复/已完成返回 (None, existing)。"""
         idem = _idem(series, season, key)
         now = time.time()
-        with self._lock:
+        # SELECT + INSERT/UPDATE 必须是同一写事务，Python 锁无法覆盖两个连接。
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
             existing = self._row(
                 self._conn.execute("SELECT * FROM jobs WHERE idem_key=?", (idem,)).fetchone()
             )
             if existing is not None:
-                retryable = allow_retry and existing["state"] in ("failed", "canceled", "rename_failed")
+                retryable = allow_retry and existing["state"] in ("failed", "canceled")
                 if not retryable:
                     return None, existing
+            prefix = _idem(series, season, "")
+            for row in self._conn.execute(
+                "SELECT * FROM jobs WHERE idem_key>=? AND idem_key<? AND state NOT IN ('failed','canceled')",
+                (prefix, prefix[:-1] + "}"),
+            ):
+                # 不同清晰度等历史版本沿用旧键规则，仅活动任务按集号互斥。
+                terminal = row["state"] in TERMINAL
+                if terminal and entry.get("refill"):
+                    continue
+                prior = self._row(row)
+                other = prior["entry"]
+                if (terminal and other.get("refill") and other.get("key") == entry.get("key")) or (
+                    not terminal and self._overlap(entry, other)
+                ):
+                    return None, prior
+            if existing is not None:
                 self._conn.execute(
-                    "UPDATE jobs SET state='submitting', payload=?, attempts=attempts+1, next_run_at=0, "
+                    "UPDATE jobs SET state='submitting', tid='', payload=?, attempts=attempts+1, next_run_at=0, "
                     "lease_until=?, error='', updated_at=?, finished_at=0 WHERE id=?",
                     (json.dumps(entry, ensure_ascii=False), now + 300, now, existing["id"]),
                 )
-                self._conn.commit()
                 return existing["id"], self._row(
                     self._conn.execute("SELECT * FROM jobs WHERE id=?", (existing["id"],)).fetchone()
                 )
@@ -147,7 +207,6 @@ class JobStore:
                 (job_id, idem, str(entry.get("tid") or ""), "transfer", "submitting", priority,
                  json.dumps(entry, ensure_ascii=False), 1, self.max_attempts, now + 300, now, now),
             )
-            self._conn.commit()
             return job_id, self._row(
                 self._conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
             )
@@ -161,6 +220,25 @@ class JobStore:
                 (tid, json.dumps(entry, ensure_ascii=False), now + 300, now, job_id),
             )
             self._conn.commit()
+
+    def mark_uncertain(self, job_id: str, entry: dict[str, Any]) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE jobs SET state='uncertain', error=?, payload=?, updated_at=? "
+                "WHERE id=? AND state='submitting'",
+                (UNCERTAIN, json.dumps(entry, ensure_ascii=False), time.time(), job_id),
+            )
+
+    def confirm_file(self, job_id: str, entry: dict[str, Any]) -> bool:
+        """仅将仍待核对的记录标为完成，不伪造面板任务号。"""
+        now = time.time()
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE jobs SET state='done', error='', payload=?, updated_at=?, finished_at=? "
+                "WHERE id=? AND state='uncertain'",
+                (json.dumps(entry, ensure_ascii=False), now, now, job_id),
+            )
+            return cur.rowcount == 1
 
     def mark_failed(self, job_id: str, *, error: str, entry: dict[str, Any] | None = None) -> None:
         now = time.time()
@@ -220,7 +298,7 @@ class JobStore:
             if not item:
                 continue
             entry = dict(item.get("entry") or {})
-            entry.setdefault("tid", item.get("tid") or item.get("id"))
+            entry["tid"] = item.get("tid") or item.get("id")
             entry["state"] = item["state"]
             entry["job_id"] = item["id"]
             entry["attempts"] = item.get("attempts", 0)

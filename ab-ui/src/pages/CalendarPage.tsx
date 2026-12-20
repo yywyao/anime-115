@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import type { DiscoverResponse } from '../types'
 import { fetchDiscover, peekDiscover } from '../discoverCache'
 import { WEEKDAYS } from '../metaFormat'
@@ -18,7 +18,15 @@ export default function CalendarPage() {
   const [loading, setLoading] = useState(() => peekDiscover() === null)
   const [error, setError] = useState('')
   const [reloadKey, setReloadKey] = useState(0)
-  const [picked, setPicked] = useState<number | null>(null)
+  const [params, setParams] = useSearchParams()
+  const picked = Number(params.get('day'))
+  function setPicked(day: number | null) {
+    const next = new URLSearchParams(params)
+    if (day === null) next.delete('day')
+    else next.set('day', String(day))
+    setParams(next, {replace: true})
+    tabListRef.current?.closest('main')?.scrollTo({top:0})
+  }
   const tabListRef = useRef<HTMLDivElement>(null)
 
   const todayWd =
@@ -139,6 +147,14 @@ export default function CalendarPage() {
                   type="button"
                   role="tab"
                   aria-selected={active}
+                  tabIndex={active ? 0 : -1}
+                  onKeyDown={e => {
+                    const next = { ArrowLeft: wd === 1 ? 7 : wd - 1, ArrowRight: wd === 7 ? 1 : wd + 1, Home: 1, End: 7 }[e.key]
+                    if (!next) return
+                    e.preventDefault()
+                    setPicked(next)
+                    document.getElementById(`calendar-tab-${next}`)?.focus({preventScroll:true})
+                  }}
                   aria-controls="calendar-panel"
                   aria-label={`${label}，${count} 部${isToday ? '，今天' : ''}`}
                   onClick={() => setPicked(wd)}

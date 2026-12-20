@@ -8,7 +8,7 @@ const nav: { to: string; label: string; icon: IconName }[] = [
   { to: '/discover', label: '发现', icon: 'discover' },
   { to: '/calendar', label: '放送日历', icon: 'calendar' },
   { to: '/search', label: '搜索', icon: 'search' },
-  { to: '/rss', label: 'RSS 管理', icon: 'rss' },
+  { to: '/rss', label: '订阅管理', icon: 'rss' },
   { to: '/tasks', label: '转存任务', icon: 'tasks' },
   { to: '/rules', label: '订阅规则', icon: 'rules' },
   { to: '/collection', label: '收藏', icon: 'collection' },
@@ -28,7 +28,7 @@ export default function Sidebar() {
   const { logout } = useAuth()
   const [guideOpen, setGuideOpen] = useState(false)
   return (
-    <aside className="flex h-full w-[68px] shrink-0 flex-col items-center bg-transparent py-3">
+    <aside className="desktop-nav flex h-full w-[68px] shrink-0 flex-col items-center bg-transparent py-3">
       <a
         href="#/discover"
         className="mb-6 block h-10 w-10 shrink-0 overflow-hidden rounded-[11px] transition-transform duration-200 ease-expo hover:scale-[1.04]"

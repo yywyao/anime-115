@@ -93,6 +93,11 @@ def test_attempt_due_cooldown_and_completion_rules(tmp_path, monkeypatch):
 
 def test_engine_meta_merges_fresh_index_and_releases_pending(tmp_path, monkeypatch):
     eng = _make_engine(tmp_path, monkeypatch)
+    # This case must exercise a pending catalogue even when the live RSS feed has entries.
+    async def empty_feed(url):
+        assert 'bangumiId=4106' in url
+        return []
+    monkeypatch.setattr(eng, "fetch_rss", empty_feed)
     meta = {
         "bgm": 568244, "name": "薬屋のひとりごと 第3期", "name_cn": "药屋少女的呢喃 第三季",
         "subject": {"tags": []}, "characters": [], "persons": [], "relations": [],

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { NavLink, useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from '../App'
 import Icon, { type IconName } from './Icon'
@@ -7,15 +7,16 @@ import HelpGuideModal from './HelpGuideModal'
 const tabs: { to: string; label: string; icon: IconName }[] = [
   { to: '/discover', label: '发现', icon: 'discover' },
   { to: '/search', label: '搜索', icon: 'search' },
-  { to: '/rss', label: 'RSS', icon: 'rss' },
-  { to: '/settings', label: '设置', icon: 'settings' },
+  { to: '/rss', label: '订阅', icon: 'rss' },
+  { to: '/tasks', label: '任务', icon: 'tasks' },
 ]
 
 const moreItems: { to: string; label: string; icon: IconName }[] = [
   { to: '/calendar', label: '放送日历', icon: 'calendar' },
   { to: '/collection', label: '我的收藏', icon: 'collection' },
-  { to: '/tasks', label: '转存任务', icon: 'tasks' },
   { to: '/rules', label: '订阅规则', icon: 'rules' },
+  { to: '/status', label: '运行状态', icon: 'status' },
+  { to: '/settings', label: '设置', icon: 'settings' },
 ]
 
 /** 手机端悬浮胶囊 Dock（发现 / 搜索 / RSS / 设置 / 更多）；更多保留日历、收藏、任务与规则 */
@@ -25,7 +26,20 @@ export default function MobileTabBar() {
   const loc = useLocation()
   const nav = useNavigate()
   const { logout } = useAuth()
-  const moreActive = ['/calendar', '/tasks', '/rules', '/collection'].includes(loc.pathname)
+  const moreActive = moreItems.some(item => item.to === loc.pathname)
+  const sheet = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    const dialog = sheet.current
+    if (!open || !dialog) return
+    dialog.showModal()
+    const mq = window.matchMedia('(min-width: 768px)')
+    const close = () => setOpen(false)
+    mq.addEventListener('change', close)
+    return () => {
+      mq.removeEventListener('change', close)
+      dialog.close()
+    }
+  }, [open])
 
   useEffect(() => {
     setOpen(false)
@@ -66,6 +80,8 @@ export default function MobileTabBar() {
               moreActive || open ? 'bg-white/10 text-white' : 'text-fg-3'
             }`}
             aria-label="更多"
+            aria-haspopup="dialog"
+            aria-expanded={open}
           >
             <Icon name="more" size={22} />
             <span className="text-[10.5px] leading-3">更多</span>
@@ -74,12 +90,17 @@ export default function MobileTabBar() {
       </nav>
 
       {open && (
-        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 md:hidden" onClick={() => setOpen(false)}>
+        <dialog ref={sheet} aria-label="更多功能" onCancel={() => setOpen(false)}
+          className="m-0 mt-auto w-full max-w-none bg-transparent text-fg-1 backdrop:bg-black/60" onClick={() => setOpen(false)}>
           <div
-            className="w-full max-w-[480px] rounded-t-3xl bg-[#141414] px-4 pb-[calc(1rem+env(safe-area-inset-bottom)+4rem)] pt-3 shadow-popup"
+            className="mx-auto max-h-[85dvh] w-full max-w-[480px] overflow-y-auto rounded-t-3xl bg-[#141414] px-4 pb-[calc(1rem+env(safe-area-inset-bottom))] pt-3 shadow-popup"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-surface-4" />
+            <div className="flex items-center justify-between px-3">
+              <h2 className="section-title">更多功能</h2>
+              <button aria-label="关闭" className="grid h-11 w-11 place-items-center" onClick={() => setOpen(false)}><Icon name="close" size={20}/></button>
+            </div>
             <div className="flex flex-col gap-1">
               {moreItems.map((it) => (
                 <button
@@ -124,7 +145,7 @@ export default function MobileTabBar() {
               </button>
             </div>
           </div>
-        </div>
+        </dialog>
       )}
       <HelpGuideModal open={guideOpen} onClose={() => setGuideOpen(false)} />
     </>

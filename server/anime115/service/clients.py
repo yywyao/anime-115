@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,6 +16,50 @@ from .. import net
 
 class ServiceError(RuntimeError):
     """对外服务调用失败（消息可直接展示给用户）。"""
+
+
+class OfflineRejected(ServiceError):
+    """面板明确拒绝提交。超时、无任务号等结果不确定的情形不属于此类。"""
+
+
+async def _read_directory(
+    page: Callable[[int], Awaitable[dict]], *, direct: bool,
+) -> list[dict]:
+    """按 115 偏移量或面板页号读取。无法证明完整时，不能把目录当成空目录。"""
+    rows: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    total = None
+    for number in range(1, 101):
+        payload = await page(len(rows) if direct else number)
+        if not isinstance(payload, dict):
+            raise ServiceError("未能读取目录")
+        count = payload.get("count" if direct else "total")
+        if not str(count).isdecimal():
+            raise ServiceError("目录缺少总数，无法确认是否读完")
+        if total is not None and int(count) != total:
+            raise ServiceError("读取期间目录发生变化，请重新核对")
+        total = int(count)
+        chunk = payload.get("data" if direct else "content")
+        if not isinstance(chunk, list) or (not chunk and total != 0):
+            raise ServiceError("目录分页不完整，请重新核对")
+        if direct and str(payload.get("offset", len(rows))) != str(len(rows)):
+            raise ServiceError("目录分页位置发生变化，请重新核对")
+        for row in chunk:
+            if not isinstance(row, dict):
+                raise ServiceError("目录项不完整")
+            if direct:
+                key = ("file", str(row["fid"])) if row.get("fid") else ("dir", str(row.get("cid") or ""))
+            else:
+                key = ("name", str(row.get("name") or ""))
+            if not key[1] or key in seen:
+                raise ServiceError("目录项重复或标识不完整，请重新核对")
+            seen.add(key)
+            rows.append(row)
+        if len(rows) == total:
+            return rows
+        if len(rows) > total:
+            break
+    raise ServiceError("目录分页超过可核对范围，请缩小范围")
 
 
 def normalize_cookie(raw: str) -> str:
@@ -79,7 +124,8 @@ class Pan115:
             url,
             data=data,
             headers={"Cookie": self.cookie},
-            follow_redirects=True,
+            follow_redirects=False,
+            allow_retries=False,
             use_cache=False,
         )
         try:
@@ -101,14 +147,19 @@ class Pan115:
         return {"uid": uid, "name": str(body.get("user_name") or uid)}
 
     async def list_dir(self, cid: str = "0") -> list[dict[str, Any]]:
-        url = (
-            "https://webapi.115.com/files?aid=1&cid={cid}&offset=0&limit=1000"
-            "&show_dir=1&format=json&fc_mix=1&o=user_ptime&asc=0".format(cid=cid)
-        )
-        data = await self._get(url)
-        if not data.get("state", True) and data.get("errno"):
-            raise ServiceError(f"读取 115 目录失败（errno={data.get('errno')}）")
-        return data.get("data") or []
+        if not str(cid).isdecimal():
+            raise ServiceError("目录 ID 无效")
+
+        async def page(offset: int) -> dict:
+            data = await self._get(
+                f"https://webapi.115.com/files?aid=1&cid={cid}&offset={offset}&limit=1000"
+                "&show_dir=1&format=json&fc_mix=1&o=user_ptime&asc=0"
+            )
+            if not isinstance(data, dict) or not data.get("state"):
+                raise ServiceError("读取 115 目录失败，请检查账号和目录访问权限")
+            return data
+
+        return await _read_directory(page, direct=True)
 
     async def move_items(self, fids: list[str], target_cid: str) -> dict[str, Any]:
         """115 服务端移动（元数据搬移，不复制、不重传）。"""
@@ -179,6 +230,9 @@ class PanClient:
         self, method: str, path: str, *, json_body: Any = None, params: dict | None = None
     ) -> Any:
         headers: dict[str, str] = {}
+        mutation = method == "POST" and path not in {
+            "/api/auth/login", "/api/fs/list", "/api/fs/other", "/api/admin/task/offline_download/info",
+        }
         if self._token:
             headers["Authorization"] = self._token
         try:
@@ -188,19 +242,24 @@ class PanClient:
                 json_body=json_body,
                 params=params,
                 headers=headers,
-                follow_redirects=True,
+                follow_redirects=not mutation,
+                allow_retries=not mutation,
                 use_cache=False,
             )
         except (httpx.HTTPError, OSError) as exc:
-            raise ServiceError(f"{self.label}: 连接失败（已由网络层重试）{type(exc).__name__}") from exc
+            raise ServiceError(f"{self.label}: 连接失败（{type(exc).__name__}）") from exc
         if resp.status_code == 404:
             raise ServiceError(f"{self.label} 接口不存在：{path}")
         try:
             payload = resp.json()
         except Exception as exc:  # noqa: BLE001
             raise ServiceError(f"{self.label} 返回了非 JSON 内容（HTTP {resp.status_code}）") from exc
+        if not isinstance(payload, dict):
+            raise ServiceError(f"{self.label} 返回了无效内容")
         if payload.get("code") != 200:
             msg = payload.get("message") or payload.get("msg") or "未知错误"
+            if path == "/api/fs/add_offline_download" and payload.get("code") in (400, 401, 403, 404, 422):
+                raise OfflineRejected(f"{self.label}: {msg}")
             raise ServiceError(f"{self.label}: {msg}")
         return payload.get("data")
 
@@ -243,16 +302,15 @@ class PanClient:
     async def delete_storage(self, sid: int) -> None:
         await self._request("POST", "/api/admin/storage/delete", params={"id": sid})
 
-    async def fs_list(self, path: str) -> list[dict]:
-        data = await self._request(
-            "POST",
-            "/api/fs/list",
-            json_body={"path": path, "password": "", "page": 1, "per_page": 0, "refresh": True},
-        )
-        rows = (data or {}).get("content")
-        if rows is None:
-            raise ServiceError(f"{self.label}: 读取 {path} 失败")
-        return rows
+    async def fs_list(self, path: str, *, refresh: bool = True) -> list[dict]:
+        async def page(number: int) -> dict:
+            return await self._request(
+                "POST", "/api/fs/list",
+                json_body={"path": path, "password": "", "page": number,
+                           "per_page": 1000, "refresh": refresh},
+            )
+
+        return await _read_directory(page, direct=False)
 
     async def fs_mkdir(self, path: str) -> None:
         await self._request("POST", "/api/fs/mkdir", json_body={"path": path})

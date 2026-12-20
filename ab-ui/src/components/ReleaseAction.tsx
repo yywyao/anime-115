@@ -1,0 +1,163 @@
+import { useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
+import { api } from '../api'
+import type { RefillRequest, ReleaseItem, TransferResponse } from '../types'
+import { releaseSpan, subtitleLabel } from '../releaseUtils'
+import { rowStatus, submissionError, subscriptionSaved, transferSummary } from '../transferFeedback'
+import RefillSelection from './RefillSelection'
+import Icon from './Icon'
+
+export type ReleaseChoice =
+  | { mode: 'refill'; query: RefillRequest }
+  | { mode: 'transfer' | 'subscribe'; season: number; row: ReleaseItem; limit: number }
+
+interface Result {
+  transfer?: TransferResponse
+  subscription?: string
+  error?: string
+  stale?: boolean
+}
+
+function Receipt({ result, onBack, onClose, reload, refill }: {
+  result: Result
+  onBack: () => void
+  onClose: () => void
+  reload: () => void
+  refill: boolean
+}) {
+  const { transfer, subscription, stale, error } = result
+  const [summary, tone] = transfer ? transferSummary(transfer) : [error || '未收到明确结果，请先核对任务记录。', 'err']
+  return (
+    <section className="mx-auto flex min-h-0 w-full max-w-2xl flex-col">
+      <div className="min-h-0 overflow-y-auto overscroll-contain px-5 py-6 md:px-8">
+        <div role="status" className="space-y-2">
+          {subscription && <h3 className="text-base font-semibold text-white">{subscription}</h3>}
+          <div className={`flex items-center gap-2 break-words text-sm font-medium ${tone === 'ok' ? 'text-state-ok' : tone === 'err' ? 'text-state-err' : 'text-state-warn'}`}>
+            <Icon name={tone === 'ok' ? 'check' : 'warning'} className="shrink-0" size={18} />
+            <strong className="min-w-0">{summary}</strong>
+          </div>
+        </div>
+        {transfer?.message && transfer.message !== summary && <p className="mt-3 break-all text-[13px] text-fg-2">{transfer.message}</p>}
+        {transfer?.folder && <p className="mt-3 break-all text-xs text-fg-3">{transfer.folder}</p>}
+        <div className="mt-5 divide-y divide-line-1 empty:hidden">
+          {transfer?.results?.map((row, i) => {
+            const label = rowStatus(row)
+            const color = label === '待核对' ? 'text-state-warn' : !row.ok ? 'text-state-err' : row.duplicate ? 'text-fg-3' : 'text-state-ok'
+            return (
+              <div key={i} className="py-3">
+                <div className="flex items-start gap-3">
+                  <span className="min-w-0 flex-1 break-all text-[13px] text-fg-1">{row.title || '资源 ' + (i + 1)}</span>
+                  <span className={`shrink-0 text-xs ${color}`}>{label}</span>
+                </div>
+                {row.message && <p className="mt-1 break-all text-xs leading-5 text-fg-3">{row.message}</p>}
+              </div>
+            )
+          })}
+        </div>
+        {transfer && <p className="mt-3 text-xs leading-5 text-fg-3">
+          {transfer.uncertain ? '请先核对网盘状态，避免重复提交。' : '可在任务页查看进度或重试失败项。'}
+        </p>}
+      </div>
+      <div className="flex flex-wrap justify-end gap-2 border-t border-line-1 p-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
+        <button className="btn-secondary min-h-10" onClick={onBack}>返回片源</button>
+        {refill && !stale && transfer && <button className="btn-secondary min-h-10" onClick={reload}>重新核对</button>}
+        {stale ? <button className="btn-primary min-h-10" onClick={reload}>重新预览</button>
+          : <Link className="btn-primary min-h-10" to="/tasks" onClick={onClose}>查看任务</Link>}
+      </div>
+    </section>
+  )
+}
+
+export default function ReleaseAction({ choice, bgm, title, poster, onClose, onBack, onSaved, busy, setBusy, onCompact }: {
+  choice: ReleaseChoice
+  bgm: number
+  title: string
+  poster?: string
+  onClose: () => void
+  onBack: () => void
+  onSaved: (row: ReleaseItem) => void
+  busy: boolean
+  setBusy: (value: boolean) => void
+  onCompact: (value: boolean) => void
+}) {
+  const [result, setResult] = useState<Result | null>(null)
+  function showResult(value: Result | null) {
+    onCompact(!!value)
+    setResult(value)
+  }
+  const locked = useRef(false)
+
+  async function submit(token?: string, ids?: string[]) {
+    if (locked.current) return
+    locked.current = true
+    setBusy(true)
+    try {
+      if (choice.mode === 'refill') {
+        if (!token || !ids?.length) return
+        const transfer = await api.submitRefill({ ...choice.query, token, ids })
+        showResult({ transfer })
+      } else {
+        const { row, season, limit } = choice
+        if (choice.mode === 'transfer') {
+          const transfer = await api.transfer({
+            title, season, torrent_url: row.torrent, source_title: row.title,
+          })
+          showResult({ transfer })
+        } else {
+          const saved = await api.subscribe115({
+            title, season, rss_url: row.rss_url, limit, poster, group: row.group,
+            resolution: row.resolution, bgm,
+          })
+          const ok = subscriptionSaved(saved)
+          if (ok) onSaved(row)
+          showResult({
+            transfer: saved.transfer,
+            subscription: !ok ? '订阅未保存' : saved.ended ? '订阅已保存 · 已完结' : '订阅已保存',
+          })
+        }
+      }
+    } catch (error: any) {
+      showResult({ error: submissionError(error), stale: choice.mode === 'refill' && error?.status === 409 })
+    } finally {
+      setBusy(false)
+      locked.current = false
+    }
+  }
+
+  if (result) return <Receipt result={result} onBack={onBack} onClose={onClose} reload={() => showResult(null)} refill={choice.mode === 'refill'} />
+  if (choice.mode === 'refill') {
+    return <RefillSelection query={choice.query} busy={busy} onBack={onBack} onSubmit={submit} />
+  }
+
+  const { row, season, limit } = choice
+  const subscribing = choice.mode === 'subscribe'
+  const span = releaseSpan(row)
+  return (
+    <section className="mx-auto flex min-h-0 w-full max-w-xl flex-col">
+      <div className="min-h-0 overflow-y-auto overscroll-contain px-5 py-6 sm:px-7 sm:py-8">
+        <Icon name={subscribing ? 'rss' : 'tasks'} className="mb-4 text-brand-300" size={32} />
+        <h3 className="text-xl font-semibold text-white">{subscribing ? '订阅此组' : '仅转存这条资源'}</h3>
+        <p className="mt-2 break-words text-sm leading-6 text-fg-2">{title} · 第 {season} 季</p>
+        <div className="my-5 rounded-xl bg-surface-2 p-4">
+          <p className="break-words text-sm font-medium text-white">
+            {[row.group || '全部字幕组', row.resolution || '全部分辨率', !subscribing && subtitleLabel(row.subtitle)].filter(Boolean).join(' · ')}
+          </p>
+          {!subscribing && <p className="mt-2 break-all text-[13px] leading-6 text-fg-2">{row.title}</p>}
+          <p className="mt-2 text-sm font-medium text-brand-200">
+            {subscribing ? `首次最多提交 ${limit} 条匹配资源` : [span.label, '不创建订阅'].filter(Boolean).join(' · ')}
+          </p>
+        </div>
+        <p className="text-[13px] leading-6 text-fg-2">
+          {subscribing ? '后续按订阅规则检查更新。集号和字幕语言只用于筛选当前列表，不限制订阅范围。已完结番剧可另用「补齐预览」查找缺集。'
+            : span.isBatch ? '这是一条合集资源，将提交完整合集，可能包含已有集数。' : '将向 115 提交这条资源。若源文件包含多集，会一并转存。'}
+        </p>
+      </div>
+      <div className="flex justify-end gap-3 border-t border-line-1 p-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
+        <button className="btn-secondary min-h-11" onClick={onBack} disabled={busy}>返回片源</button>
+        <button className="btn-primary min-h-11" onClick={() => submit()} disabled={busy}>
+          {busy ? '提交中…' : subscribing ? '确认订阅' : '确认转存'}
+        </button>
+      </div>
+    </section>
+  )
+}

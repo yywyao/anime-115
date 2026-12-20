@@ -582,6 +582,7 @@ def _organize_entry():
     return {
         "folder": "anime/名侦探光之美少女",
         "series": "名侦探光之美少女",
+        "before_names": [],
         "season": 1,
         "title": "[FSD粉雪社] 名侦探光之美少女 - 01 [1080p][CHS][ASS]",
     }
@@ -699,6 +700,7 @@ def test_organize_flsnow_external_subtitles_with_real_filenames(monkeypatch, tmp
     entry = {
         "folder": folder,
         "series": "名侦探光之美少女",
+        "before_names": [],
         "season": 1,
         "title": "[FLsnow][Star-Detective_Precure][45][TVer_1080p]",
     }

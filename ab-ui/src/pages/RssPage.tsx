@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom'
 import { api, posterSrc } from '../api'
 import { useToast } from '../App'
 import type { PluginStatus, Subscription } from '../types'
+import { checkSummary, subscriptionSaved, submissionError, transferSummary } from '../transferFeedback'
 import Modal from '../components/Modal'
 import ConfirmDialog from '../components/ConfirmDialog'
 import HelpTip from '../components/HelpTip'
@@ -118,9 +119,7 @@ export default function RssPage() {
     setChecking(s.id)
     try {
       const r = await api.checkSubscriptions(s.id)
-      const n = r?.submitted || 0
-      const err = r?.items?.[0]?.error
-      toast.push(err ? `检查失败：${err}` : n ? `已提交 ${n} 集` : '暂无新集', err ? 'err' : n ? 'ok' : 'info')
+      toast.push(...checkSummary(r))
       load(true)
     } catch (e: any) {
       toast.push(e?.message || '检查失败', 'err')
@@ -171,13 +170,15 @@ export default function RssPage() {
         poster: info.poster_link || undefined,
         group: (info.group_name as string) || undefined,
       })
-      const ok = (r?.results || []).filter((x) => x.ok).length
-      toast.push(ok ? `已转存 ${ok} 集` : '已订阅，暂无新集', 'ok')
+      const saved = subscriptionSaved(r)
+      const [summary, tone] = transferSummary(r.transfer)
+      toast.push(`${saved ? '订阅已保存' : '订阅未保存'} · ${summary}`, saved ? tone : 'err')
+      if (!saved) return
       setAddOpen(false)
       setRssUrl('')
       load(true)
     } catch (e: any) {
-      toast.push(e?.message || '订阅失败', 'err')
+      toast.push(e instanceof TypeError || e.status ? submissionError(e) : e?.message || '订阅失败', 'err')
     } finally {
       setBusy('')
       setAddHint('')
@@ -310,10 +311,10 @@ export default function RssPage() {
                     {s.auto && <span className="chip rounded bg-surface-3 px-1.5 py-0.5 text-[10px]">自动追新</span>}
                   </div>
                   <div className="mt-1 truncate text-[11.5px] text-fg-3">
-                    {[s.group, s.resolution, `S${s.season || 1}`, `已转存 ${s.total ?? 0} 集`].filter(Boolean).join(' · ')}
+                    {[s.group, s.resolution, `S${s.season || 1}`, `已提交 ${s.total ?? 0} 条`].filter(Boolean).join(' · ')}
                   </div>
                   <div className="mt-1 text-[11px] text-fg-4">
-                    更新 {relTime(s.last_check)} · 转存 {relTime(s.last_submit)}
+                    更新 {relTime(s.last_check)} · 提交 {relTime(s.last_submit)}
                   </div>
                 </div>
 
@@ -341,7 +342,7 @@ export default function RssPage() {
                   <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-fg-4">
                     <span>创建 {s.created || '—'}</span>
                     <span>最近检查 {s.last_check || '—'}</span>
-                    <span>最近转存 {s.last_submit || '—'}</span>
+                    <span>最近提交 {s.last_submit || '—'}</span>
                   </div>
                   {s.last_error && (
                     <div className="mt-2 text-[11px] leading-5 text-state-warn">上次异常：{s.last_error}</div>
@@ -429,6 +430,7 @@ export default function RssPage() {
             if (e.key === 'Enter') addRss()
           }}
         />
+        <p className="mt-2 text-xs leading-5 text-fg-3">保存后将提交最近最多 3 条匹配的资源，后续按订阅规则追新。</p>
         {addHint && <p className="mt-2 text-[11px] leading-5 text-brand-300">{addHint}</p>}
       </Modal>
 

@@ -1,10 +1,25 @@
-import { request, API, APP } from './http'
+import { request, APP } from './http'
 import type {
+  RefillPreview,
+  RefillRequest,
+  SubscribeResponse,
   TasksResponse,
   TransferResponse,
 } from '../types'
 
 export const tasksApi = {
+  previewRefill(payload: RefillRequest, signal: AbortSignal): Promise<RefillPreview> {
+    return request(`${APP}/refill/preview`, {
+      method: 'POST', body: JSON.stringify(payload), signal,
+    })
+  },
+
+  submitRefill(payload: RefillRequest & { token: string; ids: string[] }): Promise<TransferResponse> {
+    return request(`${APP}/refill/submit`, {
+      method: 'POST', body: JSON.stringify(payload),
+    })
+  },
+
   transfer(payload: {
     rss_url?: string
     torrent_url?: string
@@ -61,7 +76,7 @@ export const tasksApi = {
     group?: string
     resolution?: string
     bgm?: number
-  }): Promise<TransferResponse & { ended?: boolean; created?: boolean; subscription?: any }> {
+  }): Promise<SubscribeResponse> {
     return request(`${APP}/subscribe`, {
       method: 'POST',
       body: JSON.stringify(payload),

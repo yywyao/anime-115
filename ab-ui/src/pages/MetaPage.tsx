@@ -6,6 +6,7 @@ import { useTint } from '../useTint'
 import type { BgmCharacter, BgmMeta, BgmRelation, MetaSub, ReleasesResponse } from '../types'
 import { Skeleton } from '../components/Skeleton'
 import ReleaseSheet from '../components/ReleaseSheet'
+import { checkSummary } from '../transferFeedback'
 import RatingBadges from '../components/RatingBadges'
 import MetaLine from '../components/MetaLine'
 import Modal from '../components/Modal'
@@ -284,6 +285,7 @@ export default function MetaPage() {
   const [rel, setRel] = useState<ReleasesResponse | null>(null)
   const [error, setError] = useState('')
   const [preparing, setPreparing] = useState(false)
+  const [retryCount, setRetryCount] = useState(0)
   const [tab, setTab] = useState<TabId>('groups')
   const [sheet, setSheet] = useState<{ bgm: number; group?: string } | null>(null)
   const [subsBusy, setSubsBusy] = useState('')
@@ -401,9 +403,7 @@ export default function MetaPage() {
     setSubsBusy(s.id)
     try {
       const r = await api.checkSubscriptions(s.id)
-      const n = r?.submitted || 0
-      const err = r?.items?.[0]?.error
-      toast.push(err ? `检查失败：${err}` : n ? `已提交 ${n} 集` : '暂无新集', err ? 'err' : n ? 'ok' : 'info')
+      toast.push(...checkSummary(r))
       await reloadMeta()
     } catch (e: any) {
       toast.push(e?.message || '检查失败', 'err')
@@ -479,7 +479,7 @@ export default function MetaPage() {
     return () => {
       alive = false
     }
-  }, [id, loadReleases])
+  }, [id, loadReleases, retryCount])
 
   // 准备态：先快后慢轮询（0.6s 起，逐步退到 2s），最长 90 秒
   useEffect(() => {
@@ -542,7 +542,8 @@ export default function MetaPage() {
   if (preparing) {
     return (
       <div className="flex min-h-[70vh] items-center justify-center">
-        <StateBlock kind="loading" title="正在准备这部番的元数据…" desc="首次打开需要采集，通常十几秒内完成。" />
+        <StateBlock kind="loading" title="正在收集番剧信息" desc="首次打开需要一些时间，可以先返回列表，稍后再看。"
+          action={<button className="btn-secondary" onClick={() => nav(-1)}>返回列表</button>} />
       </div>
     )
   }
@@ -555,7 +556,7 @@ export default function MetaPage() {
           title="没能加载这部番"
           desc={error}
           action={
-            <button className="btn-secondary btn-sm" onClick={() => window.location.reload()}>
+            <button className="btn-secondary btn-sm" onClick={() => setRetryCount(n => n + 1)}>
               重试
             </button>
           }
@@ -612,7 +613,7 @@ export default function MetaPage() {
               <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${s.enabled === false ? 'bg-white/30' : s.ended ? 'bg-sky-300/70' : 'pulse-dot bg-brand-300'}`} />
               <span className="shrink-0 font-medium text-fg-1">{s.enabled === false ? '已暂停' : s.ended ? '已完结' : '已订阅'}</span>
               <span className="truncate text-fg-3">
-                {[s.group || '全部', s.resolution || '全部', `已转存 ${s.total || 0} 集`].join(' · ')}
+                {[s.group || '全部', s.resolution || '全部', `已提交 ${s.total || 0} 条`].join(' · ')}
               </span>
             </div>
             <div className={mobile ? 'flex flex-wrap items-center justify-center gap-1' : 'contents'}>
@@ -767,8 +768,8 @@ export default function MetaPage() {
             onClick={() => setSheet({ bgm: id })}
             className="mt-3 inline-flex h-11 w-full max-w-[420px] items-center justify-center gap-2 rounded-full bg-white/85 px-6 text-[14.5px] font-semibold text-black shadow-[0_10px_30px_rgba(0,0,0,0.35)] ring-1 ring-white/20 backdrop-blur-lg transition-transform duration-200 hover:scale-[1.015] hover:bg-white/95 active:scale-[.98]"
           >
-            <Icon name="play" size={16} />
-            订阅
+            <Icon name="library" size={17} />
+            选源与订阅
           </button>
         )}
 
@@ -849,8 +850,8 @@ export default function MetaPage() {
               <div className="mt-4 flex flex-wrap items-center gap-2">
                 {!nonJapanese && (
                   <button onClick={() => setSheet({ bgm: id })} className="inline-flex h-9 items-center gap-1.5 rounded-full bg-white/80 px-4 text-[13px] font-semibold text-black ring-1 ring-white/20 backdrop-blur-lg transition-colors hover:bg-white/95">
-                    <Icon name="play" size={14} />
-                    订阅
+                    <Icon name="library" size={16} />
+                    选源与订阅
                   </button>
                 )}
                 <CollectionBar bgm={id} />
@@ -891,7 +892,10 @@ export default function MetaPage() {
       </div>
       </div>
 
-      {sheet && <ReleaseSheet bgm={sheet.bgm} initialGroup={sheet.group} onClose={() => setSheet(null)} />}
+      {sheet && meta && (
+        <ReleaseSheet bgm={sheet.bgm} initialGroup={sheet.group} meta={meta} data={rel} loading={relSyncing}
+          onReload={() => loadReleases(id)} onSaved={reloadMeta} onClose={() => setSheet(null)} />
+      )}
 
       <Modal
         open={!!subEdit}

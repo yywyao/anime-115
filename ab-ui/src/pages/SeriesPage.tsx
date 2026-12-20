@@ -3,6 +3,7 @@ import { useNavigate, useParams } from 'react-router-dom'
 import { api, posterSrc } from '../api'
 import { useToast } from '../App'
 import type { PluginStatus, QueueEntry, Subscription, SubscriptionEpisodes } from '../types'
+import { checkSummary, TASK_STATES } from '../transferFeedback'
 import Modal from '../components/Modal'
 import ConfirmDialog from '../components/ConfirmDialog'
 import StateBlock from '../components/StateBlock'
@@ -73,9 +74,7 @@ export default function SeriesPage() {
     setBusy('check')
     try {
       const r = await api.checkSubscriptions(id)
-      if (r.submitted > 0) toast.push(`检查完成，新转存 ${r.submitted} 集`, 'ok')
-      else if (r.items?.[0]?.error) toast.push(r.items[0].error, 'err')
-      else toast.push('检查完成，暂时没有新集', 'info')
+      toast.push(...checkSummary(r))
       load()
     } catch (e: any) {
       toast.push(e?.message || '检查失败', 'err')
@@ -171,7 +170,7 @@ export default function SeriesPage() {
                 </span>
                 <span>S{seasonNo}</span>
                 <span className="divider-dot" />
-                <span>已转存 {episodes.length} 集</span>
+                <span>已记录 {episodes.length} 集</span>
                 <span className="divider-dot" />
                 <span>最近检查 {relTime(detail?.last_check)}</span>
               </div>
@@ -204,9 +203,10 @@ export default function SeriesPage() {
 
         <section className="mb-9">
           <h2 className="section-title mb-3">
-            已转存的集
+            历史集号记录
             <span className="ml-2 text-[13px] font-normal text-fg-4">{episodes.length}</span>
           </h2>
+          <p className="mb-3 text-xs text-fg-3">来自提交记录。查看网盘实际缺集情况，请在片源列表打开「补齐预览」。</p>
           <div className="flex flex-wrap gap-2">
             {Array.from({ length: maxEp }).map((_, i) => {
               const ep = i + 1
@@ -217,7 +217,7 @@ export default function SeriesPage() {
                   className={`grid h-9 min-w-[42px] place-items-center rounded-md px-2 text-[12.5px] tabular-nums ${
                     has ? 'bg-surface-4 text-fg-1' : 'bg-surface-1 text-fg-4'
                   }`}
-                  title={has ? `${ep} 已转存到 115` : `${ep} 还没有转存`}
+                  title={has ? `第 ${ep} 集有提交记录` : `第 ${ep} 集没有提交记录`}
                 >
                   {ep}
                 </div>
@@ -234,7 +234,7 @@ export default function SeriesPage() {
           <div className="card !p-4">
             <div className="break-all font-mono text-[11.5px] leading-5 text-fg-3">{sub?.rss_url || '—'}</div>
             <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-fg-4">
-              <span>每轮最多转存 {sub?.limit ?? limit} 集</span>
+              <span>每轮最多提交 {sub?.limit ?? limit} 条</span>
               <span>最近提交 {relTime(detail?.last_submit)}</span>
               <span>累计 {detail?.total ?? sub?.total ?? 0}</span>
             </div>
@@ -254,7 +254,7 @@ export default function SeriesPage() {
                 <div key={t.tid || i} className="list-row px-4 py-3">
                   <div className="truncate text-[13px] text-fg-2">{t.title}</div>
                   <div className="mt-1 truncate text-[11px] text-fg-4">
-                    {t.state || '处理中'} · {t.created || ''}
+                    {TASK_STATES[t.state || '']?.text || '处理中'} · {t.created || ''}
                   </div>
                 </div>
               ))}
@@ -281,7 +281,7 @@ export default function SeriesPage() {
         <div className="grid grid-cols-2 gap-4">
           <div>
             <label className="label" htmlFor="series-limit">
-              每轮最多转存
+              每轮最多提交（条）
             </label>
             <input
               id="series-limit"

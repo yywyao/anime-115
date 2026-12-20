@@ -36,7 +36,7 @@ export async function request<T = any>(path: string, init: RequestInit = {}): Pr
         data?.detail ||
         (typeof data === 'string' ? data : '') ||
         `HTTP ${resp.status}`
-      throw new Error(detail)
+      throw Object.assign(new Error(detail), { status: resp.status })
     }
     return data as T
   })()

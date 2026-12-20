@@ -80,6 +80,7 @@ export default function Rail({ children, className = '', label }: RailProps) {
   return (
     <div
       ref={ref}
+      data-rail
       tabIndex={0}
       role="region"
       aria-label={label}
