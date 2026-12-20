@@ -40,6 +40,9 @@ async def _read_directory(
             raise ServiceError("读取期间目录发生变化，请重新核对")
         total = int(count)
         chunk = payload.get("data" if direct else "content")
+        # AList/OpenList 对空目录可能返回 content:null + total:0；只在这种明确为空的情况下视为空列表。
+        if chunk is None and total == 0:
+            chunk = []
         if not isinstance(chunk, list) or (not chunk and total != 0):
             raise ServiceError("目录分页不完整，请重新核对")
         if direct and str(payload.get("offset", len(rows))) != str(len(rows)):

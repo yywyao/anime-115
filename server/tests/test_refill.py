@@ -350,3 +350,12 @@ async def test_panel_pagination_rejects_partial_or_changed_directory(monkeypatch
     monkeypatch.setattr(panel, "_request", AsyncMock(side_effect=[{"total": 2, "content": [row("A")]}, last]))
     with pytest.raises(ServiceError):
         await panel.fs_list(ROOT)
+
+
+@run_async
+async def test_panel_pagination_accepts_empty_directory_with_null_content(monkeypatch):
+    panel = PanClient("alist", "http://test", "", "")
+    request = AsyncMock(return_value={"total": 0, "content": None})
+    monkeypatch.setattr(panel, "_request", request)
+    assert await panel.fs_list(ROOT) == []
+    assert request.await_count == 1
