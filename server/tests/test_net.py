@@ -132,6 +132,8 @@ def test_retry_after_429_and_403_not_retried(tmp_path, monkeypatch):
         assert r2.status_code == 403
         assert len(h.calls) == 3  # 403 不重试
         snap = hub.metrics.snapshot()["tmdb"]
+        assert snap["requests"] == 2 and snap["success"] == 1 and snap["failed"] == 1
+        assert snap["attempts"] == 3 and snap["failed_attempts"] == 2
         assert snap["rate_429"] == 1 and snap["rate_403"] == 1 and snap["retries"] == 1
         await hub.aclose()
 
@@ -156,7 +158,9 @@ def test_timeout_retries_then_raises(tmp_path, monkeypatch):
             await c.request("GET", "https://api.bgm.tv/slow", use_cache=False)
         assert calls["n"] == 3
         snap = hub.metrics.snapshot()["bangumi"]
-        assert snap["retries"] == 2 and snap["failed"] == 3
+        assert snap["retries"] == 2
+        assert snap["requests"] == 1 and snap["failed"] == 1
+        assert snap["attempts"] == 3 and snap["failed_attempts"] == 3
         await hub.aclose()
 
     run(scenario())

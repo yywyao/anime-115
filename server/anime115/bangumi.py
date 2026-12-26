@@ -16,6 +16,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import secrets
 import time
 from datetime import datetime
@@ -38,6 +39,8 @@ REFRESH_AHEAD = 24 * 3600
 PULL_INTERVAL = 300
 PENDING_FOLLOW_TTL = 24 * 3600
 PULL_LIMIT = 50  # Bangumi API /v0/users/{username}/collections 的 limit 上限为 50
+PULL_FAILURE_BASE = 60.0
+PULL_FAILURE_MAX = 1800.0
 
 TYPE_LABELS = {1: "想看", 2: "看过", 3: "在看", 4: "搁置", 5: "抛弃"}
 TYPE_TO_KEY = {1: "wish", 2: "done", 3: "doing", 4: "on_hold", 5: "dropped"}
@@ -134,10 +137,14 @@ class BangumiService:
         self.log = log or logging.getLogger("anime115.bangumi")
         self._lock = asyncio.Lock()
         self._refresh_lock = asyncio.Lock()
+        self._pull_lock = asyncio.Lock()
+        self._sync_lock = asyncio.Lock()
         self._states: dict[str, dict[str, Any]] = {}
         self._http: httpx.AsyncClient | None = None
         self._task: asyncio.Task | None = None
         self._last_pull_try = 0.0
+        self._pull_failures = 0
+        self._next_pull_at = 0.0
         self._data = self._load()
 
     # ---------------------------------------------------------------- 存储
@@ -453,7 +460,10 @@ class BangumiService:
                 resp = await self._client().post(TOKEN_URL, data=payload, headers={"Accept": "application/json"})
             except (httpx.HTTPError, OSError) as exc:
                 # 网络/限流失败不应误判为授权失效；保留旧令牌等待下次按需重试
-                raise BangumiError(f"刷新 Bangumi 令牌失败：{type(exc).__name__}") from exc
+                cause = exc.__cause__ or exc
+                text = str(cause).strip()
+                detail = f"{type(cause).__name__}: {text}" if text else type(cause).__name__
+                raise BangumiError(f"刷新 Bangumi 令牌失败：{detail[:160]}") from exc
             data: Any = None
             try:
                 data = resp.json()
@@ -489,7 +499,10 @@ class BangumiService:
                 )
             except (httpx.HTTPError, OSError) as exc:
                 last_exc = exc
-                raise BangumiError(f"连接 Bangumi 失败：{type(exc).__name__}") from exc
+                cause = exc.__cause__ or exc
+                text = str(cause).strip()
+                detail = f"{type(cause).__name__}: {text}" if text else type(cause).__name__
+                raise BangumiError(f"连接 Bangumi 失败：{detail[:160]}") from exc
             if resp.status_code == 401 and attempt == 0:
                 try:
                     await self._refresh_token(force=True)
@@ -785,6 +798,10 @@ class BangumiService:
         self._flush()
 
     async def sync_outbox(self) -> tuple[int, int]:
+        async with self._sync_lock:
+            return await self._sync_outbox_impl()
+
+    async def _sync_outbox_impl(self) -> tuple[int, int]:
         self._sanitize_outbox()
         keys = list((self._data.get("outbox") or {}).keys())
         ok = 0
@@ -793,13 +810,32 @@ class BangumiService:
                 bgm = int(key)
             except (TypeError, ValueError):
                 continue
-            pushed, _err = await self._push_one(bgm)
+            pushed, err = await self._push_one(bgm)
             if pushed:
                 ok += 1
+            elif err and ("连接 Bangumi 失败" in err or "熔断" in err):
+                # 上游不可达时结束本轮，剩余条目留待后台退避后继续
+                break
         return ok, len(keys)
 
     # ---------------------------------------------------------------- 拉取
     async def pull(self) -> dict[str, Any]:
+        if not self.is_bound():
+            return {"ok": False, "message": "尚未绑定 Bangumi"}
+        async with self._pull_lock:
+            res = await self._pull_impl()
+        if res.get("ok"):
+            self._pull_failures = 0
+            self._next_pull_at = 0.0
+        else:
+            self._pull_failures += 1
+            base = min(PULL_FAILURE_MAX, PULL_FAILURE_BASE * (2 ** (self._pull_failures - 1)))
+            delay = base * random.uniform(0.9, 1.15)
+            self._next_pull_at = time.time() + delay
+            res["retry_in"] = int(delay)
+        return res
+
+    async def _pull_impl(self) -> dict[str, Any]:
         if not self.is_bound():
             return {"ok": False, "message": "尚未绑定 Bangumi"}
         if (self._data.get("token") or {}).get("needs_reauth"):
@@ -1192,8 +1228,15 @@ class BangumiService:
         if self._data.get("pending_follow"):
             await self._retry_pending()
         last_pull = parse_dt(self._data["sync"].get("last_pull_at")) or 0.0
-        if now - last_pull >= PULL_INTERVAL and now - self._last_pull_try >= 60:
+        if (
+            now - last_pull >= PULL_INTERVAL
+            and now - self._last_pull_try >= 60
+            and now >= self._next_pull_at
+        ):
             self._last_pull_try = now
             res = await self.pull()
             if not res.get("ok"):
-                self.log.warning("Bangumi 拉取失败：%s", res.get("message"))
+                self.log.warning(
+                    "Bangumi 拉取失败（第 %d 次，%ss 后重试）：%s",
+                    self._pull_failures, res.get("retry_in", 0), res.get("message"),
+                )

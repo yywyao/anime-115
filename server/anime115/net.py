@@ -69,7 +69,7 @@ class Policy:
 
 # 默认可配置策略（可用 ANIME115_NET_<SOURCE>_QPS / _CONCURRENCY / _CACHE_TTL / _MAX_RETRIES 覆盖）
 _DEFAULT_POLICIES: dict[str, dict[str, Any]] = {
-    "bangumi": dict(qps=1.0, concurrency=2, total_timeout=20.0, max_retries=2,
+    "bangumi": dict(qps=1.0, concurrency=2, read_timeout=25.0, total_timeout=30.0, max_retries=2,
                     circuit_threshold=10, circuit_open_seconds=60.0,
                     cache_ttl=48 * 3600, negative_ttl=3600, stale_ttl=7 * 86400),
     "bangumi_oauth": dict(qps=0.5, concurrency=1, total_timeout=20.0, max_retries=1,
@@ -200,23 +200,32 @@ class Metrics:
     @staticmethod
     def _new_source() -> dict[str, Any]:
         return {
-            "requests": 0, "success": 0, "failed": 0, "retries": 0,
-            "statuses": Counter(), "cache_hits": 0, "cache_misses": 0,
+            "requests": 0, "success": 0, "failed": 0, "attempts": 0, "failed_attempts": 0,
+            "retries": 0, "statuses": Counter(), "cache_hits": 0, "cache_misses": 0,
             "cache_stale": 0, "cache_negative": 0, "coalesced": 0,
             "circuit_rejected": 0, "latency_sum_ms": 0.0,
             "latencies_ms": deque(maxlen=1000), "last_success_at": 0.0,
             "last_error": "", "last_error_at": 0.0,
         }
 
-    def record_request(self, source: str, *, status: int | None, duration_ms: float,
-                       success: bool, error: str = "") -> None:
+    def record_attempt(self, source: str, *, status: int | None, duration_ms: float,
+                       success: bool) -> None:
+        """记录单次 HTTP 尝试；重试不放大逻辑请求数和最终失败数。"""
         with self._lock:
             d = self._sources[source]
-            d["requests"] += 1
+            d["attempts"] += 1
             d["latency_sum_ms"] += max(0.0, duration_ms)
             d["latencies_ms"].append(max(0.0, duration_ms))
             if status is not None:
                 d["statuses"][int(status)] += 1
+            if not success:
+                d["failed_attempts"] += 1
+
+    def record_request(self, source: str, *, success: bool, error: str = "") -> None:
+        """记录一次逻辑请求的最终结果（含重试/过期兜底后）。"""
+        with self._lock:
+            d = self._sources[source]
+            d["requests"] += 1
             if success:
                 d["success"] += 1
                 d["last_success_at"] = time.time()
@@ -256,11 +265,14 @@ class Metrics:
                 lat = sorted(d["latencies_ms"])
                 p95 = lat[min(len(lat) - 1, int(round(0.95 * (len(lat) - 1))))] if lat else 0.0
                 req = d["requests"]
+                attempts = d["attempts"]
                 lookups = d["cache_hits"] + d["cache_negative"] + d["cache_misses"] + d["cache_stale"]
                 out[source] = {
                     "requests": req,
                     "success": d["success"],
                     "failed": d["failed"],
+                    "attempts": attempts,
+                    "failed_attempts": d["failed_attempts"],
                     "retries": d["retries"],
                     "statuses": {str(k): v for k, v in d["statuses"].items()},
                     "rate_429": d["statuses"].get(429, 0),
@@ -273,7 +285,7 @@ class Metrics:
                     "cache_hit_rate": round((d["cache_hits"] + d["cache_negative"]) / lookups, 4) if lookups else 0.0,
                     "coalesced": d["coalesced"],
                     "circuit_rejected": d["circuit_rejected"],
-                    "latency_avg_ms": round(d["latency_sum_ms"] / req, 2) if req else 0.0,
+                    "latency_avg_ms": round(d["latency_sum_ms"] / attempts, 2) if attempts else 0.0,
                     "latency_p95_ms": round(p95, 2),
                     "last_success_at": d["last_success_at"],
                     "last_error": d["last_error"],
@@ -670,9 +682,8 @@ class UpstreamClient:
                 success = status < 400
                 breaker_success = status not in (408, 429) and status < 500
                 self.breaker.record(breaker_success)
-                self.hub.metrics.record_request(self.source, status=status, duration_ms=duration_ms,
-                                                success=success or status == 304,
-                                                error="" if success or status == 304 else f"HTTP {status}")
+                self.hub.metrics.record_attempt(self.source, status=status, duration_ms=duration_ms,
+                                                success=success or status == 304)
                 if status == 304 and cached:
                     new_exp = time.time() + ttl
                     new_stale = new_exp + stale
@@ -684,6 +695,7 @@ class UpstreamClient:
                                           headers=merged_headers)
                     cached = dict(cached, expires_at=new_exp, stale_until=new_stale,
                                   headers=_cache_safe_headers(merged_headers))
+                    self.hub.metrics.record_request(self.source, success=True)
                     return self._synthetic(cached, note="revalidated")
                 if retryable and attempt < max_retries:
                     attempt += 1
@@ -710,29 +722,42 @@ class UpstreamClient:
                 if retryable:
                     # 重试耗尽：有旧数据则兜底，否则返回最后一次响应交由调用方判断
                     if cached and time.time() < cached["stale_until"] and stale > 0:
+                        self.hub.metrics.record_request(self.source, success=True)
                         self.hub.metrics.record_cache(self.source, "stale")
                         return self._synthetic(cached, note="stale")
+                self.hub.metrics.record_request(
+                    self.source,
+                    success=success or status == 304,
+                    error="" if success or status == 304 else f"HTTP {status}",
+                )
                 return resp
             except (httpx.TimeoutException, httpx.TransportError, OSError) as exc:
                 last_exc = exc
                 duration_ms = (time.monotonic() - started) * 1000.0
                 self.breaker.record(False)
-                self.hub.metrics.record_request(self.source, status=status, duration_ms=duration_ms,
-                                                success=False, error=type(exc).__name__)
+                self.hub.metrics.record_attempt(self.source, status=status, duration_ms=duration_ms,
+                                                success=False)
                 if attempt < max_retries:
                     attempt += 1
                     self.hub.metrics.record_retry(self.source)
                     await asyncio.sleep(self._retry_delay(attempt - 1, None))
                     continue
                 if cached and time.time() < cached["stale_until"] and stale > 0:
+                    self.hub.metrics.record_request(self.source, success=True)
                     self.hub.metrics.record_cache(self.source, "stale")
                     return self._synthetic(cached, note="stale")
+                self.hub.metrics.record_request(self.source, success=False, error=type(exc).__name__)
                 raise UpstreamError(f"{self.source} 连接失败：{type(exc).__name__}", source=self.source,
                                     status=last_status) from exc
         # 理论上不会到达
         if cached and stale > 0 and time.time() < cached["stale_until"]:
+            self.hub.metrics.record_request(self.source, success=True)
             self.hub.metrics.record_cache(self.source, "stale")
             return self._synthetic(cached, note="stale")
+        self.hub.metrics.record_request(
+            self.source, success=False,
+            error=f"{type(last_exc).__name__}" if last_exc else (f"HTTP {last_status}" if last_status else "未知错误"),
+        )
         raise UpstreamError(f"{self.source} 请求失败：{last_exc or '未知错误'}", source=self.source,
                             status=last_status)
 

@@ -2,7 +2,10 @@ import asyncio
 import json
 import time
 
-from anime115.bangumi import BangumiService
+import httpx
+
+from anime115 import net
+from anime115.bangumi import BangumiError, BangumiService
 
 
 class FakeEngine:
@@ -365,3 +368,84 @@ def test_pull_respects_local_uncollect_pending(tmp_path, monkeypatch):
     res2 = asyncio.run(svc.pull())
     assert res2["ok"] is True
     assert "100" not in svc._data["uncollect_pending"]
+
+
+def test_pull_failure_uses_exponential_backoff_and_success_resets(tmp_path, monkeypatch):
+    svc, _ = make_svc(tmp_path)
+    svc._data["account"] = {"user_id": 1, "username": "tester"}
+    svc._data["token"] = {"access_token": "a", "expires_at": time.time() + 2 * 86400}
+
+    async def fail_api(*a, **k):
+        raise BangumiError("连接 Bangumi 失败：ReadTimeout")
+
+    async def ok_api(*a, **k):
+        return Resp({"data": [], "total": 0})
+
+    async def scenario():
+        monkeypatch.setattr(svc, "_api", fail_api)
+        r1 = await svc.pull()
+        assert r1["ok"] is False and 50 <= r1["retry_in"] <= 70
+        assert svc._pull_failures == 1 and svc._next_pull_at > time.time() + 40
+        r2 = await svc.pull()
+        assert r2["ok"] is False and 100 <= r2["retry_in"] <= 150
+        assert svc._pull_failures == 2
+        r3 = await svc.pull()
+        assert r3["ok"] is False and 200 <= r3["retry_in"] <= 320
+        assert svc._pull_failures == 3
+
+        monkeypatch.setattr(svc, "_api", ok_api)
+        r4 = await svc.pull()
+        assert r4["ok"] is True
+        assert svc._pull_failures == 0 and svc._next_pull_at == 0.0
+
+    asyncio.run(scenario())
+
+
+def test_sync_outbox_singleflight_avoids_duplicate_push(tmp_path, monkeypatch):
+    svc, _ = make_svc(tmp_path)
+    svc._data["account"] = {"user_id": 1, "username": "tester"}
+    svc._data["token"] = {"access_token": "a", "expires_at": time.time() + 2 * 86400}
+    svc._data["outbox"] = {
+        "1": {"type": 3, "rate": 0, "since": 1},
+        "2": {"type": 3, "rate": 0, "since": 1},
+    }
+    calls = []
+
+    async def fake_push(bgm):
+        calls.append(bgm)
+        await asyncio.sleep(0.03)
+        svc._data["outbox"].pop(str(bgm), None)
+        return True, None
+
+    monkeypatch.setattr(svc, "_push_one", fake_push)
+
+    async def scenario():
+        results = await asyncio.gather(svc.sync_outbox(), svc.sync_outbox())
+        assert sorted(calls) == [1, 2]
+        assert sum(ok for ok, _total in results) == 2
+
+    asyncio.run(scenario())
+
+
+def test_api_error_preserves_underlying_timeout_detail(tmp_path, monkeypatch):
+    svc, _ = make_svc(tmp_path)
+    svc._data["token"] = {"access_token": "a", "expires_at": time.time() + 2 * 86400}
+
+    class BadClient:
+        async def request(self, *args, **kwargs):
+            try:
+                raise httpx.ReadTimeout("slow")
+            except httpx.ReadTimeout as cause:
+                raise net.UpstreamError("bangumi 连接失败：ReadTimeout", source="bangumi") from cause
+
+    monkeypatch.setattr(svc, "_client", lambda: BadClient())
+
+    async def scenario():
+        try:
+            await svc._api("GET", "/v0/me")
+        except BangumiError as exc:
+            assert "ReadTimeout" in str(exc)
+        else:
+            raise AssertionError("应抛出 BangumiError")
+
+    asyncio.run(scenario())

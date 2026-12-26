@@ -5,6 +5,8 @@ type SourceRow = {
   requests?: number
   success?: number
   failed?: number
+  attempts?: number
+  failed_attempts?: number
   retries?: number
   rate_429?: number
   rate_403?: number
@@ -206,7 +208,7 @@ export default function StatusPage() {
 
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-3 xl:grid-cols-6">
         <MetricCard label="数据源请求" value={String(totalReq)} sub={`${sourceKeys.length} 个上游来源`} />
-        <MetricCard label="缓存命中率" value={`${hitRate}%`} sub={`命中 ${totalHits} / 查询 ${totalLookups}`} tone="text-brand-300" />
+        <MetricCard label="缓存命中率" value={totalLookups ? `${hitRate}%` : '—'} sub={totalLookups ? `命中 ${totalHits} / 查询 ${totalLookups}` : '暂无缓存查询'} tone="text-brand-300" />
         <MetricCard label="队列积压" value={String(queueBacklog)} sub={`进行中 ${counts.pending_queue || 0} · 失败队列 ${counts.failed_queue || 0}`} tone={queueBacklog > 0 ? 'text-state-warn' : 'text-state-ok'} />
         <MetricCard label="转存成功率" value={`${successRate}%`} sub={`完成 ${jobs.done || 0} / 共 ${jobs.total || 0}`} tone="text-state-ok" />
         <MetricCard label="CPU / 内存" value={`${Math.round(Number(sys.cpu?.cpu_percent || 0))}% / ${Math.round(Number(sys.memory?.used_percent || 0))}%`} sub={`负载 ${sys.cpu?.load1 ?? 0} · ${sys.cpu?.cpu_count ?? 0} 核`} />
@@ -243,6 +245,7 @@ export default function StatusPage() {
                   .map((k) => {
                     const r = sources[k]
                     const hit = Math.round(Number(r.cache_hit_rate || 0) * 1000) / 10
+                    const lookups = Number(r.cache_hits || 0) + Number(r.cache_misses || 0) + Number(r.cache_stale || 0)
                     return (
                       <tr key={k} className="border-t border-white/6 text-fg-2">
                         <td className="py-2.5 pr-3 font-medium text-fg-1">{LABELS[k] || k}</td>
@@ -250,10 +253,15 @@ export default function StatusPage() {
                           {r.requests || 0}
                           <span className="ml-1 text-[10.5px] text-fg-4">重试 {r.retries || 0}</span>
                         </td>
-                        <td className={`py-2.5 pr-3 tabular-nums ${Number(r.failed || 0) > 0 ? 'text-state-err' : 'text-fg-3'}`}>{r.failed || 0}</td>
+                        <td
+                          className={`py-2.5 pr-3 tabular-nums ${Number(r.failed || 0) > 0 ? 'text-state-err' : 'text-fg-3'}`}
+                          title={`失败尝试 ${r.failed_attempts || 0} 次 / 共 ${r.attempts || 0} 次尝试`}
+                        >{r.failed || 0}</td>
                         <td className="py-2.5 pr-3 tabular-nums">
-                          {hit}%
-                          <span className="ml-1 text-[10.5px] text-fg-4">命中 {r.cache_hits || 0} · 兜底 {r.cache_stale || 0}</span>
+                          {lookups ? `${hit}%` : '—'}
+                          <span className="ml-1 text-[10.5px] text-fg-4">
+                            {lookups ? `命中 ${r.cache_hits || 0} · 兜底 ${r.cache_stale || 0}` : '未查询'}
+                          </span>
                         </td>
                         <td className="py-2.5 pr-3 tabular-nums">
                           <span className={Number(r.rate_429 || 0) > 0 ? 'text-state-warn' : 'text-fg-3'}>{r.rate_429 || 0}</span>
